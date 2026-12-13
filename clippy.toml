@@ -1,0 +1,12 @@
+# Modern Rust quality thresholds, maintained by the official toolchain
+# (enforced via `cargo clippy -- -D warnings`), not by custom CI scripts:
+# - cognitive complexity replaces McCabe: it punishes deep nesting,
+#   not flat exhaustive `match` arms or `?` propagation
+# - too-many-lines is per function, not per file; file size follows cohesion
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 100
+too-many-arguments-threshold = 5
+
+# unwrap/expect are denied in src/ but allowed inside #[cfg(test)]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -1,0 +1,27 @@
+[package]
+name = "genesis"
+version = "0.1.0"
+edition = "2024"
+description = "Genesis: authorized adversary-emulation platform with a reasoning LLM agent, no playbooks, lab-first, non-destructive"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+[lints.rust]
+# dead code, unused imports, etc. are compile errors, not warnings
+unused = "deny"
+
+[lints.clippy]
+pedantic = "warn"
+# no panics in production code; tests are exempt via clippy.toml (allow-unwrap-in-tests)
+unwrap_used = "deny"
+expect_used = "deny"
+# anti god-object at compile time; the safety boundary stays strict
+type_complexity = "deny"
+too_many_arguments = "deny"
+large_enum_variant = "deny"
+result_large_err = "deny"

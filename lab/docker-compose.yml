@@ -1,0 +1,19 @@
+# Lab Genesis (step 1): offline target.
+# network_mode: none makes the target truly network-less;
+# all agent actions go through `docker exec genesis-target <command>`.
+services:
+  target:
+    image: alpine:3.20
+    container_name: genesis-target
+    command: ["sleep", "infinity"]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "pgrep", "-x", "sleep"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
