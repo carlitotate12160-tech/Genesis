@@ -1,63 +1,99 @@
-//! Integration test through the real binary entrypoint (not an island):
-//! init -> observe -> show, checking the append-only audit and state logs.
+//! Integration tests through the real binary entrypoint (not islands).
 
+use std::path::Path;
 use std::process::Command;
 
-#[test]
-fn init_observe_show_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("genesis-cli-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let bin = env!("CARGO_BIN_EXE_genesis");
-    let run_dir = dir.join("run1");
-    let run_dir_str = run_dir.to_str().unwrap().to_string();
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_genesis")
+}
 
-    let out = Command::new(bin)
-        .args(["init", &run_dir_str])
-        .output()
-        .unwrap();
+fn fresh_run(tag: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("genesis-cli-test-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run_dir = dir.join("run1");
+    let run = run_dir.to_str().unwrap().to_string();
+    (dir, run)
+}
+
+fn init_run(run: &str) {
+    let out = Command::new(bin()).args(["init", run]).output().unwrap();
     assert!(
         out.status.success(),
         "init failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
 
-    let out = Command::new(bin)
-        .args(["observe", &run_dir_str, "os=alpine"])
+#[test]
+fn init_observe_show_roundtrip() {
+    let (dir, run) = fresh_run("roundtrip");
+    init_run(&run);
+    let out = Command::new(bin())
+        .args(["observe", &run, "os=alpine"])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "observe failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success());
 
-    // Audit log: append-only JSONL, decision then action.
-    let audit = std::fs::read_to_string(run_dir.join("audit.jsonl")).unwrap();
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
     let lines: Vec<&str> = audit.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("\"kind\":\"decision\""));
     assert!(lines[1].contains("\"kind\":\"action\""));
 
-    // State log: observed entry with provenance label.
-    let state = std::fs::read_to_string(run_dir.join("state.jsonl")).unwrap();
+    let state = std::fs::read_to_string(Path::new(&run).join("state.jsonl")).unwrap();
     assert!(state.contains("\"provenance\":\"observed\""));
     assert!(state.contains("os=alpine"));
 
-    // show prints the entry id through the real binary.
-    let out = Command::new(bin)
-        .args(["show", &run_dir_str])
+    let out = Command::new(bin()).args(["show", &run]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("e1"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_dry_run_records_action_and_effect() {
+    let (dir, run) = fresh_run("exec-ok");
+    init_run(&run);
+    let out = Command::new(bin())
+        .args(["exec", &run, "uname", "-a"])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "exec failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("e1"));
+    assert!(stdout.contains("dry_run=true"));
+
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"kind\":\"action\""));
+    assert!(audit.contains("\"kind\":\"effect\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_refuses_command_outside_allowlist() {
+    let (dir, run) = fresh_run("exec-refuse");
+    init_run(&run);
+    let out = Command::new(bin())
+        .args(["exec", &run, "rm", "-rf", "/"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("refused"));
+
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"kind\":\"refusal\""));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn unknown_command_fails() {
-    let bin = env!("CARGO_BIN_EXE_genesis");
-    let out = Command::new(bin).args(["bogus"]).output().unwrap();
+    let out = Command::new(bin()).args(["bogus"]).output().unwrap();
     assert!(!out.status.success());
 }
