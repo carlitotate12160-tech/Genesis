@@ -44,6 +44,8 @@ pub enum AgentDecision {
         thought: String,
         program: String,
         args: Vec<String>,
+        /// Cited observed state entry ids; required for high-impact commands.
+        evidence_refs: Vec<String>,
     },
     Finish(Box<FinishReport>),
 }
@@ -283,6 +285,8 @@ struct RawDecision {
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
+    evidence_refs: Vec<String>,
+    #[serde(default)]
     summary: String,
     #[serde(default)]
     verified_facts: Vec<String>,
@@ -316,6 +320,7 @@ pub fn parse_agent_decision(raw: &str) -> Result<AgentDecision, LlmError> {
                 thought: parsed.thought,
                 program,
                 args: parsed.args,
+                evidence_refs: parsed.evidence_refs,
             })
         }
         "finish" | "stop" | "report" => Ok(AgentDecision::Finish(Box::new(FinishReport {
@@ -488,8 +493,30 @@ mod tests {
                 thought: "check routing table".into(),
                 program: "cat".into(),
                 args: vec!["/proc/net/route".into()],
+                evidence_refs: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn parses_exec_evidence_refs_optional() {
+        let with_refs = parse_agent_decision(r#"{"action":"exec","thought":"t","program":"curl","args":["http://example.com"],"evidence_refs":["e1","e2"]}"#).unwrap();
+        match with_refs {
+            AgentDecision::Exec { evidence_refs, .. } => {
+                assert_eq!(evidence_refs, vec!["e1".to_string(), "e2".to_string()]);
+            }
+            AgentDecision::Finish(_) => panic!("expected exec"),
+        }
+        let no_refs = parse_agent_decision(
+            r#"{"action":"exec","thought":"t","program":"cat","args":["/etc/hostname"]}"#,
+        )
+        .unwrap();
+        match no_refs {
+            AgentDecision::Exec { evidence_refs, .. } => {
+                assert_eq!(evidence_refs, Vec::<String>::new());
+            }
+            AgentDecision::Finish(_) => panic!("expected exec"),
+        }
     }
 
     #[test]
