@@ -52,7 +52,7 @@ impl State {
     /// # Errors
     /// Returns an error if the file cannot be read, parsed, or opened.
     pub fn open(path: &Path) -> Result<Self, StateError> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<StateEntry> = Vec::new();
         if path.exists() {
             let mut file = OpenOptions::new().read(true).open(path)?;
             let mut buf = String::new();

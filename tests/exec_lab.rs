@@ -1,4 +1,5 @@
 //! Executor integration test against a real lab container.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Skips gracefully when docker is unavailable (e.g., a sandbox without docker).
 
 use std::process::Command;

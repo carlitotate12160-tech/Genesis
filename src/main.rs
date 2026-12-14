@@ -43,15 +43,15 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 }
 
-fn next_arg(args: &mut std::env::Args, what: &str) -> anyhow::Result<String> {
+fn next_arg(args: &mut impl Iterator<Item = String>, what: &str) -> anyhow::Result<String> {
     args.next().ok_or_else(|| anyhow::anyhow!("missing {what}"))
 }
 
-fn run_dir(args: &mut std::env::Args) -> anyhow::Result<PathBuf> {
+fn run_dir(args: &mut impl Iterator<Item = String>) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(next_arg(args, "run dir")?))
 }
 
-fn cmd_init(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
+fn cmd_init(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
     let dir = PathBuf::from(args.next().unwrap_or_else(|| "run".to_string()));
     std::fs::create_dir_all(&dir)?;
     let scope = Scope::default_lab();
@@ -66,7 +66,7 @@ fn cmd_init(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_observe(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
+fn cmd_observe(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
     let dir = run_dir(args)?;
     let content = next_arg(args, "content")?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
@@ -80,7 +80,7 @@ fn cmd_observe(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_exec(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
+fn cmd_exec(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
     let dir = run_dir(args)?;
     let command = next_arg(args, "command")?;
     let rest: Vec<String> = args.collect();
@@ -131,7 +131,7 @@ fn cmd_exec(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_show(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
+fn cmd_show(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
     let dir = run_dir(args)?;
     let state = State::open(&dir.join("state.jsonl"))?;
     for e in state.entries() {

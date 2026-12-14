@@ -1,4 +1,5 @@
 //! Integration tests through the real binary entrypoint (not islands).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
 use std::process::Command;
