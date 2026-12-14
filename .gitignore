@@ -1,5 +1,6 @@
 /target/
 /lab/.keys/
 /run/
+/WORKFLOW-LOCAL.md
 *.local
 .env

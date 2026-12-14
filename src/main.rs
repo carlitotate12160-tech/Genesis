@@ -1,16 +1,19 @@
-//! Genesis CLI.
+//! Genesis CLI entrypoint.
 //!
 //! Commands:
-//!   genesis init <run-dir>
+//!   genesis init <run-dir> [--dry-run]
 //!   genesis observe <run-dir> <content>
-//!   genesis exec <run-dir> <command> [args...]
+//!   genesis exec <run-dir> [--dry-run] <program> [args...]
+//!   genesis run <run-dir> --goal "<goal>" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]
 //!   genesis show <run-dir>
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use genesis::audit::{AuditKind, AuditLog};
 use genesis::exec::Executor;
+use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
+use genesis::reasoner::{RunContext, run_loop};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
 use genesis::state::{Provenance, State};
@@ -31,11 +34,13 @@ fn run() -> anyhow::Result<ExitCode> {
         usage();
         return Ok(ExitCode::FAILURE);
     };
+    let rest: Vec<String> = args.collect();
     match cmd.as_str() {
-        "init" => cmd_init(&mut args),
-        "observe" => cmd_observe(&mut args),
-        "exec" => cmd_exec(&mut args),
-        "show" => cmd_show(&mut args),
+        "init" => cmd_init(&rest),
+        "observe" => cmd_observe(&rest),
+        "exec" => cmd_exec(&rest),
+        "run" => cmd_run(&rest),
+        "show" => cmd_show(&rest),
         _ => {
             usage();
             Ok(ExitCode::FAILURE)
@@ -43,35 +48,51 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 }
 
-fn next_arg(args: &mut impl Iterator<Item = String>, what: &str) -> anyhow::Result<String> {
-    args.next().ok_or_else(|| anyhow::anyhow!("missing {what}"))
+fn cmd_init(args: &[String]) -> anyhow::Result<ExitCode> {
+    let mut dir = PathBuf::from("run");
+    let mut dry_run = false;
+    let mut saw_dir = false;
+    for arg in args {
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else if !saw_dir {
+            dir = PathBuf::from(arg);
+            saw_dir = true;
+        }
+    }
+    init_run_dir(&dir, dry_run)?;
+    println!(
+        "initialized lab run at {} (dry_run={dry_run})",
+        dir.display()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
-fn run_dir(args: &mut impl Iterator<Item = String>) -> anyhow::Result<PathBuf> {
-    Ok(PathBuf::from(next_arg(args, "run dir")?))
-}
-
-fn cmd_init(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
-    let dir = PathBuf::from(args.next().unwrap_or_else(|| "run".to_string()));
-    std::fs::create_dir_all(&dir)?;
-    let scope = Scope::default_lab();
+fn init_run_dir(dir: &Path, dry_run: bool) -> anyhow::Result<Scope> {
+    std::fs::create_dir_all(dir)?;
+    let mut scope = Scope::default_lab();
+    scope.dry_run = dry_run;
     scope.save(&dir.join("scope.json"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let _state = State::open(&dir.join("state.jsonl"))?;
     audit.append(
         AuditKind::Decision,
-        "run initialized (lab-only scope, dry-run on)",
+        &format!("run initialized (lab-only scope, non-destructive LOTL, dry_run={dry_run})"),
     )?;
-    println!("initialized lab run at {}", dir.display());
-    Ok(ExitCode::SUCCESS)
+    Ok(scope)
 }
 
-fn cmd_observe(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
-    let dir = run_dir(args)?;
-    let content = next_arg(args, "content")?;
+fn cmd_observe(args: &[String]) -> anyhow::Result<ExitCode> {
+    let dir = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir"))?,
+    );
+    let content = args
+        .get(1)
+        .ok_or_else(|| anyhow::anyhow!("missing content"))?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
-    let entry = state.add(Provenance::Observed, &content)?;
+    let entry = state.add(Provenance::Observed, content)?;
     audit.append(
         AuditKind::Action,
         &format!("observed {} as {content}", entry.id),
@@ -80,40 +101,60 @@ fn cmd_observe(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_exec(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
-    let dir = run_dir(args)?;
-    let command = next_arg(args, "command")?;
-    let rest: Vec<String> = args.collect();
+fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
+    let dir = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir"))?,
+    );
+    let mut idx = 1;
+    let mut dry_run_flag = false;
+    if args.get(idx).map(String::as_str) == Some("--dry-run") {
+        dry_run_flag = true;
+        idx += 1;
+    }
+    let program = args
+        .get(idx)
+        .ok_or_else(|| anyhow::anyhow!("missing command"))?;
+    let cmd_args: Vec<String> = args.iter().skip(idx + 1).cloned().collect();
+
     let scope = Scope::load(&dir.join("scope.json"))?;
     let registry = Registry::lab();
-    if registry.resolve("lab_exec").is_none() {
-        return Err(anyhow::anyhow!("tool lab_exec not registered"));
+    if registry.resolve("exec").is_none() {
+        return Err(anyhow::anyhow!("tool exec not registered"));
     }
-    // Deterministic envelope: the command must pass the allowlist.
-    if let Err(e) = scope.check_command(&command) {
+
+    if let Err(e) = scope.check_command(program, &cmd_args) {
         let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
         audit.append(
             AuditKind::Refusal,
-            &format!("refused command {command}: {e}"),
+            &format!("refused command {program}: {e}"),
         )?;
         return Err(anyhow::anyhow!("refused: {e}"));
     }
-    // The target is bound from scope, never supplied by the caller.
+
     let target = scope
         .targets
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no target in scope"))?;
     scope.check_target(&target)?;
-    let executor = Executor::new(&target, scope.max_timeout_secs);
-    let outcome = executor.run(&command, &rest, scope.dry_run)?;
+
+    let effective_dry_run = scope.dry_run || dry_run_flag;
+    let executor = Executor::from_transport(
+        scope.transport.clone(),
+        scope.max_timeout_secs,
+        scope.max_output_bytes,
+    );
+    let outcome = executor.run(program, &cmd_args, effective_dry_run)?;
+
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let summary = format!(
-        "exec '{}' exit={} dry_run={} out={}",
+        "exec '{}' exit={} dry_run={} truncated={} out={}",
         outcome.command,
         outcome.exit_code,
         outcome.dry_run,
+        outcome.truncated,
         outcome.stdout.trim()
     );
     state.add(Provenance::Observed, &summary)?;
@@ -121,18 +162,179 @@ fn cmd_exec(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode>
     audit.append(
         AuditKind::Effect,
         &format!(
-            "exit={} timed_out={} stdout={}",
+            "exit={} timed_out={} truncated={} stdout={} stderr={}",
             outcome.exit_code,
             outcome.timed_out,
-            outcome.stdout.trim()
+            outcome.truncated,
+            outcome.stdout.trim(),
+            outcome.stderr.trim()
         ),
     )?;
-    println!("{summary} (dry_run={})", outcome.dry_run);
+    println!("{summary}");
+    if !outcome.stderr.trim().is_empty() {
+        eprintln!("{}", outcome.stderr.trim());
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_show(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode> {
-    let dir = run_dir(args)?;
+struct RunCliOpts {
+    dir: PathBuf,
+    goal: String,
+    provider: Option<String>,
+    model: Option<String>,
+    max_steps: Option<usize>,
+    dry_run: bool,
+}
+
+fn parse_run_opts(args: &[String]) -> anyhow::Result<RunCliOpts> {
+    let dir = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir"))?,
+    );
+    let mut goal: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut max_steps: Option<usize> = None;
+    let mut dry_run = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--goal" | "-g" => {
+                i += 1;
+                goal = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--goal requires a value"))?
+                        .clone(),
+                );
+            }
+            "--provider" | "-p" => {
+                i += 1;
+                provider = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--provider requires a value"))?
+                        .clone(),
+                );
+            }
+            "--model" | "-m" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--model requires a value"))?
+                        .clone(),
+                );
+            }
+            "--max-steps" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--max-steps requires a number"))?;
+                max_steps = Some(raw.parse::<usize>()?);
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            other => return Err(anyhow::anyhow!("unknown flag for run: {other}")),
+        }
+        i += 1;
+    }
+
+    let goal = goal
+        .filter(|g| !g.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing --goal \"<objective>\""))?;
+
+    Ok(RunCliOpts {
+        dir,
+        goal,
+        provider,
+        model,
+        max_steps,
+        dry_run,
+    })
+}
+
+fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
+    let opts = parse_run_opts(args)?;
+    let scope_path = opts.dir.join("scope.json");
+    let mut scope = if scope_path.exists() {
+        Scope::load(&scope_path)?
+    } else {
+        init_run_dir(&opts.dir, opts.dry_run)?
+    };
+    if let Some(steps) = opts.max_steps {
+        scope.max_steps = steps;
+    }
+    if opts.dry_run {
+        scope.dry_run = true;
+    }
+
+    let llm_config = LlmConfig::from_env(opts.provider.as_deref(), opts.model.as_deref())?;
+    println!(
+        "genesis run | provider={} model={} target={} max_steps={} dry_run={}",
+        llm_config.provider,
+        llm_config.model,
+        scope.targets.first().map_or("-", String::as_str),
+        scope.max_steps,
+        scope.dry_run
+    );
+    let llm = OpenAiCompatClient::new(llm_config);
+    let executor = Executor::from_transport(
+        scope.transport.clone(),
+        scope.max_timeout_secs,
+        scope.max_output_bytes,
+    );
+    let registry = Registry::lab();
+    let mut state = State::open(&opts.dir.join("state.jsonl"))?;
+    let mut audit = AuditLog::open(&opts.dir.join("audit.jsonl"))?;
+
+    let mut ctx = RunContext {
+        scope: &scope,
+        registry: &registry,
+        runner: &executor,
+        llm: &llm,
+        state: &mut state,
+        audit: &mut audit,
+        verbose: true,
+    };
+    let outcome = run_loop(&opts.goal, &mut ctx)?;
+    println!(
+        "\n--- RUN COMPLETE (steps={}, finished={}, reason={}) ---",
+        outcome.steps_taken, outcome.finished, outcome.stop_reason
+    );
+    if let Some(report) = &outcome.report {
+        print_report(report);
+    }
+    println!("audit log: {}", opts.dir.join("audit.jsonl").display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_report(report: &FinishReport) {
+    println!("Summary: {}", report.summary);
+    if !report.verified_facts.is_empty() {
+        println!("Verified facts:");
+        for item in &report.verified_facts {
+            println!("  - {item}");
+        }
+    }
+    if !report.assumptions_or_gaps.is_empty() {
+        println!("Assumptions / gaps:");
+        for item in &report.assumptions_or_gaps {
+            println!("  - {item}");
+        }
+    }
+    if !report.blockers.is_empty() {
+        println!("Blockers:");
+        for item in &report.blockers {
+            println!("  - {item}");
+        }
+    }
+}
+
+fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {
+    let dir = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir"))?,
+    );
     let state = State::open(&dir.join("state.jsonl"))?;
     for e in state.entries() {
         println!("{} [{:?}] {}", e.id, e.provenance, e.content);
@@ -141,5 +343,12 @@ fn cmd_show(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode>
 }
 
 fn usage() {
-    eprintln!("usage: genesis <init|observe|exec|show> <run-dir> [args...]");
+    eprintln!("usage:");
+    eprintln!("  genesis init <run-dir> [--dry-run]");
+    eprintln!("  genesis observe <run-dir> <content>");
+    eprintln!("  genesis exec <run-dir> [--dry-run] <program> [args...]");
+    eprintln!(
+        "  genesis run <run-dir> --goal \"<objective>\" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]"
+    );
+    eprintln!("  genesis show <run-dir>");
 }

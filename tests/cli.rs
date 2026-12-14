@@ -1,5 +1,5 @@
 //! Integration tests through the real binary entrypoint (not islands).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
 
 use std::path::Path;
 use std::process::Command;
@@ -57,7 +57,7 @@ fn exec_dry_run_records_action_and_effect() {
     let (dir, run) = fresh_run("exec-ok");
     init_run(&run);
     let out = Command::new(bin())
-        .args(["exec", &run, "uname", "-a"])
+        .args(["exec", &run, "--dry-run", "uname", "-a"])
         .output()
         .unwrap();
     assert!(
@@ -76,19 +76,43 @@ fn exec_dry_run_records_action_and_effect() {
 }
 
 #[test]
-fn exec_refuses_command_outside_allowlist() {
+fn exec_refuses_destructive_and_package_install_commands() {
     let (dir, run) = fresh_run("exec-refuse");
     init_run(&run);
+    for blocked in [&["rm", "-rf", "/"][..], &["apk", "add", "curl"][..]] {
+        let mut args = vec!["exec", &run];
+        args.extend_from_slice(blocked);
+        let out = Command::new(bin()).args(&args).output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("refused"), "stderr was: {stderr}");
+    }
+
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"kind\":\"refusal\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_reports_missing_api_key_cleanly() {
+    let (dir, run) = fresh_run("run-nokey");
     let out = Command::new(bin())
-        .args(["exec", &run, "rm", "-rf", "/"])
+        .args([
+            "run",
+            &run,
+            "--goal",
+            "inspect network",
+            "--provider",
+            "mistral",
+        ])
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("GENESIS_LLM_API_KEY")
         .output()
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("refused"));
-
-    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
-    assert!(audit.contains("\"kind\":\"refusal\""));
+    assert!(stderr.contains("MISTRAL_API_KEY"), "stderr was: {stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

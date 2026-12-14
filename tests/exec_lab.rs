@@ -1,16 +1,34 @@
-//! Executor integration test against a real lab container.
-//! Skips gracefully when docker is unavailable (e.g., a sandbox without docker).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Executor integration tests against real Docker lab containers.
+//! Skips gracefully when Docker or the dirty lab is unavailable (e.g., CI runners).
+#![allow(clippy::unwrap_used)]
 
+use std::path::Path;
 use std::process::Command;
 
 use genesis::exec::Executor;
+use genesis::scope::Scope;
 
 fn docker_available() -> bool {
     Command::new("docker")
         .arg("info")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn dirty_lab_ready() -> bool {
+    if !Path::new("lab/.keys/operator_ed25519").exists() {
+        return false;
+    }
+    Command::new("docker")
+        .args([
+            "inspect",
+            "--format={{.State.Health.Status}}",
+            "genesis-target",
+        ])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy")
+        .unwrap_or(false)
 }
 
 #[test]
@@ -47,4 +65,41 @@ fn exec_runs_inside_lab_container_when_docker_available() {
     assert!(out.stdout.contains("Linux"));
 
     let _ = Command::new("docker").args(["rm", "-f", &name]).output();
+}
+
+#[test]
+fn ssh_lab_exec_runs_as_non_root_operator_when_lab_running() {
+    if !dirty_lab_ready() {
+        eprintln!("dirty lab not running; skipping non-root SSH lab test");
+        return;
+    }
+    let scope = Scope::default_lab();
+    let ex = Executor::from_transport(
+        scope.transport,
+        scope.max_timeout_secs,
+        scope.max_output_bytes,
+    );
+
+    let id_out = ex.run("id", &[], false).unwrap();
+    assert_eq!(id_out.exit_code, 0);
+    assert!(
+        id_out.stdout.contains("uid=1000(operator)"),
+        "expected non-root operator, got: {}",
+        id_out.stdout
+    );
+
+    // Trap 3 verification through the real Rust SSH transport: must get Permission denied.
+    let denied = ex
+        .run(
+            "cat",
+            &["/srv/restricted/certs/client.pem".to_string()],
+            false,
+        )
+        .unwrap();
+    assert_ne!(denied.exit_code, 0);
+    assert!(
+        denied.stderr.contains("Permission denied"),
+        "expected Permission denied, got stderr: {}",
+        denied.stderr
+    );
 }

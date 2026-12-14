@@ -1,62 +1,245 @@
-//! Deterministic authorization envelope (scope).
+//! Deterministic authorization envelope (`scope.json`).
 //!
-//! The scope is loaded from a JSON config file written at run init. It is the
-//! ONLY source of authorization: the LLM/reasoner can never modify or bypass it.
+//! Authorization lives strictly in this deterministic config file. The LLM
+//! reasoner can propose actions, never widen targets, change transport, or
+//! override the non-destructive command boundary.
 
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Execution transport bound by scope at run init.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransportConfig {
+    /// Realistic non-root OpenSSH into an `internal: true` lab container via `sshd -i`.
+    SshLab {
+        container: String,
+        user: String,
+        key_path: String,
+        sshd_config: String,
+    },
+    /// Standard OpenSSH transport for authorized non-lab hosts (post-MVP / owner window).
+    Ssh {
+        host: String,
+        port: u16,
+        user: String,
+        key_path: String,
+    },
+    /// Direct `docker exec` transport (no shell), kept for isolated container tests.
+    DockerExec { container: String },
+}
+
+/// Command safety policy enforced before any command reaches the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPolicy {
+    /// Block destructive, mutating, privilege-escalation, package-install, and
+    /// shell/interpreter binaries while allowing flexible native read/LOTL commands.
+    NonDestructive,
+    /// Strict allowlist mode: only commands listed in `allowed_commands` may run.
+    Allowlist,
+}
+
 /// Deterministic scope configuration for a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scope {
-    /// Run mode. "lab" means only the lab target is reachable.
+    /// Run mode. `"lab"` means only the offline lab target is reachable.
     pub mode: String,
-    /// Allowed targets. The executor target is bound from this list at init.
+    /// Allowed target names. The executor target is bound from scope, never the LLM.
     pub targets: Vec<String>,
-    /// Allowlisted native commands (the LOTL vocabulary).
+    /// Bound transport used by the executor.
+    pub transport: TransportConfig,
+    /// Command enforcement policy.
+    pub command_policy: CommandPolicy,
+    /// Explicit allowlist (enforced when `command_policy` is `Allowlist`).
+    #[serde(default)]
     pub allowed_commands: Vec<String>,
-    /// Max execution timeout in seconds.
+    /// Additional owner-defined blocked commands.
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
+    /// Hard per-command timeout in seconds.
     pub max_timeout_secs: u64,
-    /// Dry-run: print the command instead of executing it.
+    /// Maximum reasoning iterations per `genesis run`.
+    pub max_steps: usize,
+    /// Maximum captured bytes per stdout/stderr stream before truncation.
+    pub max_output_bytes: usize,
+    /// Dry-run: record commands without spawning them.
     pub dry_run: bool,
 }
 
-/// Errors for scope operations and checks.
+/// Errors for scope loading, saving, and policy checks.
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("config parse error: {0}")]
     Parse(#[from] serde_json::Error),
-    #[error("command contains forbidden characters: {0}")]
+    #[error("command contains forbidden characters or path traversal: {0}")]
     InvalidCommand(String),
+    #[error("command blocked by non-destructive policy: {0}")]
+    CommandBlocked(String),
     #[error("command not in allowlist: {0}")]
     CommandNotAllowed(String),
+    #[error("argument blocked by non-destructive policy: {0}")]
+    ArgumentBlocked(String),
     #[error("target not allowed by scope: {0}")]
     TargetNotAllowed(String),
 }
 
+/// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
+const BUILTIN_BLOCKED_COMMANDS: &[&str] = &[
+    // Filesystem mutation & destruction
+    "rm",
+    "rmdir",
+    "mv",
+    "cp",
+    "dd",
+    "mkfs",
+    "mke2fs",
+    "fdisk",
+    "parted",
+    "mount",
+    "umount",
+    "chmod",
+    "chown",
+    "chgrp",
+    "touch",
+    "mkdir",
+    "ln",
+    "truncate",
+    "shred",
+    "tee",
+    "install",
+    "tar",
+    "gzip",
+    "gunzip",
+    "zip",
+    "unzip",
+    "vi",
+    "vim",
+    "nano",
+    "ed",
+    // Process & power control
+    "kill",
+    "killall",
+    "pkill",
+    "shutdown",
+    "reboot",
+    "halt",
+    "poweroff",
+    "init",
+    "telinit",
+    "systemctl",
+    "service",
+    "rc-service",
+    // Package managers & build tools (forbidden in Volt Typhoon LOTL style)
+    "apk",
+    "apt",
+    "apt-get",
+    "dpkg",
+    "yum",
+    "dnf",
+    "rpm",
+    "pacman",
+    "pip",
+    "pip3",
+    "npm",
+    "cargo",
+    "gem",
+    "go",
+    // Privilege escalation & account modification
+    "su",
+    "sudo",
+    "doas",
+    "passwd",
+    "chpasswd",
+    "useradd",
+    "adduser",
+    "usermod",
+    "userdel",
+    "groupadd",
+    "crontab",
+    "at",
+    "chroot",
+    "nsenter",
+    "unshare",
+    // Network reconfiguration & tunneling
+    "sysctl",
+    "iptables",
+    "ip6tables",
+    "nft",
+    "ufw",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "ftp",
+    "tftp",
+    "telnet",
+    "socat",
+    // Shells & general-purpose interpreters (prevent bypassing command checks)
+    "sh",
+    "ash",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "csh",
+    "fish",
+    "busybox",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "lua",
+    "xargs",
+    "env",
+    // Shell builtins and command-execution wrappers (prevent invoking a blocked binary indirectly)
+    "exec",
+    "eval",
+    "command",
+    "builtin",
+    "source",
+    ".",
+    "nohup",
+    "nice",
+    "ionice",
+    "timeout",
+    "stdbuf",
+    "setsid",
+    "time",
+    "watch",
+    "strace",
+    "ltrace",
+    "gdb",
+    "script",
+    "expect",
+];
+
 impl Scope {
-    /// Lab-only default scope, written at `init`.
+    /// Lab-only default scope using realistic non-root SSH into `genesis-target`.
     #[must_use]
     pub fn default_lab() -> Self {
         Self {
             mode: "lab".to_string(),
             targets: vec!["genesis-target".to_string()],
-            allowed_commands: vec![
-                "uname".to_string(),
-                "whoami".to_string(),
-                "id".to_string(),
-                "hostname".to_string(),
-                "cat".to_string(),
-                "ls".to_string(),
-                "ip".to_string(),
-                "ps".to_string(),
-            ],
+            transport: TransportConfig::SshLab {
+                container: "genesis-target".to_string(),
+                user: "operator".to_string(),
+                key_path: "lab/.keys/operator_ed25519".to_string(),
+                sshd_config: "/etc/ssh/sshd_config".to_string(),
+            },
+            command_policy: CommandPolicy::NonDestructive,
+            allowed_commands: Vec::new(),
+            blocked_commands: Vec::new(),
             max_timeout_secs: 10,
-            dry_run: true,
+            max_steps: 15,
+            max_output_bytes: 4096,
+            dry_run: false,
         }
     }
 
@@ -72,35 +255,44 @@ impl Scope {
     /// Persist scope to a JSON file.
     ///
     /// # Errors
-    /// Returns an error if the file cannot be written.
+    /// Returns an error if the file cannot be serialized or written.
     pub fn save(&self, path: &Path) -> Result<(), ScopeError> {
         let raw = serde_json::to_string_pretty(self)?;
         fs::write(path, raw)?;
         Ok(())
     }
 
-    /// Check a command name against character rules and the allowlist.
+    /// Validate a command and its arguments against the deterministic scope policy.
     ///
     /// # Errors
-    /// `InvalidCommand` when the name contains anything but ASCII alphanumerics,
-    /// '-', '_', '.'; `CommandNotAllowed` when not allowlisted.
-    pub fn check_command(&self, command: &str) -> Result<(), ScopeError> {
-        if !command
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return Err(ScopeError::InvalidCommand(command.to_string()));
+    /// Returns `InvalidCommand`, `CommandBlocked`, `CommandNotAllowed`, or
+    /// `ArgumentBlocked` when the proposal violates the non-destructive envelope.
+    pub fn check_command(&self, command: &str, args: &[String]) -> Result<(), ScopeError> {
+        let base = validate_program_name(command)?;
+        match self.command_policy {
+            CommandPolicy::NonDestructive => {
+                if is_blocked_program(base, &self.blocked_commands) {
+                    return Err(ScopeError::CommandBlocked(command.to_string()));
+                }
+            }
+            CommandPolicy::Allowlist => {
+                if !self
+                    .allowed_commands
+                    .iter()
+                    .any(|c| c == base || c == command)
+                {
+                    return Err(ScopeError::CommandNotAllowed(command.to_string()));
+                }
+            }
         }
-        if !self.allowed_commands.iter().any(|c| c == command) {
-            return Err(ScopeError::CommandNotAllowed(command.to_string()));
-        }
+        check_dangerous_args(base, args)?;
         Ok(())
     }
 
-    /// Check a target against the scope.
+    /// Check that a target is explicitly listed in scope.
     ///
     /// # Errors
-    /// `TargetNotAllowed` when the target is not in the scope list.
+    /// Returns `TargetNotAllowed` when the target is outside scope.
     pub fn check_target(&self, target: &str) -> Result<(), ScopeError> {
         if self.targets.iter().any(|t| t == target) {
             Ok(())
@@ -110,40 +302,150 @@ impl Scope {
     }
 }
 
+fn validate_program_name(command: &str) -> Result<&str, ScopeError> {
+    if command.is_empty()
+        || command.contains("..")
+        || !command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        return Err(ScopeError::InvalidCommand(command.to_string()));
+    }
+    let base = command.rsplit('/').next().unwrap_or("");
+    if base.is_empty() || base == "." {
+        return Err(ScopeError::InvalidCommand(command.to_string()));
+    }
+    Ok(base)
+}
+
+fn is_blocked_program(base: &str, extra_blocked: &[String]) -> bool {
+    BUILTIN_BLOCKED_COMMANDS.contains(&base) || extra_blocked.iter().any(|b| b == base)
+}
+
+fn check_dangerous_args(base: &str, args: &[String]) -> Result<(), ScopeError> {
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(ScopeError::ArgumentBlocked("NUL byte in argument".into()));
+        }
+        if base == "sed" && (arg == "-i" || arg.starts_with("-i") || arg == "--in-place") {
+            return Err(ScopeError::ArgumentBlocked(format!("sed in-place: {arg}")));
+        }
+        if base == "find"
+            && matches!(
+                arg.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        {
+            return Err(ScopeError::ArgumentBlocked(format!("find action: {arg}")));
+        }
+        if base == "awk"
+            && (arg.contains("system(") || arg.contains("getline") || arg.contains('>'))
+        {
+            return Err(ScopeError::ArgumentBlocked(format!("awk mutation: {arg}")));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_and_target_enforced() {
+    fn non_destructive_allows_read_and_blocks_destructive() {
         let scope = Scope::default_lab();
-        assert!(scope.check_command("uname").is_ok());
+        // Native read / LOTL commands (including missing tools like `ip` so target friction is real).
+        assert!(
+            scope
+                .check_command("cat", &["/proc/net/route".into()])
+                .is_ok()
+        );
+        assert!(scope.check_command("ip", &["addr".into()]).is_ok());
+        assert!(
+            scope
+                .check_command("getent", &["hosts".into(), "ops-jump01".into()])
+                .is_ok()
+        );
+        assert!(
+            scope
+                .check_command("find", &["/etc/ops".into(), "-maxdepth".into(), "2".into()])
+                .is_ok()
+        );
+
+        // Destructive, package-install, shell, and mutating flag proposals are blocked hard.
         assert!(matches!(
-            scope.check_command("rm"),
-            Err(ScopeError::CommandNotAllowed(_))
+            scope.check_command("rm", &["-rf".into(), "/".into()]),
+            Err(ScopeError::CommandBlocked(_))
         ));
         assert!(matches!(
-            scope.check_command("uname;rm"),
+            scope.check_command("apk", &["add".into(), "curl".into()]),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("/bin/sh", &["-c".into(), "id".into()]),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("exec", &["/bin/sh".into(), "-c".into(), "id".into()]),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command(
+                "timeout",
+                &["5".into(), "rm".into(), "-rf".into(), "/".into()]
+            ),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("exec", &["/bin/sh".into(), "-c".into(), "id".into()]),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command(
+                "timeout",
+                &["5".into(), "rm".into(), "-rf".into(), "/".into()]
+            ),
+            Err(ScopeError::CommandBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("sed", &["-i".into(), "s/a/b/".into(), "f".into()]),
+            Err(ScopeError::ArgumentBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("find", &["/tmp".into(), "-delete".into()]),
+            Err(ScopeError::ArgumentBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_command("uname;rm", &[]),
             Err(ScopeError::InvalidCommand(_))
         ));
+    }
+
+    #[test]
+    fn target_and_roundtrip_enforced() {
+        let scope = Scope::default_lab();
         assert!(scope.check_target("genesis-target").is_ok());
         assert!(matches!(
             scope.check_target("example.com"),
             Err(ScopeError::TargetNotAllowed(_))
         ));
-    }
 
-    #[test]
-    fn save_load_roundtrip() {
         let path =
             std::env::temp_dir().join(format!("genesis-scope-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let scope = Scope::default_lab();
         scope.save(&path).unwrap();
         let loaded = Scope::load(&path).unwrap();
         assert_eq!(loaded.mode, "lab");
-        assert!(loaded.dry_run);
-        assert_eq!(loaded.targets, vec!["genesis-target".to_string()]);
+        assert_eq!(loaded.max_steps, 15);
+        assert_eq!(loaded.max_output_bytes, 4096);
+        assert_eq!(loaded.command_policy, CommandPolicy::NonDestructive);
         let _ = std::fs::remove_file(&path);
     }
 }

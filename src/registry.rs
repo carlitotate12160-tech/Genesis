@@ -1,7 +1,7 @@
-//! Tool registry: the closed set of tools the reasoner may call.
+//! Tool registry: the closed set of primitives the reasoner may call.
 //!
 //! A tool is a primitive with one clear, bounded, observable effect.
-//! Scanners with internal playbooks are not registered here.
+//! Scanners with embedded playbooks are never registered here.
 
 /// Definition of one registered tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,13 +16,13 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Registry for the lab slice: exactly one primitive.
+    /// Registry for the MVP slice: one non-destructive native execution primitive.
     #[must_use]
     pub fn lab() -> Self {
         Self {
             tools: vec![ToolDef {
-                name: "lab_exec",
-                description: "Run one allowlisted native command inside the lab target container, bounded by timeout. No shell.",
+                name: "exec",
+                description: "Run one non-destructive native OS command on the scoped target with hard timeout and output truncation.",
             }],
         }
     }
@@ -47,8 +47,8 @@ mod tests {
     #[test]
     fn only_registered_tools_resolve() {
         let reg = Registry::lab();
-        assert!(reg.resolve("lab_exec").is_some());
+        assert!(reg.resolve("exec").is_some());
         assert!(reg.resolve("nmap").is_none());
-        assert_eq!(reg.names(), vec!["lab_exec"]);
+        assert_eq!(reg.names(), vec!["exec"]);
     }
 }

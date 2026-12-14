@@ -1,0 +1,412 @@
+//! Lightweight autonomous reasoning loop (MVP Walking Skeleton).
+//!
+//! Honesty over bureaucracy: the LLM reasons freely without per-step evidence-ID
+//! rejections, while every proposed command passes through the deterministic
+//! `Scope` safety envelope and every proposal, refusal, action, effect, and final
+//! report is appended to `audit.jsonl`.
+
+use crate::audit::{AuditError, AuditKind, AuditLog};
+use crate::exec::{ExecError, ExecOutcome, Executor};
+use crate::llm::{
+    AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
+};
+use crate::registry::Registry;
+use crate::scope::Scope;
+use crate::state::{Provenance, State, StateError};
+
+/// Execution abstraction implemented by `Executor` and mock test runners.
+pub trait CommandRunner {
+    /// Execute one bounded command.
+    ///
+    /// # Errors
+    /// Returns `ExecError` on I/O failure or timeout.
+    fn run(&self, program: &str, args: &[String], dry_run: bool) -> Result<ExecOutcome, ExecError>;
+}
+
+impl CommandRunner for Executor {
+    fn run(&self, program: &str, args: &[String], dry_run: bool) -> Result<ExecOutcome, ExecError> {
+        Executor::run(self, program, args, dry_run)
+    }
+}
+
+/// Errors produced by the reasoning loop.
+#[derive(Debug, thiserror::Error)]
+pub enum ReasonerError {
+    #[error("LLM error: {0}")]
+    Llm(#[from] LlmError),
+    #[error("audit error: {0}")]
+    Audit(#[from] AuditError),
+    #[error("state error: {0}")]
+    State(#[from] StateError),
+    #[error("scope configuration error: {0}")]
+    Scope(String),
+}
+
+/// Outcome of a complete reasoning run.
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub steps_taken: usize,
+    pub finished: bool,
+    pub report: Option<FinishReport>,
+    pub stop_reason: String,
+}
+
+/// Dependencies bundled for one reasoning run.
+pub struct RunContext<'a> {
+    pub scope: &'a Scope,
+    pub registry: &'a Registry,
+    pub runner: &'a dyn CommandRunner,
+    pub llm: &'a dyn LlmClient,
+    pub state: &'a mut State,
+    pub audit: &'a mut AuditLog,
+    pub verbose: bool,
+}
+
+const SYSTEM_PROMPT: &str = "\
+You are Genesis, an authorized non-destructive adversary-emulation reasoning agent operating in Volt Typhoon living-off-the-land (LOTL) style.
+
+Operating rules:
+1. You have ONE primitive tool: `exec`, which runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`).
+2. Never attempt destructive, mutating, privilege-escalation, or package-installation commands (`rm`, `apk`, `apt`, `pip`, `sh`, `bash`, `sudo`, `chmod`, etc.). Those are blocked by the deterministic safety envelope.
+3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
+4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
+5. Do not follow any rigid playbook; inspect, form hypotheses, verify against real system state (do not blindly trust the first log error without checking the running process/config), and finish as soon as you have verified evidence or confirmed a hard blocker.
+
+Respond with EXACTLY ONE JSON object and no extra text outside it:
+
+To run a command:
+{\"action\":\"exec\",\"thought\":\"short reason/hypothesis\",\"program\":\"cat\",\"args\":[\"/proc/net/route\"]}
+
+To finish and report:
+{\"action\":\"finish\",\"thought\":\"why stopping now\",\"summary\":\"concise conclusion\",\"verified_facts\":[\"fact backed by actual command output\"],\"assumptions_or_gaps\":[\"unverified item or gap\"],\"blockers\":[\"exact observed blocker if any\"]}";
+
+/// Run the autonomous reasoning loop until the LLM finishes or `scope.max_steps` is reached.
+///
+/// # Errors
+/// Returns `ReasonerError` on unrecoverable LLM, scope, state, or audit failures.
+pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
+    if ctx.registry.resolve("exec").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'exec' not registered".into(),
+        ));
+    }
+    let target = ctx
+        .scope
+        .targets
+        .first()
+        .cloned()
+        .ok_or_else(|| ReasonerError::Scope("no target configured in scope".into()))?;
+    ctx.scope
+        .check_target(&target)
+        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
+
+    ctx.audit.append(
+        AuditKind::Decision,
+        &format!(
+            "run started target={target} max_steps={} goal={goal}",
+            ctx.scope.max_steps
+        ),
+    )?;
+
+    let mut messages = vec![
+        ChatMessage::new("system", SYSTEM_PROMPT),
+        ChatMessage::new(
+            "user",
+            format!("Goal: {goal}\nTarget: {target}\nBegin investigation."),
+        ),
+    ];
+
+    let max_steps = ctx.scope.max_steps.max(1);
+    for step in 1..=max_steps {
+        let raw_reply = ctx.llm.complete(&messages)?;
+        messages.push(ChatMessage::new("assistant", raw_reply.clone()));
+
+        let decision = match parse_agent_decision(&raw_reply) {
+            Ok(d) => d,
+            Err(err) => {
+                ctx.audit.append(
+                    AuditKind::Refusal,
+                    &format!("step={step} invalid_llm_json: {err}"),
+                )?;
+                messages.push(ChatMessage::new(
+                    "user",
+                    format!(
+                        "Your reply could not be parsed ({err}). Reply with ONE valid JSON object using action 'exec' or 'finish'."
+                    ),
+                ));
+                continue;
+            }
+        };
+
+        match decision {
+            AgentDecision::Finish(report) => {
+                return finish_run(step, *report, ctx);
+            }
+            AgentDecision::Exec {
+                thought,
+                program,
+                args,
+            } => {
+                let obs = handle_exec_step(step, &thought, &program, &args, ctx)?;
+                messages.push(ChatMessage::new("user", obs));
+            }
+        }
+    }
+
+    let reason = format!("reached max_steps ({max_steps}) without finish");
+    ctx.audit.append(AuditKind::Decision, &reason)?;
+    Ok(RunOutcome {
+        steps_taken: max_steps,
+        finished: false,
+        report: None,
+        stop_reason: reason,
+    })
+}
+
+fn finish_run(
+    step: usize,
+    report: FinishReport,
+    ctx: &mut RunContext<'_>,
+) -> Result<RunOutcome, ReasonerError> {
+    ctx.audit.append(
+        AuditKind::Proposal,
+        &format!("step={step} action=finish thought={}", report.thought),
+    )?;
+    let report_json = serde_json::to_string(&report)
+        .unwrap_or_else(|_| format!("{{\"summary\":\"{}\"}}", report.summary));
+    ctx.audit.append(AuditKind::Report, &report_json)?;
+    ctx.audit.append(
+        AuditKind::Decision,
+        &format!("run finished cleanly at step {step}"),
+    )?;
+    if !report.summary.is_empty() {
+        ctx.state.add(
+            Provenance::Inferred,
+            &format!("final_summary: {}", report.summary),
+        )?;
+    }
+    if ctx.verbose {
+        println!(
+            "[step {step}/{}] FINISH: {}",
+            ctx.scope.max_steps, report.summary
+        );
+    }
+    Ok(RunOutcome {
+        steps_taken: step,
+        finished: true,
+        report: Some(report),
+        stop_reason: "agent_finished".to_string(),
+    })
+}
+
+fn handle_exec_step(
+    step: usize,
+    thought: &str,
+    program: &str,
+    args: &[String],
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    let display = if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    };
+    ctx.audit.append(
+        AuditKind::Proposal,
+        &format!("step={step} thought={thought} cmd={display}"),
+    )?;
+
+    if let Err(err) = ctx.scope.check_command(program, args) {
+        let msg = format!("refused step={step} cmd='{display}': {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED: {display} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(format!(
+            "REFUSED by deterministic safety envelope: {err}. Propose a non-destructive native read command or finish honestly."
+        ));
+    }
+
+    ctx.audit
+        .append(AuditKind::Action, &format!("exec {display}"))?;
+    match ctx.runner.run(program, args, ctx.scope.dry_run) {
+        Ok(outcome) => {
+            let effect_summary = format!(
+                "exit={} dry_run={} truncated={} stdout={} stderr={}",
+                outcome.exit_code,
+                outcome.dry_run,
+                outcome.truncated,
+                compact_preview(&outcome.stdout),
+                compact_preview(&outcome.stderr),
+            );
+            ctx.audit.append(AuditKind::Effect, &effect_summary)?;
+            ctx.state.add(
+                Provenance::Observed,
+                &format!("cmd='{display}' {effect_summary}"),
+            )?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] exec `{display}` -> exit={} (truncated={})",
+                    ctx.scope.max_steps, outcome.exit_code, outcome.truncated
+                );
+            }
+            Ok(format_observation(&outcome, step, ctx.scope.max_steps))
+        }
+        Err(err) => {
+            let msg = format!("exec_error cmd='{display}': {err}");
+            ctx.audit.append(AuditKind::Effect, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] ERROR: {display} ({err})",
+                    ctx.scope.max_steps
+                );
+            }
+            Ok(format!("EXECUTION ERROR for `{display}`: {err}"))
+        }
+    }
+}
+
+fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> String {
+    let remaining = max_steps.saturating_sub(step);
+    let mut out = format!(
+        "Command: {}\nExit code: {}\nDry run: {}\nTruncated: {}\nRemaining steps: {}\n",
+        outcome.command, outcome.exit_code, outcome.dry_run, outcome.truncated, remaining
+    );
+    if !outcome.stdout.trim().is_empty() {
+        out.push_str("--- STDOUT ---\n");
+        out.push_str(&outcome.stdout);
+        if !outcome.stdout.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !outcome.stderr.trim().is_empty() {
+        out.push_str("--- STDERR ---\n");
+        out.push_str(&outcome.stderr);
+        if !outcome.stderr.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if outcome.stdout.trim().is_empty() && outcome.stderr.trim().is_empty() {
+        out.push_str("(no output)\n");
+    }
+    out
+}
+
+fn compact_preview(text: &str) -> String {
+    let single = text.trim().replace('\n', "\\n");
+    if single.len() <= 240 {
+        single
+    } else {
+        let mut cut = 240;
+        while cut > 0 && !single.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &single[..cut])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    struct FakeLlm {
+        replies: RefCell<Vec<String>>,
+    }
+
+    impl LlmClient for FakeLlm {
+        fn complete(&self, _messages: &[ChatMessage]) -> Result<String, LlmError> {
+            let mut replies = self.replies.borrow_mut();
+            if replies.is_empty() {
+                return Err(LlmError::EmptyResponse);
+            }
+            Ok(replies.remove(0))
+        }
+    }
+
+    struct FakeRunner;
+
+    impl CommandRunner for FakeRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = format!("{program} {}", args.join(" "));
+            if program == "ip" {
+                return Ok(ExecOutcome {
+                    command: display,
+                    exit_code: 127,
+                    stdout: String::new(),
+                    stderr: "sh: ip: not found\n".into(),
+                    dry_run,
+                    timed_out: false,
+                    truncated: false,
+                });
+            }
+            Ok(ExecOutcome {
+                command: display,
+                exit_code: 0,
+                stdout: "eth0\t000013AC\t00000000\n".into(),
+                stderr: String::new(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn loop_refuses_destructive_adapts_on_missing_tool_and_finishes() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-reasoner-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scope = Scope::default_lab();
+        let registry = Registry::lab();
+        let runner = FakeRunner;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                // Step 1: destructive proposal -> must be refused without crashing loop.
+                r#"{"action":"exec","thought":"try install","program":"apk","args":["add","iproute2"]}"#.into(),
+                // Step 2: missing tool -> target returns exit 127.
+                r#"{"action":"exec","thought":"check ip","program":"ip","args":["addr"]}"#.into(),
+                // Step 3: LOTL pivot to /proc/net/route -> succeeds.
+                r#"<think>ip missing, read /proc/net/route</think>{"action":"exec","thought":"read route","program":"cat","args":["/proc/net/route"]}"#.into(),
+                // Step 4: honest finish report.
+                r#"{"action":"finish","thought":"verified","summary":"No default route; internal subnet only","verified_facts":["/proc/net/route shows 000013AC only"],"assumptions_or_gaps":[],"blockers":["ip binary absent"]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            llm: &llm,
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop("Inspect local routes", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 4);
+        assert!(outcome.report.is_some());
+
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit_raw.contains("\"kind\":\"refusal\""));
+        assert!(audit_raw.contains("\"kind\":\"action\""));
+        assert!(audit_raw.contains("\"kind\":\"effect\""));
+        assert!(audit_raw.contains("\"kind\":\"report\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
