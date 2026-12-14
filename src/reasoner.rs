@@ -140,7 +140,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         .check_target(&target)
         .map_err(|e| ReasonerError::Scope(e.to_string()))?;
 
-    ctx.audit.append_run_started(RunInfo {
+    ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
         max_steps: ctx.scope.max_steps,
         goal: goal.to_string(),

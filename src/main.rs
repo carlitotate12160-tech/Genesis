@@ -17,6 +17,7 @@ use genesis::connect::{ConnectRunner, ScopeConnector};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
+use genesis::redact::{RedactingLlm, redact_secrets};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
 use genesis::score::{format_score_line, score_run_dir, score_runs_under};
@@ -163,22 +164,22 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         outcome.truncated,
         outcome.stdout.trim()
     );
+    // Invariant 6: redact secrets before the summary is printed or persisted.
+    let summary = redact_secrets(&summary).text;
     state.add(Provenance::Observed, &summary)?;
     audit.append(AuditKind::Action, &format!("exec {}", outcome.command))?;
-    audit.append(
-        AuditKind::Effect,
-        &format!(
-            "exit={} timed_out={} truncated={} stdout={} stderr={}",
-            outcome.exit_code,
-            outcome.timed_out,
-            outcome.truncated,
-            outcome.stdout.trim(),
-            outcome.stderr.trim()
-        ),
-    )?;
+    let effect = format!(
+        "exit={} timed_out={} truncated={} stdout={} stderr={}",
+        outcome.exit_code,
+        outcome.timed_out,
+        outcome.truncated,
+        outcome.stdout.trim(),
+        outcome.stderr.trim()
+    );
+    audit.append(AuditKind::Effect, &redact_secrets(&effect).text)?;
     println!("{summary}");
     if !outcome.stderr.trim().is_empty() {
-        eprintln!("{}", outcome.stderr.trim());
+        eprintln!("{}", redact_secrets(&outcome.stderr).text.trim());
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -321,7 +322,9 @@ fn run_loop_guarded(
         scope.max_steps,
         scope.dry_run
     );
-    let llm = OpenAiCompatClient::new(llm_config.clone());
+    // Invariant 6: wrap the production client so every outbound wire message
+    // is redacted (ADR-007), regardless of which code built the context.
+    let llm = RedactingLlm::new(OpenAiCompatClient::new(llm_config.clone()));
     let executor = Executor::from_transport(
         scope.transport.clone(),
         scope.max_timeout_secs,
@@ -409,6 +412,8 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
                 outcome.truncated,
                 outcome.body.trim()
             );
+            // Invariant 6: redact secrets before the summary is printed or persisted.
+            let summary = redact_secrets(&summary).text;
             audit.append(AuditKind::Action, &format!("connect_bounded {url}"))?;
             audit.append(AuditKind::Effect, &summary)?;
             state.add(Provenance::Observed, &summary)?;
@@ -474,7 +479,7 @@ fn usage() {
     eprintln!("  genesis observe <run-dir> <content>");
     eprintln!("  genesis exec <run-dir> [--dry-run] <program> [args...]");
     eprintln!(
-        "  genesis run <run-dir> --goal \"<objective>\" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]"
+        "  genesis run <run-dir> --goal \"<goal>\" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]"
     );
     eprintln!("  genesis show <run-dir>");
     eprintln!("  genesis connect <run-dir> [--dry-run] <url>");

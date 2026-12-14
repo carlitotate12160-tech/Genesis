@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redact::redact_secrets;
+
 /// Provenance label of a state entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,13 +77,15 @@ impl State {
 
     /// Add an entry with the given provenance label and persist it.
     ///
+    /// The content is redacted for secrets before persisting (invariant 6).
+    ///
     /// # Errors
     /// Returns an error if the entry cannot be serialized or written.
     pub fn add(&mut self, provenance: Provenance, content: &str) -> Result<StateEntry, StateError> {
         let entry = StateEntry {
             id: format!("e{}", self.next_id),
             provenance,
-            content: content.to_string(),
+            content: redact_secrets(content).text,
         };
         self.next_id += 1;
         let mut line = serde_json::to_string(&entry)?;
@@ -165,6 +169,23 @@ mod tests {
         assert_eq!(st2.entries().len(), 2);
         let e3 = st2.add(Provenance::Inferred, "net=offline").unwrap();
         assert_eq!(e3.id, "e3");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_redacts_secrets_from_persisted_content() {
+        let path = temp_state("redact");
+        let _ = std::fs::remove_file(&path);
+        let mut st = State::open(&path).unwrap();
+        // gitleaks:allow (fragment-assembled fake credential, not a real secret)
+        let secret = concat!("hunter", "2");
+        let e = st
+            .add(Provenance::Observed, &format!("cfg PASSWORD={secret}"))
+            .unwrap();
+        assert!(!e.content.contains(secret));
+        assert!(e.content.contains("[REDACTED:password]"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret));
         let _ = std::fs::remove_file(&path);
     }
 }

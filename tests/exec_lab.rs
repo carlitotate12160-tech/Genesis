@@ -1,5 +1,8 @@
 //! Executor integration tests against real Docker lab containers.
-//! Skips gracefully when Docker or the dirty lab is unavailable (e.g., CI runners).
+//!
+//! Local runs without Docker/lab skip gracefully. The CI lab job sets
+//! `GENESIS_LAB_REQUIRED=1`, which turns a missing prerequisite into a hard
+//! test failure, so a green CI job proves the SSH path was really exercised.
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -7,6 +10,11 @@ use std::process::Command;
 
 use genesis::exec::Executor;
 use genesis::scope::Scope;
+
+/// CI lab job sets this: missing lab prerequisites must fail, not skip.
+fn lab_required() -> bool {
+    std::env::var("GENESIS_LAB_REQUIRED").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
 
 fn docker_available() -> bool {
     Command::new("docker")
@@ -32,6 +40,10 @@ fn dirty_lab_ready() -> bool {
 #[test]
 fn exec_runs_inside_lab_container_when_docker_available() {
     if !docker_available() {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but docker is not available"
+        );
         eprintln!("docker not available; skipping live lab exec test");
         return;
     }
@@ -68,6 +80,11 @@ fn exec_runs_inside_lab_container_when_docker_available() {
 #[test]
 fn ssh_lab_exec_runs_as_non_root_operator_when_lab_running() {
     if !dirty_lab_ready() {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but dirty lab is not ready \
+             (lab/.keys/operator_ed25519 missing or genesis-target not healthy)"
+        );
         eprintln!("dirty lab not running; skipping non-root SSH lab test");
         return;
     }

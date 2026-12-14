@@ -10,24 +10,69 @@ permissions:
 
 jobs:
   check:
-    name: fmt + clippy + test
+    name: fmt + clippy + test (locked)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # Actions are pinned to commit SHAs for reproducibility (ADR-000).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
-      - run: cargo test --doc
+      # --locked: CI must use the dependency resolution from Cargo.lock.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all-targets --locked
+      - run: cargo test --doc --locked
+
+  lab:
+    name: dirty lab + live SSH tests (prerequisites required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Prerequisites are mandatory in this job: a missing one fails the job
+      # instead of letting the SSH tests silently skip.
+      - name: Verify lab prerequisites (fail if missing)
+        run: |
+          command -v docker >/dev/null 2>&1 || { echo "::error::docker CLI not available"; exit 1; }
+          docker compose version >/dev/null 2>&1 || { echo "::error::docker compose plugin not available"; exit 1; }
+          test -f lab/docker-compose.yml || { echo "::error::lab/docker-compose.yml missing"; exit 1; }
+          test -f lab/setup-keys.sh || { echo "::error::lab/setup-keys.sh missing"; exit 1; }
+      - name: Generate disposable lab SSH keypair
+        run: sh lab/setup-keys.sh
+      - name: Build and start the dirty lab
+        run: docker compose -f lab/docker-compose.yml up -d --build
+      - name: Wait until both lab containers are healthy (fail otherwise)
+        run: |
+          for i in $(seq 1 90); do
+            t=$(docker inspect --format='{{.State.Health.Status}}' genesis-target 2>/dev/null || true)
+            s=$(docker inspect --format='{{.State.Health.Status}}' genesis-internal-svc 2>/dev/null || true)
+            if [ "$t" = "healthy" ] && [ "$s" = "healthy" ]; then
+              echo "dirty lab healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f lab/docker-compose.yml ps
+          docker compose -f lab/docker-compose.yml logs --tail=200
+          echo "::error::dirty lab did not become healthy in time"
+          exit 1
+      # GENESIS_LAB_REQUIRED=1 makes tests/exec_lab.rs fail (not skip) when the
+      # lab is unavailable, so a green job proves the SSH path was exercised.
+      - name: Run tests against the live lab
+        env:
+          GENESIS_LAB_REQUIRED: "1"
+        run: cargo test --locked --all-targets
 
   secrets:
     name: gitleaks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2.3.9
+      # v3.0.0 runs on node24; v2.3.9 used the deprecated node20 runtime.
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
