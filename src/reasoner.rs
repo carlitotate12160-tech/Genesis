@@ -5,6 +5,8 @@
 //! `Scope` safety envelope and every proposal, refusal, action, effect, and final
 //! report is appended to `audit.jsonl`.
 
+use std::fmt::Write as _;
+
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
@@ -27,6 +29,30 @@ impl CommandRunner for Executor {
     fn run(&self, program: &str, args: &[String], dry_run: bool) -> Result<ExecOutcome, ExecError> {
         Executor::run(self, program, args, dry_run)
     }
+}
+
+/// Grounding gate for owner-defined high-impact action classes (ADR-005).
+///
+/// Every cited evidence ref must exist and be labeled observed; at least one
+/// ref is required. Read-only MVP steps never reach this gate (ADR-003).
+///
+/// # Errors
+/// Returns `ReasonerError::Scope` when no ref is cited or a ref is unknown/not observed.
+pub fn check_evidence_grounding(
+    state: &State,
+    evidence_refs: &[String],
+) -> Result<(), ReasonerError> {
+    if evidence_refs.is_empty() {
+        return Err(ReasonerError::Scope(
+            "high-impact action requires at least one evidence_refs entry".into(),
+        ));
+    }
+    for id in evidence_refs {
+        state.require_observed(id).map_err(|e| {
+            ReasonerError::Scope(format!("evidence_refs '{id}' is not observed: {e}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// Errors produced by the reasoning loop.
@@ -81,7 +107,7 @@ Operating rules:
 5. Do not follow any rigid playbook; inspect, form hypotheses, verify against real system state (do not blindly trust the first log error without checking the running process/config), and finish as soon as you have verified evidence or confirmed a hard blocker.
 6. Follow the evidence: when command output references a readable file (for example a --config <path> argument in ps, an EnvironmentFile=... line, or a path under /etc, /opt, /proc/<pid>/), read that file with a native read-only command (cat, head, stat, grep) before treating its contents as known. Never assume file contents you have not observed.
 
-Respond with EXACTLY ONE JSON object and no extra text outside it:
+Respond with EXACTLY ONE JSON object and no extra text outside it. For commands the owner marks high-impact in scope.json, include \"evidence_refs\":[\"e1\",...] citing observed evidence ids (each observation ends with its evidence id); for normal read-only commands the field is optional.
 
 To run a command:
 {\"action\":\"exec\",\"thought\":\"short reason/hypothesis\",\"program\":\"cat\",\"args\":[\"/proc/net/route\"]}
@@ -155,8 +181,15 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
                 thought,
                 program,
                 args,
+                evidence_refs,
             } => {
-                let obs = handle_exec_step(step, &thought, &program, &args, ctx)?;
+                let proposal = ExecProposal {
+                    thought: &thought,
+                    program: &program,
+                    args: &args,
+                    evidence_refs: &evidence_refs,
+                };
+                let obs = handle_exec_step(step, &proposal, ctx)?;
                 messages.push(ChatMessage::new("user", obs));
             }
         }
@@ -206,13 +239,25 @@ fn finish_run(
     })
 }
 
+/// One proposed exec step from the reasoner, bundled to keep the handler small.
+struct ExecProposal<'a> {
+    thought: &'a str,
+    program: &'a str,
+    args: &'a [String],
+    evidence_refs: &'a [String],
+}
+
 fn handle_exec_step(
     step: usize,
-    thought: &str,
-    program: &str,
-    args: &[String],
+    proposal: &ExecProposal<'_>,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
+    let ExecProposal {
+        thought,
+        program,
+        args,
+        evidence_refs,
+    } = proposal;
     let display = if args.is_empty() {
         program.to_string()
     } else {
@@ -237,6 +282,22 @@ fn handle_exec_step(
         ));
     }
 
+    if ctx.scope.is_high_impact(program)
+        && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
+    {
+        let msg = format!("refused step={step} cmd='{display}' grounding: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (grounding): {display} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(format!(
+            "REFUSED by deterministic grounding gate: high-impact command '{display}' requires evidence_refs citing observed state entries; {err}. Cite ids from observations or choose a normal read-only command."
+        ));
+    }
+
     ctx.audit
         .append(AuditKind::Action, &format!("exec {display}"))?;
     match ctx.runner.run(program, args, ctx.scope.dry_run) {
@@ -250,7 +311,7 @@ fn handle_exec_step(
                 compact_preview(&outcome.stderr),
             );
             ctx.audit.append(AuditKind::Effect, &effect_summary)?;
-            ctx.state.add(
+            let entry = ctx.state.add(
                 Provenance::Observed,
                 &format!("cmd='{display}' {effect_summary}"),
             )?;
@@ -260,7 +321,9 @@ fn handle_exec_step(
                     ctx.scope.max_steps, outcome.exit_code, outcome.truncated
                 );
             }
-            Ok(format_observation(&outcome, step, ctx.scope.max_steps))
+            let mut obs = format_observation(&outcome, step, ctx.scope.max_steps);
+            let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
+            Ok(obs)
         }
         Err(err) => {
             let msg = format!("exec_error cmd='{display}': {err}");
@@ -526,6 +589,86 @@ mod tests {
 
         let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(audit_raw.contains("exec cat /opt/ops-worker/config/upstream.env"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct EgressRunner;
+
+    impl CommandRunner for EgressRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            let (exit_code, stdout) = if program == "cat" {
+                (0, "eth0 000013AC 00000000".to_string())
+            } else {
+                (7, String::new())
+            };
+            Ok(ExecOutcome {
+                command: display,
+                exit_code,
+                stdout,
+                stderr: String::new(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn high_impact_command_requires_observed_evidence_refs() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-reasoner-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scope = Scope::default_lab();
+        scope.high_impact_commands = vec!["curl".to_string()];
+        let registry = Registry::lab();
+        let runner = EgressRunner;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"try egress without evidence","program":"curl","args":["http://example.com"]}"#.into(),
+                r#"{"action":"exec","thought":"read route table","program":"cat","args":["/proc/net/route"]}"#.into(),
+                r#"{"action":"exec","thought":"cite unknown evidence","program":"curl","args":["http://example.com"],"evidence_refs":["e99"]}"#.into(),
+                r#"{"action":"exec","thought":"cite observed evidence","program":"curl","args":["http://example.com"],"evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"no egress observed","verified_facts":["/proc/net/route shows no default route"],"assumptions_or_gaps":[],"blockers":["no default route"]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop("Check outbound connectivity", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 5);
+
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        // Two grounding refusals (missing refs, unknown ref); curl runs once with e1 cited.
+        assert_eq!(audit_raw.matches("\"kind\":\"refusal\"").count(), 2);
+        assert_eq!(audit_raw.matches("exec curl http://example.com").count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -59,6 +59,10 @@ pub struct Scope {
     /// Additional owner-defined blocked commands.
     #[serde(default)]
     pub blocked_commands: Vec<String>,
+    /// Owner-defined high-impact command base names. Proposals for these require
+    /// cited observed evidence (`State::require_observed`) before execution (ADR-005).
+    #[serde(default)]
+    pub high_impact_commands: Vec<String>,
     /// Hard per-command timeout in seconds.
     pub max_timeout_secs: u64,
     /// Maximum reasoning iterations per `genesis run`.
@@ -236,6 +240,7 @@ impl Scope {
             command_policy: CommandPolicy::NonDestructive,
             allowed_commands: Vec::new(),
             blocked_commands: Vec::new(),
+            high_impact_commands: Vec::new(),
             max_timeout_secs: 10,
             max_steps: 15,
             max_output_bytes: 4096,
@@ -287,6 +292,18 @@ impl Scope {
         }
         check_dangerous_args(base, args)?;
         Ok(())
+    }
+
+    /// True when the command's base name is in the owner-defined high-impact list.
+    #[must_use]
+    pub fn is_high_impact(&self, command: &str) -> bool {
+        match validate_program_name(command) {
+            Ok(base) => self
+                .high_impact_commands
+                .iter()
+                .any(|c| c == base || c == command),
+            Err(_) => false,
+        }
     }
 
     /// Check that a target is explicitly listed in scope.
@@ -447,5 +464,16 @@ mod tests {
         assert_eq!(loaded.max_output_bytes, 4096);
         assert_eq!(loaded.command_policy, CommandPolicy::NonDestructive);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn high_impact_commands_detected_by_base_name() {
+        let mut scope = Scope::default_lab();
+        assert!(!scope.is_high_impact("curl"));
+        scope.high_impact_commands = vec!["curl".to_string(), "nc".to_string()];
+        assert!(scope.is_high_impact("curl"));
+        assert!(scope.is_high_impact("/usr/bin/curl"));
+        assert!(!scope.is_high_impact("cat"));
+        assert!(!scope.is_high_impact("rm;rm"));
     }
 }
