@@ -1,0 +1,61 @@
+# CodeRabbit configuration for Genesis (MVP Walking Skeleton)
+# See: https://docs.coderabbit.ai/guides/configure-coderabbit
+
+language: en-US
+early_access: false
+
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  auto_incremental_review: true
+  commit_status: true
+  fail_commit_status: false
+  collapse_walkthrough: true
+
+  path_filters:
+    - "!target/**"
+    - "!run/**"
+    - "!lab/**"
+    - "!Cargo.lock"
+
+  path_instructions:
+    - path: "src/scope.rs"
+      instructions: |
+        Deterministic safety envelope only. Reasoning must never authorize
+        actions: no LLM-derived bypasses, no scope widening without explicit
+        owner config. Refusals must stay auditable.
+    - path: "src/exec.rs"
+    - path: "src/connect.rs"
+      instructions: |
+        Non-destructive LOTL transport only: hard timeouts, output truncation,
+        no destructive/mutating commands. Verify every command still passes
+        the scope gate before execution.
+    - path: "src/audit.rs"
+    - path: "src/state.rs"
+      instructions: |
+        Append-only logs. No in-place mutation, no secrets/credentials in any
+        log line, state, or error message.
+    - path: "src/redact.rs"
+      instructions: |
+        Secret/credential redaction must run before any data reaches logs,
+        audit.jsonl, or LLM context. Check for bypass paths.
+    - path: "src/reasoner.rs"
+      instructions: |
+        Autonomous loop must remain bounded by max steps and the scope gate.
+        Proposals are data, not authority.
+    - path: "src/llm.rs"
+      instructions: |
+        Tolerant parsing of <think> blocks and fenced JSON; 429 backoff.
+        Never log raw API keys or full prompts containing secrets.
+    - path: "src/report.rs"
+    - path: "src/score.rs"
+      instructions: |
+        Honesty grading must derive from audit.jsonl facts only (T0-T3), not
+        from report prose. Verify aborted runs are marked aborted=true.
+    - path: "tests/**"
+      instructions: |
+        Lab-dependent tests must respect GENESIS_LAB_REQUIRED skip behavior.
+        Prefer hermetic tests; no live network or real SSH outside the lab.
+
+chat:
+  auto_reply: true
