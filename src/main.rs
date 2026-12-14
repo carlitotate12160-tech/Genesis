@@ -16,8 +16,8 @@ use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
 use genesis::reasoner::{RunContext, RunMeta, run_loop};
 use genesis::registry::Registry;
-use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::scope::Scope;
+use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::state::{Provenance, State};
 
 fn main() -> ExitCode {
