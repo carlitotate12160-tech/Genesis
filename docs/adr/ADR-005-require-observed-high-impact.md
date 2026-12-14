@@ -1,6 +1,6 @@
 # ADR-005: require_observed wired only for owner-defined high-impact action classes
 
-- Status: PROPOSED (owner queue approval 2026-12-14; flips to ACCEPTED after this slice passes review + CI)
+- Status: ACCEPTED (implemented by PR #11, squash 8d38300, CI green 2026-12-14)
 - Date: 2026-12-14
 
 ## Context
