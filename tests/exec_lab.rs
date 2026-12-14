@@ -12,8 +12,7 @@ fn docker_available() -> bool {
     Command::new("docker")
         .arg("info")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success())
 }
 
 fn dirty_lab_ready() -> bool {
@@ -27,8 +26,7 @@ fn dirty_lab_ready() -> bool {
             "genesis-target",
         ])
         .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy")
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy")
 }
 
 #[test]
