@@ -18,6 +18,10 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      - name: fmt-diff annotations (debug)
+        if: failure()
+        run: |
+          cargo fmt --check 2>&1 | awk '/^Diff in / { f=$3; sub(/^.*Genesis\//,"",f); match($0,/line [0-9]+/); l=substr($0,RSTART+5,RLENGTH-5); printf "::error file=%s,line=%s::cargo fmt --check diff\n", f, l }' || true
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo install cargo-nextest --locked
       - run: cargo nextest run --all-targets
