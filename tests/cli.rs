@@ -114,6 +114,11 @@ fn run_reports_missing_api_key_cleanly() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("MISTRAL_API_KEY"), "stderr was: {stderr}");
 
+    // The abort must be recorded in the audit log, not vanish silently.
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""kind":"error""#), "audit was: {audit}");
+    assert!(audit.contains("run aborted"), "audit was: {audit}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

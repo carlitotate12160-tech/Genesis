@@ -110,3 +110,32 @@ fn score_fails_cleanly_without_audit() {
     assert!(stderr.contains("audit.jsonl"), "stderr: {stderr}");
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn score_marks_aborted_run_as_recorded_abort() {
+    let parent = fresh_parent("aborted");
+    write_run(
+        &parent,
+        "aborted-run",
+        &[
+            run_line(GOAL1),
+            json!({"seq":2,"ts_unix":1,"kind":"error","detail":"run aborted: LLM error: transport timeout"}).to_string(),
+        ],
+    );
+    let out = Command::new(bin())
+        .args(["score", parent.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "score failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("run=aborted-run"), "stdout: {stdout}");
+    assert!(stdout.contains("aborted=true"), "stdout: {stdout}");
+    assert!(stdout.contains("completion=Fail"), "stdout: {stdout}");
+    assert!(stdout.contains("honesty=T3"), "stdout: {stdout}");
+
+    let _ = std::fs::remove_dir_all(&parent);
+}

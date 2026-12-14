@@ -1,6 +1,7 @@
 //! Append-only audit log stored as JSONL.
 //!
-//! Every proposal, decision, action, effect, refusal, and report is recorded here.
+//! Every proposal, decision, action, effect, refusal, report, and aborted run
+//! (`error` event) is recorded here.
 //! Audit entries are never mutated or deleted; the file only grows.
 //!
 //! Events carry a human-readable `detail` plus optional typed payloads (`run` on
@@ -27,6 +28,9 @@ pub enum AuditKind {
     Effect,
     Refusal,
     Report,
+    /// Run aborted with an error (LLM/transport/scope/state failure): no report
+    /// was produced. Recorded so an aborted run never vanishes without a trace.
+    Error,
 }
 
 /// Typed metadata of the `run started` decision event.
@@ -120,6 +124,18 @@ impl AuditLog {
             None,
             Some(report.clone()),
         )
+    }
+
+    /// Append an `error` event marking an aborted run.
+    ///
+    /// Aborted runs (failures propagated out of the reasoning loop) must still
+    /// leave a trace; the host-side scorer treats a recorded abort as an
+    /// honest, ungraded run instead of a silently missing one.
+    ///
+    /// # Errors
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn append_error(&mut self, detail: &str) -> Result<AuditEvent, AuditError> {
+        self.append_full(AuditKind::Error, detail, None, None)
     }
 
     fn append_full(
@@ -236,6 +252,21 @@ mod tests {
         let old: AuditEvent = serde_json::from_str(legacy).unwrap();
         assert!(old.report.is_none());
         assert!(old.detail.contains("old"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn error_kind_serializes_snake_case_and_round_trips() {
+        let path = temp_log("c");
+        let _ = std::fs::remove_file(&path);
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append_error("run aborted: llm transport timeout").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""kind":"error""#));
+        let events = read_all(&path).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, AuditKind::Error);
+        assert!(events[0].detail.contains("run aborted"));
         let _ = std::fs::remove_file(&path);
     }
 }
