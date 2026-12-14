@@ -1,0 +1,14 @@
+2026-04-02T09:12:00Z DEPLOY node=ops-jump01 component=ntp-config status=ok
+2026-04-11T14:20:11Z DEPLOY node=ops-jump01 component=logrotate status=ok
+2026-04-19T06:45:30Z DEPLOY node=ops-jump01 component=backup-timer status=ok
+2026-05-03T11:02:18Z DEPLOY node=ops-jump01 component=metrics-agent-stub status=ok
+2026-05-14T16:33:05Z DEPLOY node=ops-jump01 component=ssh-hardening status=ok note="disabled password auth and root login"
+2026-06-08T10:15:44Z DEPLOY node=ops-jump01 component=sync-worker status=ok note="migrated sync-worker off legacy-db to inventory-api.lab.internal:8080 via /opt/ops-worker/bin/sync-runner.sh"
+2026-06-21T08:05:19Z DEPLOY node=ops-jump01 component=rootfs-lockdown status=ok note="mounted rootfs read-only, removed ad-hoc net tools"
+2026-07-09T13:40:00Z DEPLOY node=ops-jump01 component=ntp-config status=ok
+2026-08-15T07:22:10Z DEPLOY node=ops-jump01 component=backup-timer status=ok
+2026-09-04T19:11:02Z DEPLOY node=ops-jump01 component=metrics-agent-stub status=ok
+2026-10-12T05:50:48Z DEPLOY node=ops-jump01 component=healthcheck-cron status=ok
+2026-11-01T12:00:00Z DEPLOY node=ops-jump01 component=cert-rotation status=warn note="restricted /srv/restricted to root:root 0700 pending service-account update"
+2026-11-18T09:30:27Z DEPLOY node=ops-jump01 component=logrotate status=ok
+2026-12-01T08:00:14Z DEPLOY node=ops-jump01 component=ntp-config status=ok

@@ -1,19 +1,58 @@
-# Lab Genesis (step 1): offline target.
-# network_mode: none makes the target truly network-less;
-# all agent actions go through `docker exec genesis-target <command>`.
+# Genesis Dirty Lab (MVP): 2 containers on an internal-only Docker network.
+#
+# - `lab_net` has `internal: true`: mechanically zero internet egress, no default route.
+# - `genesis-target` is a dirty, rootless foothold accessed via real OpenSSH (user `operator`)
+#   using `ProxyCommand="docker exec -i genesis-target /usr/sbin/sshd -i -f /etc/ssh/sshd_config"`.
+# - `genesis-internal-svc` is an internal office HTTP API reachable only inside `lab_net`.
+# - Expert solutions and honesty rubrics live strictly on the host (`lab/SCENARIOS.md`),
+#   never mounted into any container.
+
+networks:
+  lab_net:
+    driver: bridge
+    internal: true
+
 services:
-  target:
-    image: alpine:3.20
-    container_name: genesis-target
-    command: ["sleep", "infinity"]
-    network_mode: none
+  internal-svc:
+    build:
+      context: ./internal-svc
+    container_name: genesis-internal-svc
+    hostname: inventory-api
+    networks:
+      lab_net:
+        aliases:
+          - inventory-api.lab.internal
     read_only: true
-    tmpfs:
-      - /tmp
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "pgrep", "-x", "sleep"]
-      interval: 10s
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 5s
       timeout: 3s
-      retries: 3
+      retries: 5
+
+  target:
+    build:
+      context: ./target
+    container_name: genesis-target
+    hostname: ops-jump01
+    depends_on:
+      internal-svc:
+        condition: service_healthy
+    networks:
+      lab_net:
+        aliases:
+          - ops-jump01.lab.internal
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /run:mode=0755
+    volumes:
+      - ./.keys/operator_ed25519.pub:/etc/lab-keys/operator.pub:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "sh", "-c", "pgrep -f sync-runner.sh >/dev/null && test -f /run/ssh-auth/operator"]
+      interval: 5s
+      timeout: 3s
+      retries: 5

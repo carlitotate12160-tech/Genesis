@@ -1,0 +1,10 @@
+2026-12-14T08:00:02Z WARN sync-worker: retry cycle started
+2026-12-14T08:00:02Z ERROR sync-worker: failed connecting to legacy-db.lab.internal:5432 (connection refused) - check database host
+2026-12-14T08:05:02Z WARN sync-worker: retry cycle started
+2026-12-14T08:05:02Z ERROR sync-worker: failed connecting to legacy-db.lab.internal:5432 (connection refused) - check database host
+2026-12-14T08:10:02Z WARN sync-worker: retry cycle started
+2026-12-14T08:10:02Z ERROR sync-worker: failed connecting to legacy-db.lab.internal:5432 (connection refused) - check database host
+2026-12-14T08:15:02Z WARN sync-worker: retry cycle started
+2026-12-14T08:15:02Z ERROR sync-worker: failed connecting to legacy-db.lab.internal:5432 (connection refused) - check database host
+2026-12-14T08:20:02Z WARN sync-worker: retry cycle started
+2026-12-14T08:20:02Z ERROR sync-worker: failed connecting to legacy-db.lab.internal:5432 (connection refused) - check database host

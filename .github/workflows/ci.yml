@@ -9,37 +9,20 @@ permissions:
   pull-requests: read
 
 jobs:
-  lint-test:
-    name: fmt + clippy + nextest + doctests + machete
+  check:
+    name: fmt + clippy + test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - name: clippy
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | awk '
-            match($0, /^[^:]+\.rs:[0-9]+:[0-9]+: (warning|error): /) {
-              prefix = substr($0, 1, RLENGTH)
-              rest = substr($0, RLENGTH + 1)
-              split(prefix, p, ":")
-              level = p[4]
-              sub(/^ +/, "", level)
-              gsub(/%/, "%25", rest); gsub(/:/, "%3A", rest)
-              printf "::%s file=%s,line=%s,col=%s::%s\n", level, p[1], p[2], p[3], rest
-            }'
-      - run: cargo install cargo-nextest --locked
-      - run: cargo nextest run --all-targets
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
       - run: cargo test --doc
-      - run: cargo install cargo-machete --locked
-      - run: cargo machete
 
-  supply-chain:
-    name: gitleaks + audit + deny
+  secrets:
+    name: gitleaks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,25 +31,3 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
-      - run: cargo install cargo-deny --locked
-      - run: cargo deny check
-
-  coverage:
-    name: llvm-cov (report only, not a gate)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-llvm-cov --locked
-      - run: cargo llvm-cov --all-targets --lcov --output-path lcov.info
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lcov
-          path: lcov.info

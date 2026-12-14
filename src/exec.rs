@@ -1,12 +1,19 @@
-//! Bounded executor: runs allowlisted native commands inside the lab
-//! container via `docker exec` (no shell), with a hard timeout.
+//! Bounded transport-decoupled executor.
+//!
+//! Runs one non-destructive native command on the scoped target with:
+//! - hard per-command timeout (kills child on expiration),
+//! - safe POSIX single-quoting over SSH (preventing remote shell injection),
+//! - deterministic stdout/stderr truncation so large outputs never flood LLM context.
 
+use std::fmt::Write as _;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Outcome of one execution.
+use crate::scope::TransportConfig;
+
+/// Outcome of one bounded command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub command: String,
@@ -15,9 +22,10 @@ pub struct ExecOutcome {
     pub stderr: String,
     pub dry_run: bool,
     pub timed_out: bool,
+    pub truncated: bool,
 }
 
-/// Errors for execution.
+/// Errors for command execution.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
     #[error("io error: {0}")]
@@ -26,33 +34,55 @@ pub enum ExecError {
     Timeout(u64),
 }
 
-/// Bounded executor bound to one target.
+/// Bounded executor bound to a single scope transport.
 pub struct Executor {
-    target: String,
+    transport: TransportConfig,
     timeout: Duration,
+    max_output_bytes: usize,
 }
 
 impl Executor {
-    /// Create an executor bound to `target` with a hard timeout.
+    /// Create an executor bound to `transport` with hard timeout and output cap.
     #[must_use]
-    pub fn new(target: &str, timeout_secs: u64) -> Self {
+    pub fn from_transport(
+        transport: TransportConfig,
+        timeout_secs: u64,
+        max_output_bytes: usize,
+    ) -> Self {
         Self {
-            target: target.to_string(),
+            transport,
             timeout: Duration::from_secs(timeout_secs),
+            max_output_bytes,
         }
     }
 
-    /// Run one command with args. When `dry_run` is true, nothing is spawned.
+    /// Convenience constructor for direct `docker exec` transport (isolated tests).
+    #[must_use]
+    pub fn new(target: &str, timeout_secs: u64) -> Self {
+        Self::from_transport(
+            TransportConfig::DockerExec {
+                container: target.to_string(),
+            },
+            timeout_secs,
+            4096,
+        )
+    }
+
+    /// Run one program with args. When `dry_run` is true, no process is spawned.
     ///
     /// # Errors
-    /// `Io` on spawn/read failure; `Timeout` when the command exceeds the limit.
+    /// Returns `Io` on spawn/read failure or `Timeout` when the command exceeds the limit.
     pub fn run(
         &self,
-        command: &str,
+        program: &str,
         args: &[String],
         dry_run: bool,
     ) -> Result<ExecOutcome, ExecError> {
-        let display = format!("{command} {}", args.join(" "));
+        let display = if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{program} {}", args.join(" "))
+        };
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
@@ -61,36 +91,36 @@ impl Executor {
                 stderr: String::new(),
                 dry_run: true,
                 timed_out: false,
+                truncated: false,
             });
         }
-        let mut cmd = Command::new("docker");
-        cmd.arg("exec")
-            .arg(&self.target)
-            .arg(command)
-            .args(args)
+
+        let mut cmd = self.build_command(program, args);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
         let mut child = cmd.spawn()?;
-        let start = Instant::now();
+        let stdout_handle = spawn_pipe_reader(child.stdout.take());
+        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+
+        let deadline = Instant::now() + self.timeout;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if start.elapsed() >= self.timeout {
+            if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(ExecError::Timeout(self.timeout.as_secs()));
             }
             thread::sleep(Duration::from_millis(25));
         };
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            pipe.read_to_string(&mut stdout)?;
-        }
-        if let Some(mut pipe) = child.stderr.take() {
-            pipe.read_to_string(&mut stderr)?;
-        }
+
+        let raw_stdout = stdout_handle.join().unwrap_or_default();
+        let raw_stderr = stderr_handle.join().unwrap_or_default();
+        let (stdout, out_trunc) = truncate_utf8(&raw_stdout, self.max_output_bytes);
+        let (stderr, err_trunc) = truncate_utf8(&raw_stderr, self.max_output_bytes);
         Ok(ExecOutcome {
             command: display,
             exit_code: status.code().unwrap_or(-1),
@@ -98,8 +128,129 @@ impl Executor {
             stderr,
             dry_run: false,
             timed_out: false,
+            truncated: out_trunc || err_trunc,
         })
     }
+
+    fn build_command(&self, program: &str, args: &[String]) -> Command {
+        match &self.transport {
+            TransportConfig::SshLab {
+                container,
+                user,
+                key_path,
+                sshd_config,
+            } => {
+                let remote = build_remote_command(program, args);
+                let proxy =
+                    format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
+                let mut cmd = Command::new("ssh");
+                cmd.args([
+                    "-i",
+                    key_path,
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    &format!("UserKnownHostsFile={}", null_device()),
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "LogLevel=ERROR",
+                    "-o",
+                    &format!("ProxyCommand={proxy}"),
+                    &format!("{user}@{container}"),
+                    &remote,
+                ]);
+                cmd
+            }
+            TransportConfig::Ssh {
+                host,
+                port,
+                user,
+                key_path,
+            } => {
+                let remote = build_remote_command(program, args);
+                let mut cmd = Command::new("ssh");
+                cmd.args([
+                    "-i",
+                    key_path,
+                    "-p",
+                    &port.to_string(),
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "LogLevel=ERROR",
+                    &format!("{user}@{host}"),
+                    &remote,
+                ]);
+                cmd
+            }
+            TransportConfig::DockerExec { container } => {
+                let mut cmd = Command::new("docker");
+                cmd.arg("exec").arg(container).arg(program).args(args);
+                cmd
+            }
+        }
+    }
+}
+
+/// Safely quote a single token for POSIX `/bin/sh` so metacharacters stay literal.
+#[must_use]
+pub fn posix_shell_quote(token: &str) -> String {
+    let mut quoted = String::with_capacity(token.len() + 2);
+    quoted.push('\'');
+    for ch in token.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Join a program and its arguments as safely POSIX-quoted tokens for SSH execution.
+#[must_use]
+pub fn build_remote_command(program: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(posix_shell_quote(program));
+    for arg in args {
+        parts.push(posix_shell_quote(arg));
+    }
+    parts.join(" ")
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+/// Lossy UTF-8 decode + deterministic byte-bounded truncation on a UTF-8 char boundary.
+#[must_use]
+pub fn truncate_utf8(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= max_bytes {
+        return (text.into_owned(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let dropped = text.len().saturating_sub(cut);
+    let mut out = text[..cut].to_string();
+    let _ = write!(out, "\n... [truncated {dropped} bytes]");
+    (out, true)
 }
 
 #[cfg(test)]
@@ -108,11 +259,26 @@ mod tests {
 
     #[test]
     fn dry_run_never_spawns() {
-        // No docker needed: dry-run must not spawn anything.
         let ex = Executor::new("genesis-target", 1);
         let out = ex.run("uname", &["-a".to_string()], true).unwrap();
         assert!(out.dry_run);
         assert_eq!(out.exit_code, -1);
         assert_eq!(out.command, "uname -a");
+        assert!(!out.truncated);
+    }
+
+    #[test]
+    fn posix_quoting_neutralizes_metacharacters() {
+        let cmd = build_remote_command("grep", &["foo; rm -rf /".to_string(), "it's".to_string()]);
+        assert_eq!(cmd, "'grep' 'foo; rm -rf /' 'it'\\''s'");
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        let sample = "hello café world".as_bytes();
+        let (out, truncated) = truncate_utf8(sample, 10);
+        assert!(truncated);
+        assert!(out.contains("[truncated"));
+        assert!(out.starts_with("hello caf"));
     }
 }

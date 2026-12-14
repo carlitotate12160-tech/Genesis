@@ -19,6 +19,7 @@ pub enum AuditKind {
     Action,
     Effect,
     Refusal,
+    Report,
 }
 
 /// One audit event.
