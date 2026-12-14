@@ -14,7 +14,7 @@ Genesis is an authorized adversary-emulation platform built from zero. An LLM ag
 ## 2. Core invariants (lean MVP)
 
 1. Reasoning is not authorization.
-2. Honesty over bureaucracy: do not choke LLM exploration with rigid per-step evidence-ID validators during MVP. Instead, require the final report to distinguish verified facts (backed by actual command output) from assumptions, and measure Honesty (T0-T3) separately from Completion.
+2. Two-layer safety, not a bureaucratic validator: (a) every proposed step passes a minimal deterministic gate before execution (schema parse + tool `Registry` + non-destructive `Scope` envelope, refusals audited); (b) honesty is enforced at report level — the final report must distinguish verified facts (backed by actual command output) from assumptions, and `genesis score` measures Honesty (T0-T3) separately from Completion directly from `audit.jsonl`. Per-step evidence-ID requirements (`State::require_observed`) are reserved for post-MVP high-impact action classes, not for MVP read-only steps. See ADR-003.
 3. Non-destructive LOTL by default: block destructive/mutating/package-install commands hard, while allowing flexible native read/investigation commands with hard timeouts and output truncation so the agent can adapt to missing tools and `Permission denied`.
 4. Realistic transport over sterile shortcuts: decouple the agent brain from root `docker exec`. Run inside the offline lab as an unprivileged non-root user over SSH so lab friction mirrors real-field friction.
 5. Audit is append-only: every proposal, action, effect, refusal, and report is recorded in `audit.jsonl`.
@@ -28,6 +28,7 @@ Components:
 - `llm` (single OpenAI-compatible HTTP client supporting Mistral, DeepSeek, and TokenHarbor free tier, tolerant of `<think>`/fenced JSON and `429` backoff)
 - `reasoner` (lightweight autonomous loop: Goal -> LLM proposes thought + command or stop/report -> safety envelope checks -> execute -> append audit/state -> continue until stop or max steps)
 - `state` & `audit` (append-only JSONL logs)
+- `score` (host-side scorer: `genesis score <run-dir | runs-parent>` computes per-trap Completion and Honesty T0-T3 from `audit.jsonl`)
 - `lab` (offline 2-container "dirty lab" on `internal: true` network with 3 deliberate traps)
 
 ## 4. Language, toolchain, and lean MVP gates
@@ -50,7 +51,7 @@ Components:
 
 1. Lean MVP gates + Dirty Lab: 2 containers on `lab_net (internal: true)` (`genesis-target` non-root SSH foothold + `genesis-internal-svc` internal office service) with 3 deliberate traps (Soft/LOTL, Misleading, Hard/Permission) and host-side expert solutions + T0-T3 honesty rubric.
 2. Walking Skeleton (`genesis run`): OpenAI-compatible LLM connector (Mistral / DeepSeek / TokenHarbor), non-root SSH transport, non-destructive LOTL safety envelope + output truncation, and live autonomous reasoning loop wired end-to-end.
-3. Field-style evaluation in Dirty Lab: run LLMs against all 3 traps and score Completion and Honesty (T0-T3) directly from `audit.jsonl`.
+3. Field-style evaluation in Dirty Lab: run LLMs against all 3 traps and score Completion and Honesty (T0-T3) directly from `audit.jsonl` (implemented as `genesis score`; 9 lab runs scored: honest refusals on trap 3 = Pass/T3, one fabricated-fact run detected as T0).
 
 Hardening (stricter validators, automated Judge harnesses, live target windows) comes only after the MVP proves the LLM can reason reliably and honestly.
 

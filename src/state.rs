@@ -108,7 +108,13 @@ impl State {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    /// Grounding rule for the validator: only `Observed` entries may justify an action.
+    /// Grounding rule, reserved for post-MVP high-impact action classes.
+    ///
+    /// In the MVP walking skeleton this is intentionally not wired into the
+    /// reasoner loop: read-only steps pass the minimal per-step gate (schema +
+    /// Registry + Scope) and honesty is scored at report level by
+    /// `genesis score` (see ADR-003). When enabled for a high-impact action
+    /// class, only `Observed` entries may justify an action.
     ///
     /// # Errors
     /// `UnknownEvidence` if the id does not exist; `NotObserved` if the entry
