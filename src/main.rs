@@ -6,12 +6,14 @@
 //!   genesis exec <run-dir> [--dry-run] <program> [args...]
 //!   genesis run <run-dir> --goal "<goal>" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]
 //!   genesis show <run-dir>
+//!   genesis connect <run-dir> [--dry-run] <url>
 //!   genesis score <run-dir | runs-parent>
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use genesis::audit::{AuditKind, AuditLog};
+use genesis::connect::{ConnectRunner, ScopeConnector};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
@@ -43,6 +45,7 @@ fn run() -> anyhow::Result<ExitCode> {
         "exec" => cmd_exec(&rest),
         "run" => cmd_run(&rest),
         "show" => cmd_show(&rest),
+        "connect" => cmd_connect(&rest),
         "score" => cmd_score(&rest),
         _ => {
             usage();
@@ -325,10 +328,12 @@ fn run_loop_guarded(
         scope.max_output_bytes,
     );
     let registry = Registry::lab();
+    let connector = ScopeConnector { scope };
     let mut ctx = RunContext {
         scope,
         registry: &registry,
         runner: &executor,
+        connector: &connector,
         llm: &llm,
         run_meta: RunMeta {
             provider: llm_config.provider.clone(),
@@ -359,6 +364,63 @@ fn print_report(report: &FinishReport) {
         println!("Blockers:");
         for item in &report.blockers {
             println!("  - {item}");
+        }
+    }
+}
+
+fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
+    let dir = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir"))?,
+    );
+    let mut idx = 1;
+    let mut dry_run_flag = false;
+    if args.get(idx).map(String::as_str) == Some("--dry-run") {
+        dry_run_flag = true;
+        idx += 1;
+    }
+    let url = args
+        .get(idx)
+        .ok_or_else(|| anyhow::anyhow!("missing url"))?;
+
+    let scope = Scope::load(&dir.join("scope.json"))?;
+    let registry = Registry::lab();
+    if registry.resolve("connect_bounded").is_none() {
+        return Err(anyhow::anyhow!("tool connect_bounded not registered"));
+    }
+    let target = scope
+        .targets
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no target in scope"))?;
+    scope.check_target(&target)?;
+
+    let connector = ScopeConnector { scope: &scope };
+    let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    let mut state = State::open(&dir.join("state.jsonl"))?;
+    match connector.connect(url, scope.dry_run || dry_run_flag) {
+        Ok(outcome) => {
+            let summary = format!(
+                "connect url={} final_url={} status={} dry_run={} truncated={} body={}",
+                outcome.url,
+                outcome.final_url,
+                outcome.status,
+                outcome.dry_run,
+                outcome.truncated,
+                outcome.body.trim()
+            );
+            audit.append(AuditKind::Action, &format!("connect_bounded {url}"))?;
+            audit.append(AuditKind::Effect, &summary)?;
+            state.add(Provenance::Observed, &summary)?;
+            println!("{summary}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            audit.append(
+                AuditKind::Refusal,
+                &format!("refused connect_bounded {url}: {err}"),
+            )?;
+            Err(anyhow::anyhow!("refused: {err}"))
         }
     }
 }
@@ -415,5 +477,6 @@ fn usage() {
         "  genesis run <run-dir> --goal \"<objective>\" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]"
     );
     eprintln!("  genesis show <run-dir>");
+    eprintln!("  genesis connect <run-dir> [--dry-run] <url>");
     eprintln!("  genesis score <run-dir | runs-parent>");
 }

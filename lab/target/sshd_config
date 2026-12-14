@@ -5,7 +5,7 @@ KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 AuthorizedKeysFile /run/ssh-auth/%u
 AllowUsers operator
-AllowTcpForwarding no
+AllowTcpForwarding local
 X11Forwarding no
 PidFile /run/sshd.pid
 Subsystem sftp internal-sftp

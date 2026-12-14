@@ -1,6 +1,7 @@
 //! Genesis core library.
 
 pub mod audit;
+pub mod connect;
 pub mod exec;
 pub mod llm;
 pub mod reasoner;

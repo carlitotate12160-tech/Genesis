@@ -25,6 +25,7 @@ Genesis is an authorized adversary-emulation platform built from zero. An LLM ag
 Components:
 - `scope` (deterministic safety envelope: target, non-destructive command boundary, timeout, max steps, output cap)
 - `transport` / `exec` (non-root SSH execution inside offline lab; field-ready transport separation)
+- `connect` (bounded plain-http GET from the foothold's network position via SSH direct-tcpip; origin allowlist + high-impact evidence gate in scope.json; ADR-006)
 - `llm` (single OpenAI-compatible HTTP client supporting Mistral, DeepSeek, and TokenHarbor free tier, tolerant of `<think>`/fenced JSON and `429` backoff)
 - `reasoner` (lightweight autonomous loop: Goal -> LLM proposes thought + command or stop/report -> safety envelope checks -> execute -> append audit/state -> continue until stop or max steps)
 - `state` & `audit` (append-only JSONL logs)

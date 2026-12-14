@@ -47,7 +47,7 @@ fn parse_exec_decision_carries_evidence_refs() {
         AgentDecision::Exec { evidence_refs, .. } => {
             assert_eq!(evidence_refs, vec!["e1".to_string()]);
         }
-        AgentDecision::Finish(_) => panic!("expected exec"),
+        _ => panic!("expected exec"),
     }
     let d2 = parse_agent_decision(
         r#"{"action":"exec","thought":"t","program":"cat","args":["/etc/hostname"]}"#,
@@ -57,6 +57,6 @@ fn parse_exec_decision_carries_evidence_refs() {
         AgentDecision::Exec { evidence_refs, .. } => {
             assert_eq!(evidence_refs, Vec::<String>::new());
         }
-        AgentDecision::Finish(_) => panic!("expected exec"),
+        _ => panic!("expected exec"),
     }
 }

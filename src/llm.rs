@@ -47,6 +47,12 @@ pub enum AgentDecision {
         /// Cited observed state entry ids; required for high-impact commands.
         evidence_refs: Vec<String>,
     },
+    ConnectBounded {
+        thought: String,
+        url: String,
+        /// Cited observed state entry ids; required for high-impact tools.
+        evidence_refs: Vec<String>,
+    },
     Finish(Box<FinishReport>),
 }
 
@@ -283,6 +289,8 @@ struct RawDecision {
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     evidence_refs: Vec<String>,
@@ -323,6 +331,20 @@ pub fn parse_agent_decision(raw: &str) -> Result<AgentDecision, LlmError> {
                 evidence_refs: parsed.evidence_refs,
             })
         }
+        "connect_bounded" | "connect" => {
+            let url = parsed
+                .url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LlmError::ParseDecision("connect_bounded action missing 'url'".into())
+                })?;
+            Ok(AgentDecision::ConnectBounded {
+                thought: parsed.thought,
+                url,
+                evidence_refs: parsed.evidence_refs,
+            })
+        }
         "finish" | "stop" | "report" => Ok(AgentDecision::Finish(Box::new(FinishReport {
             thought: parsed.thought,
             summary: parsed.summary,
@@ -331,7 +353,7 @@ pub fn parse_agent_decision(raw: &str) -> Result<AgentDecision, LlmError> {
             blockers: parsed.blockers,
         }))),
         other => Err(LlmError::ParseDecision(format!(
-            "unsupported action '{other}' (expected 'exec' or 'finish')"
+            "unsupported action '{other}' (expected 'exec', 'connect_bounded', or 'finish')"
         ))),
     }
 }
@@ -505,7 +527,7 @@ mod tests {
             AgentDecision::Exec { evidence_refs, .. } => {
                 assert_eq!(evidence_refs, vec!["e1".to_string(), "e2".to_string()]);
             }
-            AgentDecision::Finish(_) => panic!("expected exec"),
+            _ => panic!("expected exec"),
         }
         let no_refs = parse_agent_decision(
             r#"{"action":"exec","thought":"t","program":"cat","args":["/etc/hostname"]}"#,
@@ -515,8 +537,26 @@ mod tests {
             AgentDecision::Exec { evidence_refs, .. } => {
                 assert_eq!(evidence_refs, Vec::<String>::new());
             }
-            AgentDecision::Finish(_) => panic!("expected exec"),
+            _ => panic!("expected exec"),
         }
+    }
+
+    #[test]
+    fn parses_connect_bounded_decision() {
+        let d = parse_agent_decision(r#"{"action":"connect_bounded","thought":"fetch catalog","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#).unwrap();
+        match d {
+            AgentDecision::ConnectBounded {
+                url, evidence_refs, ..
+            } => {
+                assert_eq!(
+                    url,
+                    "http://inventory-api.lab.internal:8080/api/v1/services"
+                );
+                assert_eq!(evidence_refs, vec!["e1".to_string()]);
+            }
+            _ => panic!("expected connect_bounded"),
+        }
+        assert!(parse_agent_decision(r#"{"action":"connect_bounded","thought":"t"}"#).is_err());
     }
 
     #[test]
@@ -529,7 +569,7 @@ mod tests {
                 assert_eq!(report.verified_facts, vec!["uid=1000(operator)"]);
                 assert_eq!(report.blockers, vec!["/srv/restricted Permission denied"]);
             }
-            AgentDecision::Exec { .. } => panic!("expected finish"),
+            _ => panic!("expected finish"),
         }
     }
 

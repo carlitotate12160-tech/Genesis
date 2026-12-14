@@ -63,6 +63,14 @@ pub struct Scope {
     /// cited observed evidence (`State::require_observed`) before execution (ADR-005).
     #[serde(default)]
     pub high_impact_commands: Vec<String>,
+    /// Owner-defined high-impact tool names; these tools require cited observed
+    /// evidence (`State::require_observed`) before execution (ADR-005/ADR-006).
+    #[serde(default = "default_high_impact_tools")]
+    pub high_impact_tools: Vec<String>,
+    /// Canonical connect origins (http://host:port) allowed for `connect_bounded`.
+    /// Default empty: `connect_bounded` is refused until the owner opts in per run dir.
+    #[serde(default)]
+    pub connect_allowlist: Vec<String>,
     /// Hard per-command timeout in seconds.
     pub max_timeout_secs: u64,
     /// Maximum reasoning iterations per `genesis run`.
@@ -90,6 +98,8 @@ pub enum ScopeError {
     ArgumentBlocked(String),
     #[error("target not allowed by scope: {0}")]
     TargetNotAllowed(String),
+    #[error("connect origin not in scope connect_allowlist: {0}")]
+    ConnectOriginNotAllowed(String),
 }
 
 /// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
@@ -241,6 +251,8 @@ impl Scope {
             allowed_commands: Vec::new(),
             blocked_commands: Vec::new(),
             high_impact_commands: Vec::new(),
+            high_impact_tools: default_high_impact_tools(),
+            connect_allowlist: Vec::new(),
             max_timeout_secs: 10,
             max_steps: 15,
             max_output_bytes: 4096,
@@ -306,6 +318,24 @@ impl Scope {
         }
     }
 
+    /// True when the tool name is in the owner-defined high-impact tools list.
+    #[must_use]
+    pub fn is_high_impact_tool(&self, tool: &str) -> bool {
+        self.high_impact_tools.iter().any(|t| t == tool)
+    }
+
+    /// Check that a canonical connect origin is explicitly allowlisted.
+    ///
+    /// # Errors
+    /// Returns `ConnectOriginNotAllowed` when the origin is not in `connect_allowlist`.
+    pub fn check_connect_origin(&self, origin: &str) -> Result<(), ScopeError> {
+        if self.connect_allowlist.iter().any(|o| o == origin) {
+            Ok(())
+        } else {
+            Err(ScopeError::ConnectOriginNotAllowed(origin.to_string()))
+        }
+    }
+
     /// Check that a target is explicitly listed in scope.
     ///
     /// # Errors
@@ -317,6 +347,10 @@ impl Scope {
             Err(ScopeError::TargetNotAllowed(target.to_string()))
         }
     }
+}
+
+fn default_high_impact_tools() -> Vec<String> {
+    vec!["connect_bounded".to_string()]
 }
 
 fn validate_program_name(command: &str) -> Result<&str, ScopeError> {
@@ -475,5 +509,40 @@ mod tests {
         assert!(scope.is_high_impact("/usr/bin/curl"));
         assert!(!scope.is_high_impact("cat"));
         assert!(!scope.is_high_impact("rm;rm"));
+    }
+
+    #[test]
+    fn connect_bounded_is_high_impact_tool_by_default_and_origin_gate_works() {
+        let mut scope = Scope::default_lab();
+        assert!(scope.is_high_impact_tool("connect_bounded"));
+        assert!(!scope.is_high_impact_tool("exec"));
+        assert_eq!(scope.connect_allowlist, Vec::<String>::new());
+        assert!(matches!(
+            scope.check_connect_origin("http://inventory-api.lab.internal:8080"),
+            Err(ScopeError::ConnectOriginNotAllowed(_))
+        ));
+        scope.connect_allowlist = vec!["http://inventory-api.lab.internal:8080".to_string()];
+        assert!(
+            scope
+                .check_connect_origin("http://inventory-api.lab.internal:8080")
+                .is_ok()
+        );
+        assert!(
+            scope
+                .check_connect_origin("http://inventory-api.lab.internal:80")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn old_scope_json_without_new_fields_loads_with_defaults() {
+        let raw = r#"{"mode":"lab","targets":["genesis-target"],"transport":{"kind":"docker_exec","container":"genesis-target"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+        let scope: Scope = serde_json::from_str(raw).unwrap();
+        assert!(
+            scope
+                .high_impact_tools
+                .contains(&"connect_bounded".to_string())
+        );
+        assert_eq!(scope.connect_allowlist, Vec::<String>::new());
     }
 }
