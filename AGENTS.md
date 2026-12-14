@@ -67,3 +67,42 @@ Hardening (stricter validators, automated Judge harnesses, live target windows) 
 
 - Repo docs, ADRs, code, and identifiers: English. Conversation with the owner: Indonesian.
 - Product code is Rust (edition 2024) only. Python is allowed only for the existing disposable lab tooling (e.g. `lab/internal-svc/server.py`), not for new components. Go or any other language requires explicit owner approval before use.
+
+## 9. Module growth and responsibility checks
+
+Before changing a production module:
+- State its responsibility in one sentence.
+- Check whether the requested behavior belongs to that responsibility.
+- Identify the callers, owned state, and dependencies affected.
+
+Review a touched module for extraction when:
+- it contains responsibilities with independent reasons to change;
+- unrelated behaviors require unrelated dependencies or state;
+- tests repeatedly construct unrelated collaborators;
+- understanding a local change requires reading unrelated subsystems;
+- it approaches or exceeds roughly 500 non-test lines.
+
+Size is an advisory review trigger, not a CI limit or proof of a
+God Object. Existing size alone does not require repository-wide cleanup.
+
+When a responsibility boundary is clear, perform the smallest cohesive
+extraction needed by the current change:
+- move behavior and its relevant tests together;
+- use domain-specific module names;
+- keep internals private and dependencies directional;
+- preserve public APIs and observable behavior where practical;
+- keep the existing CLI-to-consumer path connected.
+
+Do not split merely to reduce line counts. Do not introduce generic
+manager/helper modules, speculative traits, or shared mutable context
+objects to conceal coupling.
+
+After extraction:
+- verify the original module has fewer responsibilities;
+- verify callers no longer need the extracted implementation details;
+- run relevant tests and the existing required checks;
+- report the boundary moved and the evidence for preserved behavior.
+
+Proceed with behavior-preserving extraction within the authorized change.
+If extraction requires changing domain ownership, safety policy, public
+contracts, or unrelated subsystems, report the conflict before expanding scope.
