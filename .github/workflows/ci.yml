@@ -28,22 +28,19 @@ jobs:
             { line=$0; gsub(/%/, "%25", line); gsub(/:/, "%3A", line); buf = buf line "%0A" }
             END { emit() }
           ' || true
-      - run: cargo clippy --all-targets -- -D warnings
-        if: always()
-      - name: clippy annotations (debug, temporary)
-        if: always()
+      - name: clippy
         run: |
-          cargo clippy --all-targets --message-format=short 2>&1 | awk '
+          set -o pipefail
+          cargo clippy --all-targets -- -D warnings --message-format=short 2>&1 | awk '
             match($0, /^[^:]+\.rs:[0-9]+:[0-9]+: (warning|error): /) {
               prefix = substr($0, 1, RLENGTH)
               rest = substr($0, RLENGTH + 1)
               split(prefix, p, ":")
-              file = p[1]; line = p[2]; col = p[3]; level = p[4]
+              level = p[4]
               sub(/^ +/, "", level)
               gsub(/%/, "%25", rest); gsub(/:/, "%3A", rest)
-              printf "::%s file=%s,line=%s,col=%s::%s\n", level, file, line, col, rest
-            }
-          ' || true
+              printf "::%s file=%s,line=%s,col=%s::%s\n", level, p[1], p[2], p[3], rest
+            }'
       - run: cargo install cargo-nextest --locked
       - run: cargo nextest run --all-targets
       - run: cargo test --doc
@@ -55,7 +52,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: gitleaks/gitleaks-action@v2
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
