@@ -51,10 +51,14 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the file cannot be read or opened.
     pub fn open(path: &Path) -> Result<Self, AuditError> {
-        let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
-        let count = buf.iter().filter(|&&b| b == b'\n').count();
+        let count = buf.split(|&b| b == b'\n').count().saturating_sub(1);
         let seq = u64::try_from(count).unwrap_or(u64::MAX);
         Ok(Self {
             path: path.to_path_buf(),

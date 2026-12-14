@@ -22,8 +22,7 @@ impl Registry {
         Self {
             tools: vec![ToolDef {
                 name: "lab_exec",
-                description:
-                    "Run one allowlisted native command inside the lab target container, bounded by timeout. No shell.",
+                description: "Run one allowlisted native command inside the lab target container, bounded by timeout. No shell.",
             }],
         }
     }

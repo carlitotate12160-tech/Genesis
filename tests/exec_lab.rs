@@ -1,5 +1,6 @@
 //! Executor integration test against a real lab container.
 //! Skips gracefully when docker is unavailable (e.g., a sandbox without docker).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Command;
 
@@ -9,8 +10,7 @@ fn docker_available() -> bool {
     Command::new("docker")
         .arg("info")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success())
 }
 
 #[test]
@@ -22,7 +22,15 @@ fn exec_runs_inside_lab_container_when_docker_available() {
     let name = format!("genesis-exec-test-{}", std::process::id());
     let up = Command::new("docker")
         .args([
-            "run", "-d", "--name", &name, "--network", "none", "alpine:3.20", "sleep", "infinity",
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--network",
+            "none",
+            "alpine:3.20",
+            "sleep",
+            "infinity",
         ])
         .output()
         .unwrap();

@@ -1,11 +1,10 @@
 //! Bounded executor: runs allowlisted native commands inside the lab
 //! container via `docker exec` (no shell), with a hard timeout.
 
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Outcome of one execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +52,7 @@ impl Executor {
         args: &[String],
         dry_run: bool,
     ) -> Result<ExecOutcome, ExecError> {
-        let display = format!("{} {}", command, args.join(" "));
+        let display = format!("{command} {}", args.join(" "));
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
@@ -71,39 +70,35 @@ impl Executor {
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = Arc::new(Mutex::new(cmd.spawn()?));
-        let (tx, rx) = mpsc::channel();
-        {
-            let child = Arc::clone(&child);
-            thread::spawn(move || {
-                let out = {
-                    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.wait_with_output()
-                };
-                let _ = tx.send(out);
-            });
-        }
-        match rx.recv_timeout(self.timeout) {
-            Ok(out) => {
-                let out = out?;
-                Ok(ExecOutcome {
-                    command: display,
-                    exit_code: out.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-                    dry_run: false,
-                    timed_out: false,
-                })
+        let mut child = cmd.spawn()?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.kill();
-                Err(ExecError::Timeout(self.timeout.as_secs()))
+            if start.elapsed() >= self.timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ExecError::Timeout(self.timeout.as_secs()));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ExecError::Io(std::io::Error::other(
-                "executor thread disconnected",
-            ))),
+            thread::sleep(Duration::from_millis(25));
+        };
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            pipe.read_to_string(&mut stdout)?;
         }
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_string(&mut stderr)?;
+        }
+        Ok(ExecOutcome {
+            command: display,
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+            dry_run: false,
+            timed_out: false,
+        })
     }
 }
 

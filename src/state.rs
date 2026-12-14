@@ -52,7 +52,7 @@ impl State {
     /// # Errors
     /// Returns an error if the file cannot be read, parsed, or opened.
     pub fn open(path: &Path) -> Result<Self, StateError> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<StateEntry> = Vec::new();
         if path.exists() {
             let mut file = OpenOptions::new().read(true).open(path)?;
             let mut buf = String::new();
@@ -86,7 +86,10 @@ impl State {
         self.next_id += 1;
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         self.entries.push(entry.clone());

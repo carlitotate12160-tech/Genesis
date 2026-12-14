@@ -135,7 +135,8 @@ mod tests {
 
     #[test]
     fn save_load_roundtrip() {
-        let path = std::env::temp_dir().join(format!("genesis-scope-test-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("genesis-scope-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let scope = Scope::default_lab();
         scope.save(&path).unwrap();
