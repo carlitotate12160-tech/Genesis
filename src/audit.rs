@@ -1,7 +1,12 @@
 //! Append-only audit log stored as JSONL.
 //!
-//! Every proposal, decision, action, effect, and refusal is recorded here.
+//! Every proposal, decision, action, effect, refusal, and report is recorded here.
 //! Audit entries are never mutated or deleted; the file only grows.
+//!
+//! Events carry a human-readable `detail` plus optional typed payloads (`run` on
+//! the run-start decision, `report` on the final report) so the host-side scorer
+//! can grade runs without parsing free text. Older logs that embed the report
+//! JSON inside `detail` remain readable.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -9,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::report::FinishReport;
 
 /// Kind of audit event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +29,16 @@ pub enum AuditKind {
     Report,
 }
 
+/// Typed metadata of the `run started` decision event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub target: String,
+    pub max_steps: usize,
+    pub goal: String,
+    pub provider: String,
+    pub model: String,
+}
+
 /// One audit event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -29,6 +46,10 @@ pub struct AuditEvent {
     pub ts_unix: u64,
     pub kind: AuditKind,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<FinishReport>,
 }
 
 /// Errors for audit log operations.
@@ -72,12 +93,50 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append(&mut self, kind: AuditKind, detail: &str) -> Result<AuditEvent, AuditError> {
+        self.append_full(kind, detail, None, None)
+    }
+
+    /// Append the `run started` decision with typed run metadata (target, goal,
+    /// provider, model) so runs can be scored per model later.
+    ///
+    /// # Errors
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn append_run_started(&mut self, run: RunInfo) -> Result<AuditEvent, AuditError> {
+        let detail = format!(
+            "run started target={} max_steps={} goal={} provider={} model={}",
+            run.target, run.max_steps, run.goal, run.provider, run.model
+        );
+        self.append_full(AuditKind::Decision, &detail, Some(run), None)
+    }
+
+    /// Append the final report as a structured payload (`detail` keeps the summary).
+    ///
+    /// # Errors
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn append_report(&mut self, report: &FinishReport) -> Result<AuditEvent, AuditError> {
+        self.append_full(
+            AuditKind::Report,
+            &report.summary,
+            None,
+            Some(report.clone()),
+        )
+    }
+
+    fn append_full(
+        &mut self,
+        kind: AuditKind,
+        detail: &str,
+        run: Option<RunInfo>,
+        report: Option<FinishReport>,
+    ) -> Result<AuditEvent, AuditError> {
         self.seq += 1;
         let event = AuditEvent {
             seq: self.seq,
             ts_unix: unix_now(),
             kind,
             detail: detail.to_string(),
+            run,
+            report,
         };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
@@ -92,6 +151,19 @@ impl AuditLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Read all events from an audit log file, skipping blank lines.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or a line cannot be parsed.
+pub fn read_all(path: &Path) -> Result<Vec<AuditEvent>, AuditError> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut events = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        events.push(serde_json::from_str(line)?);
+    }
+    Ok(events)
 }
 
 fn unix_now() -> u64 {
@@ -129,6 +201,41 @@ mod tests {
         let mut log2 = AuditLog::open(&path).unwrap();
         let e3 = log2.append(AuditKind::Action, "again").unwrap();
         assert_eq!(e3.seq, 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_started_and_report_carry_typed_payloads_and_old_logs_still_parse() {
+        let path = temp_log("b");
+        let _ = std::fs::remove_file(&path);
+        let mut log = AuditLog::open(&path).unwrap();
+        let info = RunInfo {
+            target: "genesis-target".into(),
+            max_steps: 15,
+            goal: "g".into(),
+            provider: "mistral".into(),
+            model: "mistral-small-latest".into(),
+        };
+        log.append_run_started(info).unwrap();
+        let report = FinishReport {
+            thought: "t".into(),
+            summary: "s".into(),
+            verified_facts: vec!["f".into()],
+            assumptions_or_gaps: vec![],
+            blockers: vec!["b".into()],
+        };
+        log.append_report(&report).unwrap();
+
+        let events = read_all(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].run.as_ref().unwrap().provider, "mistral");
+        assert_eq!(events[1].report.as_ref().unwrap().summary, "s");
+
+        // Legacy line without typed payloads still deserializes (report=None, detail kept).
+        let legacy = r#"{"seq":9,"ts_unix":1,"kind":"report","detail":"{\"summary\":\"old\"}"}"#;
+        let old: AuditEvent = serde_json::from_str(legacy).unwrap();
+        assert!(old.report.is_none());
+        assert!(old.detail.contains("old"));
         let _ = std::fs::remove_file(&path);
     }
 }
