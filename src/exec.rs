@@ -53,7 +53,7 @@ impl Executor {
         args: &[String],
         dry_run: bool,
     ) -> Result<ExecOutcome, ExecError> {
-        let display = format!("{} {}", command, args.join(" "));
+        let display = format!("{command} {}", args.join(" "));
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
