@@ -6,11 +6,7 @@ use std::process::Command;
 use genesis::exec::Executor;
 
 fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("info")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    Command::new("docker").arg("info").output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 #[test]
@@ -26,11 +22,7 @@ fn exec_runs_inside_lab_container_when_docker_available() {
         ])
         .output()
         .unwrap();
-    assert!(
-        up.status.success(),
-        "docker run failed: {}",
-        String::from_utf8_lossy(&up.stderr)
-    );
+    assert!(up.status.success(), "docker run failed: {}", String::from_utf8_lossy(&up.stderr));
 
     let ex = Executor::new(&name, 10);
     let out = ex.run("uname", &["-a".to_string()], false).unwrap();

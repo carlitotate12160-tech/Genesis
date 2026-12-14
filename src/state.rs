@@ -139,14 +139,8 @@ mod tests {
 
         // Grounding: observed ok, assumed rejected, unknown rejected.
         assert!(st.require_observed("e1").is_ok());
-        assert!(matches!(
-            st.require_observed("e2"),
-            Err(StateError::NotObserved(_))
-        ));
-        assert!(matches!(
-            st.require_observed("e99"),
-            Err(StateError::UnknownEvidence(_))
-        ));
+        assert!(matches!(st.require_observed("e2"), Err(StateError::NotObserved(_))));
+        assert!(matches!(st.require_observed("e99"), Err(StateError::UnknownEvidence(_))));
 
         // Persisted with label; reload keeps ids stable.
         let raw = std::fs::read_to_string(&path).unwrap();
