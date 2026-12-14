@@ -28,7 +28,10 @@ fn init_run(run: &str) {
 fn init_observe_show_roundtrip() {
     let (dir, run) = fresh_run("roundtrip");
     init_run(&run);
-    let out = Command::new(bin()).args(["observe", &run, "os=alpine"]).output().unwrap();
+    let out = Command::new(bin())
+        .args(["observe", &run, "os=alpine"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
 
     let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
@@ -52,8 +55,15 @@ fn init_observe_show_roundtrip() {
 fn exec_dry_run_records_action_and_effect() {
     let (dir, run) = fresh_run("exec-ok");
     init_run(&run);
-    let out = Command::new(bin()).args(["exec", &run, "uname", "-a"]).output().unwrap();
-    assert!(out.status.success(), "exec failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin())
+        .args(["exec", &run, "uname", "-a"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "exec failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dry_run=true"));
 
@@ -68,7 +78,10 @@ fn exec_dry_run_records_action_and_effect() {
 fn exec_refuses_command_outside_allowlist() {
     let (dir, run) = fresh_run("exec-refuse");
     init_run(&run);
-    let out = Command::new(bin()).args(["exec", &run, "rm", "-rf", "/"]).output().unwrap();
+    let out = Command::new(bin())
+        .args(["exec", &run, "rm", "-rf", "/"])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("refused"));

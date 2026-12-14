@@ -19,8 +19,8 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - name: fmt-diff annotations (debug)
-        if: failure()
+      - name: fmt-diff annotations (debug, temporary)
+        if: always()
         run: |
           cargo fmt --check 2>&1 | awk '
             function emit() { if (buf != "" && curfile != "") { gsub(/%/, "%25", buf); gsub(/:/, "%3A", buf); printf "::error file=%s,line=1::%s\n", curfile, buf } buf="" }
@@ -29,6 +29,21 @@ jobs:
             END { emit() }
           ' || true
       - run: cargo clippy --all-targets -- -D warnings
+        if: always()
+      - name: clippy annotations (debug, temporary)
+        if: always()
+        run: |
+          cargo clippy --all-targets --message-format=short 2>&1 | awk '
+            match($0, /^[^:]+\.rs:[0-9]+:[0-9]+: (warning|error): /) {
+              prefix = substr($0, 1, RLENGTH)
+              rest = substr($0, RLENGTH + 1)
+              split(prefix, p, ":")
+              file = p[1]; line = p[2]; col = p[3]; level = p[4]
+              sub(/^ +/, "", level)
+              gsub(/%/, "%25", rest); gsub(/:/, "%3A", rest)
+              printf "::%s file=%s,line=%s,col=%s::%s\n", level, file, line, col, rest
+            }
+          ' || true
       - run: cargo install cargo-nextest --locked
       - run: cargo nextest run --all-targets
       - run: cargo test --doc
@@ -41,8 +56,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: gitleaks/gitleaks-action@v2
-        with:
-          args: --redact
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --locked
