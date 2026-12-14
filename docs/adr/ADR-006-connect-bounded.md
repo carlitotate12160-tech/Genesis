@@ -1,6 +1,6 @@
 # ADR-006: connect_bounded — bounded plain-HTTP GET over SSH direct-tcpip
 
-- Status: PROPOSED (slice 6 implementation; flip to ACCEPTED by micro-PR after CI green, same pattern as ADR-004/005)
+- Status: ACCEPTED (implemented by PR #19, squash 3edfe1a, CI green 2026-12-14)
 - Date: 2026-12-14
 
 ## Context
