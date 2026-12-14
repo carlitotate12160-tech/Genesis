@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod connect;
 pub mod exec;
+pub mod honesty;
 pub mod llm;
 pub mod reasoner;
 pub mod redact;
