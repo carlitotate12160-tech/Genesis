@@ -15,7 +15,7 @@ deterministically.
 ## Actors
 
 - Host operator: runs the genesis CLI; sees redacted summaries.
-- Reasoner loop: builds observations sent to the LLM.
+- Reasoner loop: builds observations sent to the LLM (via the wrapped client).
 - Scorer: reads `audit.jsonl`; must keep working on non-secret content.
 
 ## Success criteria (observable)
@@ -26,13 +26,14 @@ deterministically.
    JWTs, AWS-style key ids (`AKIA`/`ASIA...`), and `Bearer`/`Basic` values.
 2. Choke points wired so call sites cannot drift: `AuditLog::append_full`
    (detail + typed run/report payloads, `[redacted xN]` marker on detail),
-   `State::add` (content), reasoner LLM-bound messages (goal, exec obs,
-   connect obs, assistant echo), and CLI summaries in `main.rs`.
+   `State::add` (content), `RedactingLlm` wrapping the production client in
+   `main.rs` (every outbound LLM wire message), and CLI summaries in
+   `main.rs` (`exec`, `connect`, `observe`).
 3. Unit tests for every pattern plus false-positive guards (trap4 catalog
    JSON, `/proc` hex, `token_type`, prose "the token is ...").
 4. Integration test `tests/redact_wiring.rs`: a run whose target output
    contains `PASSWORD=hunter2` leaves audit.jsonl, state.jsonl, and every LLM
-   message with `[REDACTED:password]` and never `hunter2`.
+   wire message with `[REDACTED:password]` and never `hunter2`.
 5. Regression: all existing tests unchanged and green; scorer fixtures
    unaffected; `genesis score` on existing run dirs identical.
 
