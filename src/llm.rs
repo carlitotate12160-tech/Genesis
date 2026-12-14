@@ -135,11 +135,11 @@ impl LlmConfig {
             ),
             "tokenharbor" => {
                 let raw_url = first_env(&["TOKENHARBOR_BASE_URL", "GENESIS_LLM_URL"])
-                    .unwrap_or_else(|| "https://api.tokenharbor.com/v1/chat/completions".into());
+                    .unwrap_or_else(|| "https://tokenharbor.ai/v1".into());
                 let key = first_env(&["TOKENHARBOR_API_KEY", "GENESIS_LLM_API_KEY"])
                     .ok_or_else(|| LlmError::MissingApiKey("TOKENHARBOR_API_KEY".into()))?;
                 let model = first_env(&["TOKENHARBOR_MODEL", "GENESIS_LLM_MODEL"])
-                    .unwrap_or_else(|| "deepseek-chat".into());
+                    .unwrap_or_else(|| "deepseek-v4.1-flash:free".into());
                 (normalize_chat_url(&raw_url), key, model)
             }
             "custom" => {
@@ -576,12 +576,12 @@ mod tests {
     #[test]
     fn normalize_url_handles_base_variants() {
         assert_eq!(
-            normalize_chat_url("https://api.tokenharbor.com"),
-            "https://api.tokenharbor.com/v1/chat/completions"
+            normalize_chat_url("https://tokenharbor.ai"),
+            "https://tokenharbor.ai/v1/chat/completions"
         );
         assert_eq!(
-            normalize_chat_url("https://api.tokenharbor.com/v1/"),
-            "https://api.tokenharbor.com/v1/chat/completions"
+            normalize_chat_url("https://tokenharbor.ai/v1/"),
+            "https://tokenharbor.ai/v1/chat/completions"
         );
         assert_eq!(
             normalize_chat_url("https://api.deepseek.com/chat/completions"),

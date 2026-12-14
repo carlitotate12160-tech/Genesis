@@ -422,7 +422,7 @@ fn handle_connect_step(
                 outcome.dry_run,
                 outcome.truncated,
                 compact_preview(&outcome.headers),
-                compact_preview(&outcome.body)
+                outcome.body
             );
             ctx.audit.append(AuditKind::Effect, &effect_summary)?;
             let entry = ctx.state.add(
