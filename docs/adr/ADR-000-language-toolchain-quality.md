@@ -1,6 +1,6 @@
 # ADR-000: Language, toolchain, and code-quality policy
 
-- Status: PROPOSED (becomes ACCEPTED after slice 1 passes review)
+- Status: ACCEPTED (MVP slices 1-6 merged with green CI; language policy clarified in AGENTS.md section 8, 2026-12-14)
 - Date: 2026-12-14
 - Owner: natanael eko kurniawan
 

@@ -65,3 +65,4 @@ Hardening (stricter validators, automated Judge harnesses, live target windows) 
 ## 8. Language policy
 
 - Repo docs, ADRs, code, and identifiers: English. Conversation with the owner: Indonesian.
+- Product code is Rust (edition 2024) only. Python is allowed only for the existing disposable lab tooling (e.g. `lab/internal-svc/server.py`), not for new components. Go or any other language requires explicit owner approval before use.
