@@ -5,6 +5,7 @@ pub mod connect;
 pub mod exec;
 pub mod llm;
 pub mod reasoner;
+pub mod redact;
 pub mod registry;
 pub mod report;
 pub mod scope;

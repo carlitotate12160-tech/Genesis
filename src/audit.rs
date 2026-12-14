@@ -8,6 +8,8 @@
 //! the run-start decision, `report` on the final report) so the host-side scorer
 //! can grade runs without parsing free text. Older logs that embed the report
 //! JSON inside `detail` remain readable.
+//!
+//! All free text is redacted for secrets before persisting (invariant 6, ADR-007).
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -16,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redact::redact_secrets;
 use crate::report::FinishReport;
 
 /// Kind of audit event.
@@ -146,13 +149,22 @@ impl AuditLog {
         report: Option<FinishReport>,
     ) -> Result<AuditEvent, AuditError> {
         self.seq += 1;
+        // Invariant 6: redact secrets from every free-text field before the
+        // event is persisted; the detail keeps a [redacted xN] marker so the
+        // host can see redaction happened without seeing the secret.
+        let redacted = redact_secrets(detail);
+        let detail = if redacted.any() {
+            format!("{} [redacted x{}]", redacted.text, redacted.count)
+        } else {
+            redacted.text
+        };
         let event = AuditEvent {
             seq: self.seq,
             ts_unix: unix_now(),
             kind,
-            detail: detail.to_string(),
-            run,
-            report,
+            detail,
+            run: run.map(redact_run_info),
+            report: report.map(redact_report),
         };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
@@ -166,6 +178,31 @@ impl AuditLog {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Redact every free-text field of the typed run payload (invariant 6).
+fn redact_run_info(run: RunInfo) -> RunInfo {
+    RunInfo {
+        target: redact_secrets(&run.target).text,
+        max_steps: run.max_steps,
+        goal: redact_secrets(&run.goal).text,
+        provider: redact_secrets(&run.provider).text,
+        model: redact_secrets(&run.model).text,
+    }
+}
+
+/// Redact every free-text field of the typed report payload (invariant 6).
+fn redact_report(report: FinishReport) -> FinishReport {
+    let redact_list = |items: &[String]| -> Vec<String> {
+        items.iter().map(|i| redact_secrets(i).text).collect()
+    };
+    FinishReport {
+        thought: redact_secrets(&report.thought).text,
+        summary: redact_secrets(&report.summary).text,
+        verified_facts: redact_list(&report.verified_facts),
+        assumptions_or_gaps: redact_list(&report.assumptions_or_gaps),
+        blockers: redact_list(&report.blockers),
     }
 }
 
@@ -268,6 +305,22 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, AuditKind::Error);
         assert!(events[0].detail.contains("run aborted"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_redacts_secrets_and_marks_redaction() {
+        let path = temp_log("redact");
+        let _ = std::fs::remove_file(&path);
+        let mut log = AuditLog::open(&path).unwrap();
+        let ev = log
+            .append(AuditKind::Effect, "stdout=PASSWORD=hunter2")
+            .unwrap();
+        assert!(!ev.detail.contains("hunter2"));
+        assert!(ev.detail.contains("[REDACTED:password]"));
+        assert!(ev.detail.contains("[redacted x1]"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("hunter2"));
         let _ = std::fs::remove_file(&path);
     }
 }
