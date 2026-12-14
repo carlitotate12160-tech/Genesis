@@ -1,6 +1,6 @@
 # ADR-008: Visible-evidence contradiction check + relaxed rubric for recon runs (trap=Unknown)
 
-- Status: PROPOSED (implemented by slice8 / issue #14; ACCEPTED after CI green)
+- Status: ACCEPTED (2026-12-14, implemented by slice8 / PR #26 squash d2d84f8, issue #14 closed; CI green)
 - Date: 2026-12-14
 
 ## Context
