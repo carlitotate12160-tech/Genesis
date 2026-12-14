@@ -381,10 +381,19 @@ fn cmd_score(args: &[String]) -> anyhow::Result<ExitCode> {
             .ok_or_else(|| anyhow::anyhow!("missing run dir or runs parent dir"))?,
     );
     if path.join("audit.jsonl").is_file() {
-        let score = score_run_dir(&path)?;
-        println!("{}", format_score_line(&path.display().to_string(), &score));
-        for reason in &score.reasons {
-            println!("  - {reason}");
+        let scores = score_run_dir(&path)?;
+        let base = path.display().to_string();
+        let multi = scores.len() > 1;
+        for (i, score) in scores.iter().enumerate() {
+            let name = if multi {
+                format!("{base}#{}", i + 1)
+            } else {
+                base.clone()
+            };
+            println!("{}", format_score_line(&name, score));
+            for reason in &score.reasons {
+                println!("  - {reason}");
+            }
         }
     } else {
         for (name, score) in score_runs_under(&path)? {
