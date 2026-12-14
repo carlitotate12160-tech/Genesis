@@ -89,8 +89,8 @@ fn cmd_exec(args: &mut impl Iterator<Item = String>) -> anyhow::Result<ExitCode>
     if registry.resolve("lab_exec").is_none() {
         return Err(anyhow::anyhow!("tool lab_exec not registered"));
     }
-    // Deterministic envelope: the command must pass the allowlist.
-    if let Err(e) = scope.check_command(&command) {
+    // Deterministic envelope: the invocation (command + args) must pass the allowlist.
+    if let Err(e) = scope.check_invocation(&command, &rest) {
         let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
         audit.append(
             AuditKind::Refusal,

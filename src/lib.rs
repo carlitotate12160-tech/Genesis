@@ -9,3 +9,4 @@ pub mod exec;
 pub mod registry;
 pub mod scope;
 pub mod state;
+pub mod validator;

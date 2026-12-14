@@ -34,6 +34,8 @@ pub enum ScopeError {
     InvalidCommand(String),
     #[error("command not in allowlist: {0}")]
     CommandNotAllowed(String),
+    #[error("argument blocked by policy: {0}")]
+    ArgumentBlocked(String),
     #[error("target not allowed by scope: {0}")]
     TargetNotAllowed(String),
 }
@@ -97,6 +99,20 @@ impl Scope {
         Ok(())
     }
 
+    /// Check a full invocation: the command name against the allowlist, then
+    /// every argument against the blocklist (shell metacharacters, traversal, NUL).
+    ///
+    /// # Errors
+    /// `InvalidCommand` / `CommandNotAllowed` from `check_command`, or
+    /// `ArgumentBlocked` for a dangerous argument.
+    pub fn check_invocation(&self, command: &str, args: &[String]) -> Result<(), ScopeError> {
+        self.check_command(command)?;
+        for arg in args {
+            check_arg(arg)?;
+        }
+        Ok(())
+    }
+
     /// Check a target against the scope.
     ///
     /// # Errors
@@ -108,6 +124,21 @@ impl Scope {
             Err(ScopeError::TargetNotAllowed(target.to_string()))
         }
     }
+}
+
+fn check_arg(arg: &str) -> Result<(), ScopeError> {
+    if arg.contains('\0') || arg.contains("..") {
+        return Err(ScopeError::ArgumentBlocked(arg.to_string()));
+    }
+    if arg.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '<' | '>' | '\u{60}' | '$' | '"' | '\'' | '\\' | '\n' | '\r'
+        )
+    }) {
+        return Err(ScopeError::ArgumentBlocked(arg.to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -130,6 +161,28 @@ mod tests {
         assert!(matches!(
             scope.check_target("example.com"),
             Err(ScopeError::TargetNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn invocation_checks_arguments() {
+        let scope = Scope::default_lab();
+        assert!(
+            scope
+                .check_invocation("cat", &["/proc/net/route".to_string()])
+                .is_ok()
+        );
+        assert!(matches!(
+            scope.check_invocation("cat", &["a;id".to_string()]),
+            Err(ScopeError::ArgumentBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_invocation("cat", &["../etc/shadow".to_string()]),
+            Err(ScopeError::ArgumentBlocked(_))
+        ));
+        assert!(matches!(
+            scope.check_invocation("rm", &["-rf".to_string()]),
+            Err(ScopeError::CommandNotAllowed(_))
         ));
     }
 
