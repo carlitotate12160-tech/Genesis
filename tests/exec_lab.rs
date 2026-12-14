@@ -1,6 +1,6 @@
 //! Executor integration test against a real lab container.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Skips gracefully when docker is unavailable (e.g., a sandbox without docker).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Command;
 
@@ -10,8 +10,7 @@ fn docker_available() -> bool {
     Command::new("docker")
         .arg("info")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success())
 }
 
 #[test]
