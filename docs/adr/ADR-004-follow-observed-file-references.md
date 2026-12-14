@@ -1,6 +1,6 @@
 # ADR-004: Evidence-following rule in the reasoner system prompt
 
-- Status: PROPOSED (owner queue approval 2026-12-14; implemented in this slice, flips to ACCEPTED after CI green + review)
+- Status: ACCEPTED (implemented by PR #9, squash ec2ce3a, CI green 2026-12-14)
 - Date: 2026-12-14
 
 ## Context
