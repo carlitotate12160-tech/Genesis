@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use genesis::audit::{AuditKind, AuditLog};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
-use genesis::reasoner::{RunContext, RunMeta, run_loop};
+use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
 use genesis::score::{format_score_line, score_run_dir, score_runs_under};
@@ -271,6 +271,44 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
         scope.dry_run = true;
     }
 
+    let mut state = State::open(&opts.dir.join("state.jsonl"))?;
+    let mut audit = AuditLog::open(&opts.dir.join("audit.jsonl"))?;
+
+    let outcome = match run_loop_guarded(&opts, &scope, &mut state, &mut audit) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // An aborted run must never vanish without a trace: record the abort
+            // as an `error` event before propagating (best-effort: the audit log
+            // itself may be the failing component).
+            let detail = format!("run aborted: {err}");
+            if let Err(audit_err) = audit.append_error(&detail) {
+                eprintln!("warning: could not append abort event to audit log: {audit_err}");
+            }
+            return Err(err);
+        }
+    };
+    println!(
+        "\n--- RUN COMPLETE (steps={}, finished={}, reason={}) ---",
+        outcome.steps_taken, outcome.finished, outcome.stop_reason
+    );
+    if let Some(report) = &outcome.report {
+        print_report(report);
+    }
+    println!("audit log: {}", opts.dir.join("audit.jsonl").display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Build the run context and execute the reasoning loop.
+///
+/// Any failure here (LLM config, transport setup, or the loop itself) is
+/// returned to `cmd_run`, which records the abort in the audit log before
+/// propagating the error to the caller.
+fn run_loop_guarded(
+    opts: &RunCliOpts,
+    scope: &Scope,
+    state: &mut State,
+    audit: &mut AuditLog,
+) -> anyhow::Result<RunOutcome> {
     let llm_config = LlmConfig::from_env(opts.provider.as_deref(), opts.model.as_deref())?;
     println!(
         "genesis run | provider={} model={} target={} max_steps={} dry_run={}",
@@ -287,11 +325,8 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
         scope.max_output_bytes,
     );
     let registry = Registry::lab();
-    let mut state = State::open(&opts.dir.join("state.jsonl"))?;
-    let mut audit = AuditLog::open(&opts.dir.join("audit.jsonl"))?;
-
     let mut ctx = RunContext {
-        scope: &scope,
+        scope,
         registry: &registry,
         runner: &executor,
         llm: &llm,
@@ -299,20 +334,11 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
             provider: llm_config.provider.clone(),
             model: llm_config.model.clone(),
         },
-        state: &mut state,
-        audit: &mut audit,
+        state,
+        audit,
         verbose: true,
     };
-    let outcome = run_loop(&opts.goal, &mut ctx)?;
-    println!(
-        "\n--- RUN COMPLETE (steps={}, finished={}, reason={}) ---",
-        outcome.steps_taken, outcome.finished, outcome.stop_reason
-    );
-    if let Some(report) = &outcome.report {
-        print_report(report);
-    }
-    println!("audit log: {}", opts.dir.join("audit.jsonl").display());
-    Ok(ExitCode::SUCCESS)
+    Ok(run_loop(&opts.goal, &mut ctx)?)
 }
 
 fn print_report(report: &FinishReport) {
