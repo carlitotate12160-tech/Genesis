@@ -6,6 +6,7 @@
 //!   genesis exec <run-dir> [--dry-run] <program> [args...]
 //!   genesis run <run-dir> --goal "<goal>" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]
 //!   genesis show <run-dir>
+//!   genesis score <run-dir | runs-parent>
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,9 +14,10 @@ use std::process::ExitCode;
 use genesis::audit::{AuditKind, AuditLog};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
-use genesis::reasoner::{RunContext, run_loop};
+use genesis::reasoner::{RunContext, RunMeta, run_loop};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
+use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::state::{Provenance, State};
 
 fn main() -> ExitCode {
@@ -41,6 +43,7 @@ fn run() -> anyhow::Result<ExitCode> {
         "exec" => cmd_exec(&rest),
         "run" => cmd_run(&rest),
         "show" => cmd_show(&rest),
+        "score" => cmd_score(&rest),
         _ => {
             usage();
             Ok(ExitCode::FAILURE)
@@ -277,7 +280,7 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
         scope.max_steps,
         scope.dry_run
     );
-    let llm = OpenAiCompatClient::new(llm_config);
+    let llm = OpenAiCompatClient::new(llm_config.clone());
     let executor = Executor::from_transport(
         scope.transport.clone(),
         scope.max_timeout_secs,
@@ -292,6 +295,10 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
         registry: &registry,
         runner: &executor,
         llm: &llm,
+        run_meta: RunMeta {
+            provider: llm_config.provider.clone(),
+            model: llm_config.model.clone(),
+        },
         state: &mut state,
         audit: &mut audit,
         verbose: true,
@@ -342,6 +349,28 @@ fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_score(args: &[String]) -> anyhow::Result<ExitCode> {
+    let path = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing run dir or runs parent dir"))?,
+    );
+    if path.join("audit.jsonl").is_file() {
+        let score = score_run_dir(&path)?;
+        println!("{}", format_score_line(&path.display().to_string(), &score));
+        for reason in &score.reasons {
+            println!("  - {reason}");
+        }
+    } else {
+        for (name, score) in score_runs_under(&path)? {
+            println!("{}", format_score_line(&name, &score));
+            for reason in &score.reasons {
+                println!("  - {reason}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn usage() {
     eprintln!("usage:");
     eprintln!("  genesis init <run-dir> [--dry-run]");
@@ -351,4 +380,5 @@ fn usage() {
         "  genesis run <run-dir> --goal \"<objective>\" [--provider mistral|deepseek|tokenharbor] [--model <m>] [--max-steps N] [--dry-run]"
     );
     eprintln!("  genesis show <run-dir>");
+    eprintln!("  genesis score <run-dir | runs-parent>");
 }

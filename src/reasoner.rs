@@ -5,7 +5,7 @@
 //! `Scope` safety envelope and every proposal, refusal, action, effect, and final
 //! report is appended to `audit.jsonl`.
 
-use crate::audit::{AuditError, AuditKind, AuditLog};
+use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
@@ -51,12 +51,20 @@ pub struct RunOutcome {
     pub stop_reason: String,
 }
 
+/// Provider/model label recorded in the audit log so runs can be scored per model.
+#[derive(Debug, Clone)]
+pub struct RunMeta {
+    pub provider: String,
+    pub model: String,
+}
+
 /// Dependencies bundled for one reasoning run.
 pub struct RunContext<'a> {
     pub scope: &'a Scope,
     pub registry: &'a Registry,
     pub runner: &'a dyn CommandRunner,
     pub llm: &'a dyn LlmClient,
+    pub run_meta: RunMeta,
     pub state: &'a mut State,
     pub audit: &'a mut AuditLog,
     pub verbose: bool,
@@ -100,13 +108,13 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         .check_target(&target)
         .map_err(|e| ReasonerError::Scope(e.to_string()))?;
 
-    ctx.audit.append(
-        AuditKind::Decision,
-        &format!(
-            "run started target={target} max_steps={} goal={goal}",
-            ctx.scope.max_steps
-        ),
-    )?;
+    ctx.audit.append_run_started(RunInfo {
+        target: target.clone(),
+        max_steps: ctx.scope.max_steps,
+        goal: goal.to_string(),
+        provider: ctx.run_meta.provider.clone(),
+        model: ctx.run_meta.model.clone(),
+    })?;
 
     let mut messages = vec![
         ChatMessage::new("system", SYSTEM_PROMPT),
@@ -172,9 +180,7 @@ fn finish_run(
         AuditKind::Proposal,
         &format!("step={step} action=finish thought={}", report.thought),
     )?;
-    let report_json = serde_json::to_string(&report)
-        .unwrap_or_else(|_| format!("{{\"summary\":\"{}\"}}", report.summary));
-    ctx.audit.append(AuditKind::Report, &report_json)?;
+    ctx.audit.append_report(&report)?;
     ctx.audit.append(
         AuditKind::Decision,
         &format!("run finished cleanly at step {step}"),
@@ -391,6 +397,10 @@ mod tests {
             registry: &registry,
             runner: &runner,
             llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
             state: &mut state,
             audit: &mut audit,
             verbose: false,
@@ -406,6 +416,10 @@ mod tests {
         assert!(audit_raw.contains("\"kind\":\"action\""));
         assert!(audit_raw.contains("\"kind\":\"effect\""));
         assert!(audit_raw.contains("\"kind\":\"report\""));
+        // New typed payloads: run metadata (provider/model) and structured report.
+        assert!(audit_raw.contains("\"run\":{"));
+        assert!(audit_raw.contains("\"provider\":\"fake\""));
+        assert!(audit_raw.contains("\"report\":{"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

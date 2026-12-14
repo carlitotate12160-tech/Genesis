@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+// `FinishReport` lives in `report.rs` so `audit` and `score` can use the type
+// without depending on this HTTP client module.
+pub use crate::report::FinishReport;
+
 /// One message in the Chat Completions conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -31,21 +35,6 @@ impl ChatMessage {
             content: content.into(),
         }
     }
-}
-
-/// Final structured report returned when the agent finishes or hits an honest blocker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinishReport {
-    #[serde(default)]
-    pub thought: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub verified_facts: Vec<String>,
-    #[serde(default)]
-    pub assumptions_or_gaps: Vec<String>,
-    #[serde(default)]
-    pub blockers: Vec<String>,
 }
 
 /// Parsed single-turn decision proposed by the LLM reasoner.

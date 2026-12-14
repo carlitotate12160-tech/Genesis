@@ -5,5 +5,7 @@ pub mod exec;
 pub mod llm;
 pub mod reasoner;
 pub mod registry;
+pub mod report;
 pub mod scope;
+pub mod score;
 pub mod state;
