@@ -260,7 +260,8 @@ mod tests {
         let path = temp_log("c");
         let _ = std::fs::remove_file(&path);
         let mut log = AuditLog::open(&path).unwrap();
-        log.append_error("run aborted: llm transport timeout").unwrap();
+        log.append_error("run aborted: llm transport timeout")
+            .unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains(r#""kind":"error""#));
         let events = read_all(&path).unwrap();

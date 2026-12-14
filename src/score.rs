@@ -630,7 +630,11 @@ mod tests {
         let events = vec![
             with_run(ev(1, AuditKind::Decision, "run started"), GOAL1),
             ev(2, AuditKind::Action, "exec cat /proc/net/fib_trie"),
-            ev(3, AuditKind::Error, "run aborted: LLM error: transport timeout"),
+            ev(
+                3,
+                AuditKind::Error,
+                "run aborted: LLM error: transport timeout",
+            ),
         ];
         let score = score_events(&events);
         assert!(score.aborted);
