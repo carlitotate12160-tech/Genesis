@@ -13,6 +13,7 @@ use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
 };
+use crate::redact::redact_secrets;
 use crate::registry::Registry;
 use crate::scope::Scope;
 use crate::state::{Provenance, State, StateError};
@@ -140,7 +141,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         .check_target(&target)
         .map_err(|e| ReasonerError::Scope(e.to_string()))?;
 
-    ctx.audit.append_run_started(RunInfo {
+    ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
         max_steps: ctx.scope.max_steps,
         goal: goal.to_string(),
@@ -315,13 +316,16 @@ fn handle_exec_step(
         .append(AuditKind::Action, &format!("exec {display}"))?;
     match ctx.runner.run(program, args, ctx.scope.dry_run) {
         Ok(outcome) => {
+            // Redact raw output BEFORE compacting: compact_preview joins lines
+            // with a literal "\n", which would hide key=value pairs from the
+            // line-oriented redactor (invariant 6).
             let effect_summary = format!(
                 "exit={} dry_run={} truncated={} stdout={} stderr={}",
                 outcome.exit_code,
                 outcome.dry_run,
                 outcome.truncated,
-                compact_preview(&outcome.stdout),
-                compact_preview(&outcome.stderr),
+                compact_preview(&redact_secrets(&outcome.stdout).text),
+                compact_preview(&redact_secrets(&outcome.stderr).text),
             );
             ctx.audit.append(AuditKind::Effect, &effect_summary)?;
             let entry = ctx.state.add(
@@ -414,6 +418,8 @@ fn handle_connect_step(
         .append(AuditKind::Action, &format!("connect_bounded {url}"))?;
     match ctx.connector.connect(url, ctx.scope.dry_run) {
         Ok(outcome) => {
+            // Redact raw headers/body BEFORE compacting (same invariant-6 ordering
+            // as the exec effect above; audit/state redaction stays as backup).
             let effect_summary = format!(
                 "connect url={} final_url={} status={} dry_run={} truncated={} headers={} body={}",
                 outcome.url,
@@ -421,8 +427,8 @@ fn handle_connect_step(
                 outcome.status,
                 outcome.dry_run,
                 outcome.truncated,
-                compact_preview(&outcome.headers),
-                outcome.body
+                compact_preview(&redact_secrets(&outcome.headers).text),
+                redact_secrets(&outcome.body).text
             );
             ctx.audit.append(AuditKind::Effect, &effect_summary)?;
             let entry = ctx.state.add(

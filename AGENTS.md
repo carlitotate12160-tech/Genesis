@@ -36,12 +36,13 @@ Components:
 
 - Rust, edition 2024. Add dependencies only when directly needed by the current slice.
 - Error handling: `thiserror` for domain errors; `anyhow` only at the binary/CLI boundary.
-- Core MVP gates (keep fast, no custom ratchet scripts):
+- Core MVP gates (keep fast, no custom ratchet scripts; CI runs the `--locked` variants so `Cargo.lock` is authoritative):
   - `cargo fmt --check`
-  - `cargo clippy --all-targets -- -D warnings` (standard Clippy thresholds in `clippy.toml`, no LOC-per-file cap)
-  - `cargo test --all-targets` and `cargo test --doc`
+  - `cargo clippy --all-targets --locked -- -D warnings` (standard Clippy thresholds in `clippy.toml`, no LOC-per-file cap)
+  - `cargo test --all-targets --locked` and `cargo test --doc --locked`
   - `gitleaks` (secret scanning in CI)
-- Parked until MVP matures (do not block MVP iteration with these): per-slice PRDs, multi-stage adversarial review gates, `cargo-mutants`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`.
+  - lab job: bring up the dirty lab (`sh lab/setup-keys.sh` + `docker compose -f lab/docker-compose.yml up -d --build`, both containers healthy) and run `GENESIS_LAB_REQUIRED=1 cargo test --locked --all-targets`; a missing lab prerequisite fails the job instead of letting the SSH tests skip
+- Parked until MVP matures (do not block MVP iteration with these; authoritative list in ADR-000 decisions 6, 9, 10): per-slice PRDs, multi-stage adversarial review gates, `cargo nextest`, `cargo machete`, `cargo audit`, `cargo deny check`, `cargo llvm-cov` (coverage, report-only), `cargo mutants` (nightly schedule only).
 
 ## 5. Docs / ADR policy
 
