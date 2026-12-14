@@ -127,10 +127,9 @@ fn mask_auth_header(line: &str) -> (String, usize) {
 
 /// Mask secret `key=value`, `key: value`, and `"key": "value"` pairs in one line.
 fn mask_key_values(line: &str) -> (String, usize) {
-    if !line.is_ascii() {
-        // Byte-index safety: only ASCII lines go through the key-value pass.
-        return (line.to_string(), 0);
-    }
+    // Every key and delimiter matched below is ASCII, so all byte indices used here
+    // land on char boundaries even in UTF-8 lines; non-ASCII content (e.g.
+    // "café") is preserved untouched while keys on the same line still mask.
     let lower = line.to_ascii_lowercase();
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     for &key in SECRET_KEYS {
@@ -178,8 +177,17 @@ fn value_span(lower: &str, mut i: usize) -> Option<(usize, usize)> {
                 j += 1;
             }
             if b.get(j) == Some(&b'"') {
-                // JSON form: mask only the quoted value, keep sibling keys intact
-                let close = lower[j + 1..].find('"').map(|p| j + 1 + p + 1)?;
+                // JSON form: mask only the quoted value, keep sibling keys intact.
+                // Skip escaped quotes/backslashes so the real closing quote is found.
+                let mut k = j + 1;
+                let close = loop {
+                    match b.get(k) {
+                        None => return None,
+                        Some(b'\\') => k += 2,
+                        Some(b'"') => break k + 1,
+                        Some(_) => k += 1,
+                    }
+                };
                 Some((j, close))
             } else {
                 Some((j, lower.len()))
@@ -210,8 +218,15 @@ fn mask_tokens(line: &str) -> (String, usize) {
             after_scheme = true;
             continue;
         }
-        if after_scheme && tok.len() >= 8 && !lower.starts_with("redacted") {
-            spans.push((start, i, "[REDACTED:auth-token]".to_string()));
+        if after_scheme {
+            // Mask the credential after a Bearer/Basic scheme regardless of
+            // length. Skip the redactor's own placeholder fragment and quoted
+            // JSON keys (preceded by `:"`) so re-redaction stays idempotent and
+            // prose like {"token_type":"Bearer","note":...} is left untouched.
+            let quoted_json_key = b.get(i) == Some(&b'"') && b.get(i + 1) == Some(&b':');
+            if lower != "redacted" && !quoted_json_key {
+                spans.push((start, i, "[REDACTED:auth-token]".to_string()));
+            }
             after_scheme = false;
             continue;
         }
@@ -262,13 +277,28 @@ fn is_aws_key_id(tok: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-/// Replace spans in `line` (sorted descending, overlap-guarded).
+/// Replace spans in `line`. Overlapping spans (e.g. env-form values that run to
+/// end of line) are merged first so no secret inside an earlier span is left
+/// visible; the leftmost span's placeholder wins.
 fn apply_spans(line: &str, spans: &mut Vec<(usize, usize, String)>) -> (String, usize) {
-    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
+    if spans.is_empty() {
+        return (line.to_string(), 0);
+    }
+    spans.sort_by_key(|s| (s.0, s.1));
+    let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(spans.len());
+    for (start, end, repl) in spans.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end, repl));
+    }
     let mut out = line.to_string();
     let mut cursor = line.len();
     let mut applied = 0_usize;
-    for (start, end, repl) in spans.drain(..) {
+    for (start, end, repl) in merged.into_iter().rev() {
         if start <= end && end <= cursor {
             out.replace_range(start..end, &repl);
             cursor = start;
@@ -402,11 +432,54 @@ mod tests {
     }
 
     #[test]
-    fn non_ascii_lines_skip_key_pass_but_get_token_pass() {
+    fn non_ascii_line_still_masks_keys_and_tokens() {
         let jwt = fake_jwt();
-        let input = format!("catatan: café {jwt}");
+        let password = fake_password();
+        // env-form masks to end of line, so keep the JWT on its own line
+        let input = format!("catatan: café {jwt}\nPASSWORD={password} note");
         let r = redact_secrets(&input);
-        assert!(!r.text.contains(&jwt));
+        assert!(!r.text.contains(&password), "text={}", r.text);
+        assert!(!r.text.contains(&jwt), "text={}", r.text);
         assert!(r.text.contains("café"));
+        assert!(r.text.contains("[REDACTED:password]"), "text={}", r.text);
+        assert!(r.text.contains("[REDACTED:jwt]"), "text={}", r.text);
+    }
+
+    #[test]
+    fn json_value_with_escaped_quote_is_fully_masked() {
+        // secret contains a backslash-escaped quote inside the JSON string
+        let secret = "abc\\\"def";
+        let input = format!("{{\"password\":\"{secret}\",\"name\":\"x\"}}");
+        let r = redact_secrets(&input);
+        assert!(!r.text.contains("abc"), "text={}", r.text);
+        assert!(!r.text.contains("def\""), "text={}", r.text);
+        assert!(r.text.contains("\"name\":\"x\""), "text={}", r.text);
+    }
+
+    #[test]
+    fn bearer_values_masked_regardless_of_length_and_redacted_prefix() {
+        let short = concat!("abc", "123"); // 6 chars, below the old 8-byte floor
+        let tricky = concat!("redacted", "-secret-value"); // old starts_with bypass
+        let (t1, n1) = mask_tokens(&format!("Bearer {short}"));
+        assert_eq!(n1, 1);
+        assert!(!t1.contains(short), "text={t1}");
+        let (t2, n2) = mask_tokens(&format!("Bearer {tricky}"));
+        assert_eq!(n2, 1);
+        assert!(!t2.contains(tricky), "text={t2}");
+        // the redactor's own placeholder stays intact (idempotent re-redaction)
+        let (t3, n3) = mask_tokens("Bearer [REDACTED:auth-token]");
+        assert_eq!(n3, 0);
+        assert!(t3.contains("[REDACTED:auth-token]"), "text={t3}");
+    }
+
+    #[test]
+    fn overlapping_env_pairs_both_masked() {
+        let alpha = concat!("alpha", "-secret");
+        let password = fake_password();
+        let input = format!("token={alpha} password={password}");
+        let r = redact_secrets(&input);
+        assert!(!r.text.contains(alpha), "text={}", r.text);
+        assert!(!r.text.contains(&password), "text={}", r.text);
+        assert!(r.text.contains("[REDACTED:token]"), "text={}", r.text);
     }
 }

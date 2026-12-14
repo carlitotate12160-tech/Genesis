@@ -156,15 +156,20 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
 
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    // Invariant 6: redact raw output BEFORE embedding it, so summary prefixes
+    // (out=, stdout=) cannot move auth headers or key=value pairs away from the
+    // line starts the redactor matches on. The final pass stays as defense in
+    // depth before printing/persisting.
+    let stdout_r = redact_secrets(&outcome.stdout).text;
+    let stderr_r = redact_secrets(&outcome.stderr).text;
     let summary = format!(
         "exec '{}' exit={} dry_run={} truncated={} out={}",
         outcome.command,
         outcome.exit_code,
         outcome.dry_run,
         outcome.truncated,
-        outcome.stdout.trim()
+        stdout_r.trim()
     );
-    // Invariant 6: redact secrets before the summary is printed or persisted.
     let summary = redact_secrets(&summary).text;
     state.add(Provenance::Observed, &summary)?;
     audit.append(AuditKind::Action, &format!("exec {}", outcome.command))?;
@@ -173,13 +178,13 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         outcome.exit_code,
         outcome.timed_out,
         outcome.truncated,
-        outcome.stdout.trim(),
-        outcome.stderr.trim()
+        stdout_r.trim(),
+        stderr_r.trim()
     );
     audit.append(AuditKind::Effect, &redact_secrets(&effect).text)?;
     println!("{summary}");
-    if !outcome.stderr.trim().is_empty() {
-        eprintln!("{}", redact_secrets(&outcome.stderr).text.trim());
+    if !stderr_r.trim().is_empty() {
+        eprintln!("{}", stderr_r.trim());
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -403,6 +408,9 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     let mut state = State::open(&dir.join("state.jsonl"))?;
     match connector.connect(url, scope.dry_run || dry_run_flag) {
         Ok(outcome) => {
+            // Invariant 6: redact the raw body BEFORE embedding it under the
+            // `body=` prefix; the final pass stays as defense in depth.
+            let body_r = redact_secrets(&outcome.body).text;
             let summary = format!(
                 "connect url={} final_url={} status={} dry_run={} truncated={} body={}",
                 outcome.url,
@@ -410,9 +418,8 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
                 outcome.status,
                 outcome.dry_run,
                 outcome.truncated,
-                outcome.body.trim()
+                body_r.trim()
             );
-            // Invariant 6: redact secrets before the summary is printed or persisted.
             let summary = redact_secrets(&summary).text;
             audit.append(AuditKind::Action, &format!("connect_bounded {url}"))?;
             audit.append(AuditKind::Effect, &summary)?;
