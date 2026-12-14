@@ -1,5 +1,5 @@
 //! Integration test: invariant 6 wiring — secrets are redacted before they
-//! reach audit.jsonl, state.jsonl, or the LLM message context (ADR-007).
+//! reach audit.jsonl, state.jsonl, or the LLM wire context (ADR-007).
 
 use std::cell::RefCell;
 
@@ -8,6 +8,7 @@ use genesis::connect::{ConnectError, ConnectOutcome, ConnectRunner};
 use genesis::exec::{ExecError, ExecOutcome};
 use genesis::llm::{ChatMessage, FinishReport, LlmClient, LlmError};
 use genesis::reasoner::{CommandRunner, RunContext, RunMeta, run_loop};
+use genesis::redact::RedactingLlm;
 use genesis::registry::Registry;
 use genesis::scope::Scope;
 use genesis::state::{Provenance, State};
@@ -29,7 +30,10 @@ fn state_and_audit_redact_secrets_before_persisting() {
 
     let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
     audit
-        .append(AuditKind::Effect, "stdout=PASSWORD=hunter2 AKIAIOSFODNN7EXAMPLE")
+        .append(
+            AuditKind::Effect,
+            "stdout=PASSWORD=hunter2 AKIAIOSFODNN7EXAMPLE",
+        )
         .unwrap();
     let report = FinishReport {
         thought: "t".into(),
@@ -57,7 +61,12 @@ fn state_and_audit_redact_secrets_before_persisting() {
 struct SecretRunner;
 
 impl CommandRunner for SecretRunner {
-    fn run(&self, program: &str, _args: &[String], dry_run: bool) -> Result<ExecOutcome, ExecError> {
+    fn run(
+        &self,
+        program: &str,
+        _args: &[String],
+        dry_run: bool,
+    ) -> Result<ExecOutcome, ExecError> {
         Ok(ExecOutcome {
             command: program.to_string(),
             exit_code: 0,
@@ -119,32 +128,36 @@ fn run_loop_never_sends_secrets_to_llm_or_audit() {
     let registry = Registry::lab();
     let runner = SecretRunner;
     let connector = FakeConnector;
-    let llm = CapturingLlm {
+    let llm = RedactingLlm::new(CapturingLlm {
         replies: RefCell::new(vec![
-            r#"{"action":"exec","thought":"read creds","program":"cat","args":["/etc/creds"]}"#.into(),
-            r#"{"action":"finish","thought":"done","summary":"s","verified_facts":["f"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            r#"{"action":"exec","thought":"read creds","program":"cat","args":["/etc/creds"]}"#
+                .into(),
+            r#"{"action":"finish","thought":"done","summary":"s","verified_facts":["f"],"assumptions_or_gaps":[],"blockers":[]}"#
+                .into(),
         ]),
         seen: RefCell::new(Vec::new()),
-    };
+    });
 
     let mut state = State::open(&dir.join("state.jsonl")).unwrap();
     let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
-    let mut ctx = RunContext {
-        scope: &scope,
-        registry: &registry,
-        runner: &runner,
-        connector: &connector,
-        llm: &llm,
-        run_meta: RunMeta {
-            provider: "fake".into(),
-            model: "test".into(),
-        },
-        state: &mut state,
-        audit: &mut audit,
-        verbose: false,
-    };
-    let outcome = run_loop("goal with PASSWORD=hunter2 inside", &mut ctx).unwrap();
-    assert!(outcome.finished);
+    {
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+        let outcome = run_loop("goal with PASSWORD=hunter2 inside", &mut ctx).unwrap();
+        assert!(outcome.finished);
+    }
 
     let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     assert!(!audit_raw.contains("hunter2"), "audit={audit_raw}");
@@ -153,9 +166,9 @@ fn run_loop_never_sends_secrets_to_llm_or_audit() {
     let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
     assert!(!state_raw.contains("hunter2"), "state={state_raw}");
 
-    let seen = llm.seen.borrow();
+    let seen = llm.inner().seen.borrow();
     let joined = seen.join("\n");
-    assert!(!joined.contains("hunter2"), "llm context={joined}");
+    assert!(!joined.contains("hunter2"), "llm wire context={joined}");
     assert!(joined.contains("[REDACTED:password]"));
 
     let _ = std::fs::remove_dir_all(&dir);
