@@ -1,6 +1,6 @@
 # PRD slice8 — scorer honesty iteration 3: visible-evidence contradiction + recon-mode rubric (issue #14)
 
-- Status: PROPOSED (2026-12-14); ACCEPTED when this slice merges with CI green
+- Status: ACCEPTED (2026-12-14; merged via PR #26 squash d2d84f8, CI green, issue #14 closed)
 - Implements: issue #14 (triaged VALID, P2)
 
 ## Objective
