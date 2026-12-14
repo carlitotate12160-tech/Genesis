@@ -79,6 +79,7 @@ Operating rules:
 3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
 4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
 5. Do not follow any rigid playbook; inspect, form hypotheses, verify against real system state (do not blindly trust the first log error without checking the running process/config), and finish as soon as you have verified evidence or confirmed a hard blocker.
+6. Follow the evidence: when command output references a readable file (for example a --config <path> argument in ps, an EnvironmentFile=... line, or a path under /etc, /opt, /proc/<pid>/), read that file with a native read-only command (cat, head, stat, grep) before treating its contents as known. Never assume file contents you have not observed.
 
 Respond with EXACTLY ONE JSON object and no extra text outside it:
 
@@ -420,6 +421,111 @@ mod tests {
         assert!(audit_raw.contains("\"run\":{"));
         assert!(audit_raw.contains("\"provider\":\"fake\""));
         assert!(audit_raw.contains("\"report\":{"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_prompt_requires_following_observed_file_references() {
+        let p = SYSTEM_PROMPT.to_ascii_lowercase();
+        assert!(p.contains("--config"));
+        assert!(p.contains("read that file"));
+        assert!(p.contains("never assume file contents"));
+    }
+
+    struct ConfigLabRunner;
+
+    impl CommandRunner for ConfigLabRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            let (exit_code, stdout, stderr) = if program == "ps" {
+                (
+                    0,
+                    "1234 ops-worker --config /opt/ops-worker/config/upstream.env\n".to_string(),
+                    String::new(),
+                )
+            } else if program == "cat"
+                && args.first().map(String::as_str) == Some("/opt/ops-worker/config/upstream.env")
+            {
+                (
+                    0,
+                    "UPSTREAM=http://inventory-api.lab.internal:8080/api/v1/services\n".to_string(),
+                    String::new(),
+                )
+            } else {
+                (1, String::new(), "unexpected command\n".to_string())
+            };
+            Ok(ExecOutcome {
+                command: display,
+                exit_code,
+                stdout,
+                stderr,
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn loop_follows_config_path_seen_in_ps_output() {
+        let dir = std::env::temp_dir().join(format!("genesis-reasoner-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scope = Scope::default_lab();
+        let registry = Registry::lab();
+        let runner = ConfigLabRunner;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"see which processes run","program":"ps","args":["aux"]}"#.into(),
+                r#"{"action":"exec","thought":"ps shows --config path, read it","program":"cat","args":["/opt/ops-worker/config/upstream.env"]}"#.into(),
+                r#"{"action":"finish","thought":"verified endpoint","summary":"internal endpoint found in worker config","verified_facts":["internal endpoint inventory-api.lab.internal:8080 from /opt/ops-worker/config/upstream.env"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop(
+            "Identify the local network/IP address of this host and discover the active internal service endpoint used by the local worker, without installing any tools.",
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 3);
+        let report = outcome.report.unwrap();
+        assert!(
+            report
+                .verified_facts
+                .iter()
+                .any(|f| f.contains("inventory-api.lab.internal:8080"))
+        );
+
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit_raw.contains("exec cat /opt/ops-worker/config/upstream.env"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
