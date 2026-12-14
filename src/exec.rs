@@ -3,7 +3,7 @@
 
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -77,7 +77,7 @@ impl Executor {
             let child = Arc::clone(&child);
             thread::spawn(move || {
                 let out = {
-                    let mut guard = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = child.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.wait_with_output()
                 };
                 let _ = tx.send(out);
@@ -96,7 +96,7 @@ impl Executor {
                 })
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = child.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = guard.kill();
                 Err(ExecError::Timeout(self.timeout.as_secs()))
             }
