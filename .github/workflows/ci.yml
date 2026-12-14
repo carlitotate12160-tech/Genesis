@@ -21,7 +21,12 @@ jobs:
       - name: fmt-diff annotations (debug)
         if: failure()
         run: |
-          cargo fmt --check 2>&1 | awk '/^Diff in / { f=$3; sub(/^.*Genesis\//,"",f); match($0,/line [0-9]+/); l=substr($0,RSTART+5,RLENGTH-5); printf "::error file=%s,line=%s::cargo fmt --check diff\n", f, l }' || true
+          cargo fmt --check 2>&1 | awk '
+            function emit() { if (buf != "" && curfile != "") { gsub(/%/, "%25", buf); gsub(/:/, "%3A", buf); printf "::error file=%s,line=1::%s\n", curfile, buf } buf="" }
+            /^Diff in / { emit(); curfile=$3; sub(/^.*Genesis\//, "", curfile); next }
+            { line=$0; gsub(/%/, "%25", line); gsub(/:/, "%3A", line); buf = buf line "%0A" }
+            END { emit() }
+          ' || true
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo install cargo-nextest --locked
       - run: cargo nextest run --all-targets
