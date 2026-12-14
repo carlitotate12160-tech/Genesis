@@ -17,7 +17,11 @@ fn fresh_run(tag: &str) -> (std::path::PathBuf, String) {
 
 fn init_run(run: &str) {
     let out = Command::new(bin()).args(["init", run]).output().unwrap();
-    assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

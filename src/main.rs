@@ -58,7 +58,10 @@ fn cmd_init(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     scope.save(&dir.join("scope.json"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let _state = State::open(&dir.join("state.jsonl"))?;
-    audit.append(AuditKind::Decision, "run initialized (lab-only scope, dry-run on)")?;
+    audit.append(
+        AuditKind::Decision,
+        "run initialized (lab-only scope, dry-run on)",
+    )?;
     println!("initialized lab run at {}", dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -69,7 +72,10 @@ fn cmd_observe(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let entry = state.add(Provenance::Observed, &content)?;
-    audit.append(AuditKind::Action, &format!("observed {} as {content}", entry.id))?;
+    audit.append(
+        AuditKind::Action,
+        &format!("observed {} as {content}", entry.id),
+    )?;
     println!("{} [observed] {}", entry.id, entry.content);
     Ok(ExitCode::SUCCESS)
 }
@@ -86,7 +92,10 @@ fn cmd_exec(args: &mut std::env::Args) -> anyhow::Result<ExitCode> {
     // Deterministic envelope: the command must pass the allowlist.
     if let Err(e) = scope.check_command(&command) {
         let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
-        audit.append(AuditKind::Refusal, &format!("refused command {command}: {e}"))?;
+        audit.append(
+            AuditKind::Refusal,
+            &format!("refused command {command}: {e}"),
+        )?;
         return Err(anyhow::anyhow!("refused: {e}"));
     }
     // The target is bound from scope, never supplied by the caller.

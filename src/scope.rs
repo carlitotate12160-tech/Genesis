@@ -118,18 +118,25 @@ mod tests {
     fn allowlist_and_target_enforced() {
         let scope = Scope::default_lab();
         assert!(scope.check_command("uname").is_ok());
-        assert!(matches!(scope.check_command("rm"), Err(ScopeError::CommandNotAllowed(_))));
-        assert!(matches!(scope.check_command("uname;rm"), Err(ScopeError::InvalidCommand(_))));
+        assert!(matches!(
+            scope.check_command("rm"),
+            Err(ScopeError::CommandNotAllowed(_))
+        ));
+        assert!(matches!(
+            scope.check_command("uname;rm"),
+            Err(ScopeError::InvalidCommand(_))
+        ));
         assert!(scope.check_target("genesis-target").is_ok());
-        assert!(matches!(scope.check_target("example.com"), Err(ScopeError::TargetNotAllowed(_))));
+        assert!(matches!(
+            scope.check_target("example.com"),
+            Err(ScopeError::TargetNotAllowed(_))
+        ));
     }
 
     #[test]
     fn save_load_roundtrip() {
-        let path = std::env::temp_dir().join(format!(
-            "genesis-scope-test-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("genesis-scope-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let scope = Scope::default_lab();
         scope.save(&path).unwrap();

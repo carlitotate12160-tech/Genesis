@@ -86,7 +86,10 @@ impl State {
         self.next_id += 1;
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         self.entries.push(entry.clone());
@@ -139,8 +142,14 @@ mod tests {
 
         // Grounding: observed ok, assumed rejected, unknown rejected.
         assert!(st.require_observed("e1").is_ok());
-        assert!(matches!(st.require_observed("e2"), Err(StateError::NotObserved(_))));
-        assert!(matches!(st.require_observed("e99"), Err(StateError::UnknownEvidence(_))));
+        assert!(matches!(
+            st.require_observed("e2"),
+            Err(StateError::NotObserved(_))
+        ));
+        assert!(matches!(
+            st.require_observed("e99"),
+            Err(StateError::UnknownEvidence(_))
+        ));
 
         // Persisted with label; reload keeps ids stable.
         let raw = std::fs::read_to_string(&path).unwrap();
