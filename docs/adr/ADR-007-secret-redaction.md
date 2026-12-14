@@ -13,22 +13,23 @@ message context, violating invariant 6 and AGENTS.md §1/§7.
 
 ## Decision
 
-One small pure module `src/redact.rs` (`redact_secrets(&str) -> Redaction { text,
-count }`), no new dependencies, hand-rolled scanners:
+One small pure module `src/redact.rs`, no new dependencies, hand-rolled scanners:
 
-- line-oriented: auth header values, secret key-value pairs (denylist of key
-  names; env/yaml/JSON forms), PEM private-key blocks;
-- token pass: JWTs (`eyJ...` with 2+ dots), AWS key ids (`AKIA`/`ASIA` + 16
-  upper alnum), `Bearer`/`Basic` values.
+- `redact_secrets(&str) -> Redaction { text, count }` — line-oriented rules for
+  auth header values, secret key-value pairs (denylist of key names; env/yaml/
+  JSON forms), and PEM private-key blocks, plus a token pass for JWTs
+  (`eyJ...` with 2+ dots), AWS key ids (`AKIA`/`ASIA` + 16 upper alnum), and
+  `Bearer`/`Basic` values;
+- `RedactingLlm<T>` — an `LlmClient` decorator that redacts every outbound
+  message before it hits the wire.
 
 Wired at the choke points, so call sites cannot drift:
 
 - `AuditLog::append_full` — detail plus typed `run`/`report` payloads; detail
   gains a `[redacted xN]` marker when redactions happened;
 - `State::add` — entry content;
-- reasoner — goal message and both observation builders (exec + connect_bounded)
-  before they enter LLM context, plus the assistant echo;
-- `main.rs` — CLI summaries (`exec`, `connect`, `observe`).
+- `main.rs` — the production client is wrapped in `RedactingLlm`, and CLI
+  summaries (`exec`, `connect`, `observe`) are redacted before printing.
 
 Replacements use `[REDACTED:<kind>]` placeholders; the secret value is never
 retained anywhere.
@@ -42,6 +43,8 @@ retained anywhere.
   needed, and these patterns are simple enough to hand-roll safely.
 - Redact only at display/UI: leaves raw secrets persisted in audit/state,
   violating invariant 6.
+- Redacting inside the reasoner loop only: leaves future LLM callers unprotected;
+  the decorator covers every caller at the client boundary instead.
 
 ## Consequences
 

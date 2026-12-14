@@ -8,6 +8,8 @@
 //! rejected: it false-positives on `/proc` hex tables and hashes, which the
 //! scorer relies on for fact backing.
 
+use crate::llm::{ChatMessage, LlmClient, LlmError};
+
 /// Outcome of redacting one text blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redaction {
@@ -22,6 +24,37 @@ impl Redaction {
     #[must_use]
     pub fn any(&self) -> bool {
         self.count > 0
+    }
+}
+
+/// `LlmClient` decorator that redacts every outbound message (invariant 6):
+/// the wire copy of the context never contains a secret, no matter which
+/// caller built the message list.
+pub struct RedactingLlm<T> {
+    inner: T,
+}
+
+impl<T> RedactingLlm<T> {
+    /// Wrap an inner client.
+    #[must_use]
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    /// Access the wrapped client.
+    #[must_use]
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: LlmClient> LlmClient for RedactingLlm<T> {
+    fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+        let redacted: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage::new(&m.role, redact_secrets(&m.content).text))
+            .collect();
+        self.inner.complete(&redacted)
     }
 }
 
@@ -121,8 +154,8 @@ fn key_boundaries(lower: &str, at: usize, key_len: usize) -> bool {
     let before_ok =
         at == 0 || matches!(b[at - 1], b'"' | b'\'' | b'{' | b',' | b' ' | b'\t' | b'|');
     let after = at + key_len;
-    let after_ok = after >= b.len()
-        || matches!(b[after], b'"' | b'\'' | b':' | b'=' | b' ' | b'\t');
+    let after_ok =
+        after >= b.len() || matches!(b[after], b'"' | b'\'' | b':' | b'=' | b' ' | b'\t');
     before_ok && after_ok
 }
 
@@ -244,6 +277,33 @@ fn apply_spans(line: &str, spans: &mut Vec<(usize, usize, String)>) -> (String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EchoLlm;
+
+    impl LlmClient for EchoLlm {
+        fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+            Ok(messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+    }
+
+    #[test]
+    fn redacting_llm_strips_secrets_from_wire_messages() {
+        let llm = RedactingLlm::new(EchoLlm);
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4";
+        let msgs = vec![
+            ChatMessage::new("user", "goal PASSWORD=hunter2"),
+            ChatMessage::new("assistant", format!("jwt {jwt}")),
+        ];
+        let seen = llm.complete(&msgs).unwrap();
+        assert!(!seen.contains("hunter2"), "seen={seen}");
+        assert!(!seen.contains("SflKxwRJSMeKKF2QT4"));
+        assert!(seen.contains("[REDACTED:password]"));
+        assert!(seen.contains("[REDACTED:jwt]"));
+    }
 
     #[test]
     fn masks_env_yaml_and_json_secret_keys() {
