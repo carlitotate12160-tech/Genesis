@@ -32,6 +32,8 @@ pub enum ExecError {
     Io(#[from] std::io::Error),
     #[error("execution timed out after {0}s and was killed")]
     Timeout(u64),
+    #[error("transport does not support this operation: {0}")]
+    UnsupportedTransport(String),
 }
 
 /// Bounded executor bound to a single scope transport.
@@ -192,6 +194,75 @@ impl Executor {
                 cmd
             }
         }
+    }
+}
+
+/// Build an SSH command that opens a raw direct-tcpip stream (`ssh -W dest_host:dest_port`)
+/// from the scoped remote's network position. Used by `connect_bounded` (ADR-006).
+///
+/// # Errors
+/// Returns `ExecError::UnsupportedTransport` for `DockerExec` (no such stream).
+pub fn direct_tcpip_command(
+    transport: &TransportConfig,
+    dest_host: &str,
+    dest_port: u16,
+) -> Result<Command, ExecError> {
+    let dest = format!("{dest_host}:{dest_port}");
+    match transport {
+        TransportConfig::SshLab {
+            container,
+            user,
+            key_path,
+            sshd_config,
+        } => {
+            let proxy = format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
+            let mut cmd = Command::new("ssh");
+            cmd.args([
+                "-i",
+                key_path,
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                &format!("UserKnownHostsFile={}", null_device()),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                &format!("ProxyCommand={proxy}"),
+                "-W",
+                &dest,
+                &format!("{user}@{container}"),
+            ]);
+            Ok(cmd)
+        }
+        TransportConfig::Ssh {
+            host,
+            port,
+            user,
+            key_path,
+        } => {
+            let mut cmd = Command::new("ssh");
+            cmd.args([
+                "-i",
+                key_path,
+                "-p",
+                &port.to_string(),
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=ERROR",
+                "-W",
+                &dest,
+                &format!("{user}@{host}"),
+            ]);
+            Ok(cmd)
+        }
+        TransportConfig::DockerExec { container } => Err(ExecError::UnsupportedTransport(format!(
+            "docker exec into '{container}' has no direct-tcpip stream; connect_bounded requires an SSH transport"
+        ))),
     }
 }
 

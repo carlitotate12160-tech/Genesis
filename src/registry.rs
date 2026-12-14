@@ -16,14 +16,20 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Registry for the MVP slice: one non-destructive native execution primitive.
+    /// Registry for the current slice: exec plus the bounded connect primitive.
     #[must_use]
     pub fn lab() -> Self {
         Self {
-            tools: vec![ToolDef {
-                name: "exec",
-                description: "Run one non-destructive native OS command on the scoped target with hard timeout and output truncation.",
-            }],
+            tools: vec![
+                ToolDef {
+                    name: "exec",
+                    description: "Run one non-destructive native OS command on the scoped target with hard timeout and output truncation.",
+                },
+                ToolDef {
+                    name: "connect_bounded",
+                    description: "Perform one bounded plain-http GET fetch from the scoped target's network position; the origin must be in the scope connect_allowlist and the tool is high-impact (requires evidence_refs).",
+                },
+            ],
         }
     }
 
@@ -48,7 +54,8 @@ mod tests {
     fn only_registered_tools_resolve() {
         let reg = Registry::lab();
         assert!(reg.resolve("exec").is_some());
+        assert!(reg.resolve("connect_bounded").is_some());
         assert!(reg.resolve("nmap").is_none());
-        assert_eq!(reg.names(), vec!["exec"]);
+        assert_eq!(reg.names(), vec!["exec", "connect_bounded"]);
     }
 }

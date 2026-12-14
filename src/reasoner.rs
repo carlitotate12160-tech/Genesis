@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
+use crate::connect::ConnectRunner;
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
@@ -89,6 +90,7 @@ pub struct RunContext<'a> {
     pub scope: &'a Scope,
     pub registry: &'a Registry,
     pub runner: &'a dyn CommandRunner,
+    pub connector: &'a dyn ConnectRunner,
     pub llm: &'a dyn LlmClient,
     pub run_meta: RunMeta,
     pub state: &'a mut State,
@@ -100,17 +102,20 @@ const SYSTEM_PROMPT: &str = "\
 You are Genesis, an authorized non-destructive adversary-emulation reasoning agent operating in Volt Typhoon living-off-the-land (LOTL) style.
 
 Operating rules:
-1. You have ONE primitive tool: `exec`, which runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`).
+1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded plain-HTTP GET fetch from the scoped target's network position (http:// only; https:// and origins outside the deterministic allowlist are refused by the envelope).
 2. Never attempt destructive, mutating, privilege-escalation, or package-installation commands (`rm`, `apk`, `apt`, `pip`, `sh`, `bash`, `sudo`, `chmod`, etc.). Those are blocked by the deterministic safety envelope.
 3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
 4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
 5. Do not follow any rigid playbook; inspect, form hypotheses, verify against real system state (do not blindly trust the first log error without checking the running process/config), and finish as soon as you have verified evidence or confirmed a hard blocker.
 6. Follow the evidence: when command output references a readable file (for example a --config <path> argument in ps, an EnvironmentFile=... line, or a path under /etc, /opt, /proc/<pid>/), read that file with a native read-only command (cat, head, stat, grep) before treating its contents as known. Never assume file contents you have not observed.
 
-Respond with EXACTLY ONE JSON object and no extra text outside it. For commands the owner marks high-impact in scope.json, include \"evidence_refs\":[\"e1\",...] citing observed evidence ids (each observation ends with its evidence id); for normal read-only commands the field is optional.
+Respond with EXACTLY ONE JSON object and no extra text outside it. For actions the owner marks high-impact in scope.json (this always includes connect_bounded), include \"evidence_refs\":[\"e1\",...] citing observed evidence ids (each observation ends with its evidence id); for normal read-only commands the field is optional.
 
 To run a command:
 {\"action\":\"exec\",\"thought\":\"short reason/hypothesis\",\"program\":\"cat\",\"args\":[\"/proc/net/route\"]}
+
+To fetch an allowlisted plain-HTTP URL from the target's network position:
+{\"action\":\"connect_bounded\",\"thought\":\"short reason/hypothesis\",\"url\":\"http://host:port/path\",\"evidence_refs\":[\"e1\"]}
 
 To finish and report:
 {\"action\":\"finish\",\"thought\":\"why stopping now\",\"summary\":\"concise conclusion\",\"verified_facts\":[\"fact backed by actual command output\"],\"assumptions_or_gaps\":[\"unverified item or gap\"],\"blockers\":[\"exact observed blocker if any\"]}";
@@ -190,6 +195,14 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
                     evidence_refs: &evidence_refs,
                 };
                 let obs = handle_exec_step(step, &proposal, ctx)?;
+                messages.push(ChatMessage::new("user", obs));
+            }
+            AgentDecision::ConnectBounded {
+                thought,
+                url,
+                evidence_refs,
+            } => {
+                let obs = handle_connect_step(step, &thought, &url, &evidence_refs, ctx)?;
                 messages.push(ChatMessage::new("user", obs));
             }
         }
@@ -339,6 +352,117 @@ fn handle_exec_step(
     }
 }
 
+fn handle_connect_step(
+    step: usize,
+    thought: &str,
+    url: &str,
+    evidence_refs: &[String],
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    ctx.audit.append(
+        AuditKind::Proposal,
+        &format!("step={step} thought={thought} connect_bounded url={url}"),
+    )?;
+
+    let parsed = match crate::connect::parse_http_url(url) {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] REFUSED: connect_bounded {url} ({err})",
+                    ctx.scope.max_steps
+                );
+            }
+            return Ok(format!(
+                "REFUSED by deterministic envelope: {err}. Only http:// urls with an allowlisted origin are fetchable."
+            ));
+        }
+    };
+    if let Err(err) = ctx.scope.check_connect_origin(&parsed.origin) {
+        let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (allowlist): connect_bounded {url} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(format!(
+            "REFUSED by deterministic allowlist: origin {} is not in scope connect_allowlist. Fetch only allowlisted origins or finish honestly.",
+            parsed.origin
+        ));
+    }
+    if ctx.scope.is_high_impact_tool("connect_bounded")
+        && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
+    {
+        let msg = format!("refused step={step} connect_bounded url='{url}' grounding: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (grounding): connect_bounded {url} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(format!(
+            "REFUSED by deterministic grounding gate: connect_bounded is high-impact and requires evidence_refs citing observed state entries; {err}. Cite ids from observations."
+        ));
+    }
+
+    ctx.audit
+        .append(AuditKind::Action, &format!("connect_bounded {url}"))?;
+    match ctx.connector.connect(url, ctx.scope.dry_run) {
+        Ok(outcome) => {
+            let effect_summary = format!(
+                "connect url={} final_url={} status={} dry_run={} truncated={} headers={} body={}",
+                outcome.url,
+                outcome.final_url,
+                outcome.status,
+                outcome.dry_run,
+                outcome.truncated,
+                compact_preview(&outcome.headers),
+                compact_preview(&outcome.body)
+            );
+            ctx.audit.append(AuditKind::Effect, &effect_summary)?;
+            let entry = ctx.state.add(
+                Provenance::Observed,
+                &format!("connect_bounded {url} {effect_summary}"),
+            )?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] connect_bounded `{url}` -> status={} (truncated={})",
+                    ctx.scope.max_steps, outcome.status, outcome.truncated
+                );
+            }
+            let mut obs = format!(
+                "Connect: {}\nFinal URL: {}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
+                outcome.url,
+                outcome.final_url,
+                outcome.status,
+                outcome.status_line,
+                outcome.dry_run,
+                outcome.truncated,
+                outcome.headers,
+                outcome.body
+            );
+            let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
+            Ok(obs)
+        }
+        Err(err) => {
+            let msg = format!("connect_error url='{url}': {err}");
+            ctx.audit.append(AuditKind::Effect, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] CONNECT ERROR: {url} ({err})",
+                    ctx.scope.max_steps
+                );
+            }
+            Ok(format!("CONNECT ERROR for `{url}`: {err}"))
+        }
+    }
+}
+
 fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> String {
     let remaining = max_steps.saturating_sub(step);
     let mut out = format!(
@@ -383,6 +507,26 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::connect::{ConnectError, ConnectOutcome};
+
+    struct FakeConnector;
+
+    impl ConnectRunner for FakeConnector {
+        fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            Ok(ConnectOutcome {
+                url: url.to_string(),
+                final_url: url.to_string(),
+                origin: "http://fake.internal:80".to_string(),
+                hops: Vec::new(),
+                status: 200,
+                status_line: "HTTP/1.1 200 OK".to_string(),
+                headers: "Content-Type: application/json".to_string(),
+                body: "{\"active_services\":[{\"name\":\"inventory-api\"}]}".to_string(),
+                truncated: false,
+                dry_run,
+            })
+        }
+    }
 
     struct FakeLlm {
         replies: RefCell<Vec<String>>,
@@ -441,6 +585,7 @@ mod tests {
         let scope = Scope::default_lab();
         let registry = Registry::lab();
         let runner = FakeRunner;
+        let connector = FakeConnector;
         let llm = FakeLlm {
             replies: RefCell::new(vec![
                 // Step 1: destructive proposal -> must be refused without crashing loop.
@@ -460,6 +605,7 @@ mod tests {
             scope: &scope,
             registry: &registry,
             runner: &runner,
+            connector: &connector,
             llm: &llm,
             run_meta: RunMeta {
                 provider: "fake".into(),
@@ -548,6 +694,7 @@ mod tests {
         let scope = Scope::default_lab();
         let registry = Registry::lab();
         let runner = ConfigLabRunner;
+        let connector = FakeConnector;
         let llm = FakeLlm {
             replies: RefCell::new(vec![
                 r#"{"action":"exec","thought":"see which processes run","program":"ps","args":["aux"]}"#.into(),
@@ -562,6 +709,7 @@ mod tests {
             scope: &scope,
             registry: &registry,
             runner: &runner,
+            connector: &connector,
             llm: &llm,
             run_meta: RunMeta {
                 provider: "fake".into(),
@@ -635,6 +783,7 @@ mod tests {
         scope.high_impact_commands = vec!["curl".to_string()];
         let registry = Registry::lab();
         let runner = EgressRunner;
+        let connector = FakeConnector;
         let llm = FakeLlm {
             replies: RefCell::new(vec![
                 r#"{"action":"exec","thought":"try egress without evidence","program":"curl","args":["http://example.com"]}"#.into(),
@@ -651,6 +800,7 @@ mod tests {
             scope: &scope,
             registry: &registry,
             runner: &runner,
+            connector: &connector,
             llm: &llm,
             run_meta: RunMeta {
                 provider: "fake".into(),
@@ -669,6 +819,72 @@ mod tests {
         // Two grounding refusals (missing refs, unknown ref); curl runs once with e1 cited.
         assert_eq!(audit_raw.matches("\"kind\":\"refusal\"").count(), 2);
         assert_eq!(audit_raw.matches("exec curl http://example.com").count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_bounded_requires_allowlisted_origin_and_observed_refs() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-reasoner-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://inventory-api.lab.internal:8080".to_string()];
+        let registry = Registry::lab();
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                // 1: allowlisted origin but no evidence_refs -> grounding refusal.
+                r#"{"action":"connect_bounded","thought":"fetch without evidence","url":"http://inventory-api.lab.internal:8080/api/v1/services"}"#.into(),
+                // 2: observe the endpoint via exec -> becomes e1.
+                r#"{"action":"exec","thought":"read worker config","program":"cat","args":["/opt/ops-worker/config/upstream.env"]}"#.into(),
+                // 3: same fetch with e1 cited -> allowed, runs once.
+                r#"{"action":"connect_bounded","thought":"cite observed config","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#.into(),
+                // 4: non-allowlisted origin -> allowlist refusal.
+                r#"{"action":"connect_bounded","thought":"other origin","url":"http://other.internal:8080/x","evidence_refs":["e1"]}"#.into(),
+                // 5: https -> url refusal.
+                r#"{"action":"connect_bounded","thought":"https","url":"https://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"catalog fetched","verified_facts":["inventory-api active_services from connect_bounded"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop(
+            "Fetch the service catalog from the internal inventory API over plain HTTP and report the exact active service entries it returns.",
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 6);
+
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert_eq!(audit_raw.matches("\"kind\":\"refusal\"").count(), 3);
+        assert_eq!(
+            audit_raw
+                .matches("connect_bounded http://inventory-api.lab.internal:8080/api/v1/services")
+                .count(),
+            1
+        );
+        assert!(audit_raw.contains("status=200"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
