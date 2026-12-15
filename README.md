@@ -23,6 +23,16 @@ cargo test --all-targets
 cargo test --doc
 ```
 
+## LLM provider environment
+
+The agent needs one LLM provider key in the environment. Keys are runtime-env only and never enter the repo, logs, or audit trail:
+
+```sh
+cp .env.example .env   # fill in ONE provider block (.env is gitignored)
+```
+
+See [.env.example](.env.example) for every supported variable: `MISTRAL_API_KEY` (Mistral La Plateforme; the same key also serves Z.ai models such as `zai-glm-5-3` via `--model`), `DEEPSEEK_API_KEY`, `TOKENHARBOR_API_KEY` (+ `TOKENHARBOR_BASE_URL` / `TOKENHARBOR_MODEL`), or a fully custom `GENESIS_LLM_URL` + `GENESIS_LLM_API_KEY` + `GENESIS_LLM_MODEL`. The provider auto-detects from whichever key is set; `--provider` / `--model` on the CLI override.
+
 ## Layout
 
 - `src/` — core Rust modules (`scope`, `state`, `audit`, `registry`, `exec`, CLI entrypoint)
