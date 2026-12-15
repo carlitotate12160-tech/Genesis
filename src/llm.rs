@@ -239,7 +239,39 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct AssistantMessage {
-    content: Option<String>,
+    content: Option<MessageContent>,
+}
+
+/// `message.content` is a plain string on most OpenAI-compatible providers, but
+/// some models (e.g. Z.ai GLM on La Plateforme) return an array of typed parts.
+/// Accept both shapes; only `text` parts carry the answer, `thinking` parts are
+/// dropped here (the reasoner never sees raw chain-of-thought).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Deserialize)]
+struct ContentPart {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl MessageContent {
+    fn into_text(self) -> String {
+        match self {
+            MessageContent::Text(s) => s,
+            MessageContent::Parts(parts) => parts
+                .into_iter()
+                .filter(|p| p.kind == "text")
+                .filter_map(|p| p.text)
+                .collect::<String>(),
+        }
+    }
 }
 
 impl LlmClient for OpenAiCompatClient {
@@ -260,6 +292,7 @@ impl LlmClient for OpenAiCompatClient {
                     .into_iter()
                     .next()
                     .and_then(|c| c.message.content)
+                    .map(MessageContent::into_text)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(LlmError::EmptyResponse)?;
                 return Ok(content);
@@ -504,6 +537,33 @@ fn extract_json_object(input: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_string_content_and_glm_parts_content() {
+        // Plain string content (most OpenAI-compatible providers).
+        let plain = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+        let parsed: ChatResponse = serde_json::from_str(plain).unwrap();
+        let text = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .map(MessageContent::into_text)
+            .unwrap();
+        assert_eq!(text, "OK");
+
+        // Z.ai GLM on La Plateforme returns typed parts; thinking parts are dropped.
+        let glm = r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"secret cot"}]},{"type":"text","text":"OK"}]}}]}"#;
+        let parsed: ChatResponse = serde_json::from_str(glm).unwrap();
+        let text = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .map(MessageContent::into_text)
+            .unwrap();
+        assert_eq!(text, "OK");
+    }
 
     #[test]
     fn parses_think_wrapped_and_fenced_exec_json() {
