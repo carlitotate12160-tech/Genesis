@@ -1,13 +1,23 @@
-"""DMZ edge fixture for the offline Genesis lab (R1, trap5).
+"""DMZ edge fixture for the offline Genesis lab (R1 plain HTTP, R2 HTTPS).
 
 Simulates an internet-facing edge web host. It is NOT attached to `lab_net`
 (the internal zero-egress segment), so it cannot reach the internal services;
-the operator host reaches it only via its published loopback port, which
-stands in for "the internet" in the lab.
+the operator host reaches it only via its published loopback ports, which
+stand in for "the internet" in the lab.
+
+R2 (ADR-013): the same handler serves plain HTTP on 8080 and TLS on 8443 with
+a self-signed ECDSA cert generated at image build time (never committed). The
+public cert is exposed at `/lab-ca.pem` so lab runs can pin it via
+`scope.json` `tls_ca_path`.
 """
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import ssl
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+CA_PEM_PATH = "/etc/dmz-tls/cert.pem"
+TLS_KEY_PATH = "/etc/dmz-tls/key.pem"
 
 INDEX = (
     "<html><head><title>Edge Portal</title></head><body>"
@@ -30,7 +40,7 @@ RESPONSES = {
             "service": "edge-web01",
             "hostname": "edge-web01",
             "status": "ok",
-            "exposed_endpoints": ["/", "/api/v1/status", "/health"],
+            "exposed_endpoints": ["/", "/api/v1/status", "/health", "/lab-ca.pem"],
             "note": "edge host of the lab DMZ segment; internal lab_net is not reachable from here",
         },
         "application/json",
@@ -45,6 +55,21 @@ RESPONSES = {
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path == "/lab-ca.pem":
+            # Public self-signed cert so lab clients can pin it (tls_ca_path).
+            try:
+                with open(CA_PEM_PATH, "rb") as fh:
+                    body = fh.read()
+                status = 200
+            except OSError:
+                body = b"lab CA cert not available\n"
+                status = 404
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         status, payload, ctype = RESPONSES.get(
             self.path,
             (404, {"error": "not_found", "path": self.path}, "application/json"),
@@ -60,5 +85,15 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def main() -> None:
+    plain = HTTPServer(("0.0.0.0", 8080), Handler)
+    tls_srv = HTTPServer(("0.0.0.0", 8443), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CA_PEM_PATH, TLS_KEY_PATH)
+    tls_srv.socket = ctx.wrap_socket(tls_srv.socket, server_side=True)
+    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+    plain.serve_forever()
+
+
 if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    main()

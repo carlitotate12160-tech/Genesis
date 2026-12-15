@@ -3,14 +3,15 @@
 //! One read-only fetch from the scoped network position: through an SSH
 //! direct-tcpip channel (`ssh -W host:port`) for foothold transports, or over a
 //! raw host-side TCP stream for the `Direct` egress transport (outside position,
-//! no tunnel; ADR-010). Plain http:// only: TLS is postponed to a future slice
-//! that explicitly approves a TLS crate (ADR-006). Zero new dependencies; the
-//! request is rebuilt only from a validated URL, so no request-line/header
-//! injection is possible.
+//! no tunnel; ADR-010). http:// and https:// are both accepted (ADR-013: TLS
+//! via rustls, certificate verification always on; lab mode may pin an extra CA
+//! via `scope.tls_ca_path`). The request is rebuilt only from a validated URL,
+//! so no request-line/header injection is possible.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Stdio;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,10 +30,8 @@ pub enum ConnectError {
     Timeout(u64),
     #[error("url rejected: {0}")]
     InvalidUrl(String),
-    #[error(
-        "scheme not allowed: only http:// is supported in this slice (https:// refused deterministically; TLS postponed, ADR-006): {0}"
-    )]
-    SchemeNotAllowed(String),
+    #[error("tls error for {0}: {1}")]
+    Tls(String, String),
     #[error("origin not in scope connect_allowlist: {0}")]
     OriginNotAllowlisted(String),
     #[error("authorization window refused connect (ADR-009/011): {0}")]
@@ -45,11 +44,15 @@ pub enum ConnectError {
     BadResponse(String, String),
 }
 
-/// One parsed and validated http:// URL.
+/// One parsed and validated http(s):// URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUrl {
-    /// Canonical origin http://host:port (host lowercased, default port filled).
+    /// Canonical origin scheme://host:port (host lowercased, default port filled).
     pub origin: String,
+    /// `host:port` without the scheme (authority / Host-header form).
+    pub authority: String,
+    /// `http` or `https`.
+    pub scheme: String,
     pub host: String,
     pub port: u16,
     /// Request target; always starts with '/'.
@@ -92,14 +95,15 @@ impl ConnectRunner for ScopeConnector<'_> {
     }
 }
 
-/// Parse and validate a URL into its canonical http:// form.
+/// Parse and validate a URL into its canonical scheme://host:port form.
 ///
-/// Rejects control characters and spaces anywhere (request/header injection
-/// guard), userinfo, IPv6 literals, and non-http schemes; https:// is refused
-/// deterministically (TLS is a later slice).
+/// Accepts `http://` and `https://` (ADR-013; https gets default port 443 and
+/// is TLS-wrapped later). Rejects control characters and spaces anywhere
+/// (request/header injection guard), userinfo, IPv6 literals, and any other
+/// scheme.
 ///
 /// # Errors
-/// Returns `ConnectError::InvalidUrl` or `SchemeNotAllowed`.
+/// Returns `ConnectError::InvalidUrl`.
 pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -111,15 +115,16 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Err(ConnectError::SchemeNotAllowed(trimmed.to_string()));
-    }
-    if !lower.starts_with("http://") {
+    let scheme = if lower.starts_with("https://") {
+        "https"
+    } else if lower.starts_with("http://") {
+        "http"
+    } else {
         return Err(ConnectError::InvalidUrl(format!(
-            "only http:// urls are accepted in this slice: {trimmed}"
+            "only http:// and https:// urls are accepted: {trimmed}"
         )));
-    }
-    let after_scheme = &trimmed["http://".len()..];
+    };
+    let after_scheme = &trimmed[scheme.len() + 3..];
     let (authority, path) = match after_scheme.find('/') {
         Some(i) => (&after_scheme[..i], after_scheme[i..].to_string()),
         None => (after_scheme, "/".to_string()),
@@ -137,6 +142,7 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
             "IPv6 literals are not supported in this slice".into(),
         ));
     }
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let (host_raw, port) = match authority.rsplit_once(':') {
         Some((h, p)) => {
             let port: u16 = p
@@ -144,7 +150,7 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
                 .map_err(|_| ConnectError::InvalidUrl(format!("invalid port: {p}")))?;
             (h, port)
         }
-        None => (authority, 80),
+        None => (authority, default_port),
     };
     if host_raw.is_empty()
         || !host_raw
@@ -156,7 +162,7 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
         )));
     }
     let host = host_raw.to_ascii_lowercase();
-    let origin = format!("http://{host}:{port}");
+    let origin = format!("{scheme}://{host}:{port}");
     let path = if path.is_empty() {
         "/".to_string()
     } else {
@@ -164,6 +170,8 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, ConnectError> {
     };
     Ok(HttpUrl {
         origin,
+        authority: format!("{host}:{port}"),
+        scheme: scheme.to_string(),
         host,
         port,
         path,
@@ -255,22 +263,49 @@ fn check_origin(scope: &Scope, origin: &str) -> Result<(), ConnectError> {
 /// Rebuild the HTTP/1.1 request from the validated URL parts only.
 /// Always sends Connection: close so the stream cannot hang on keep-alive.
 fn build_request(url: &HttpUrl) -> String {
-    let authority = url.origin.strip_prefix("http://").unwrap_or(&url.origin);
     format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: genesis-connect-bounded/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        url.path, authority
+        url.path, url.authority
     )
+}
+
+/// Byte stream usable for a (possibly TLS-wrapped) HTTP exchange.
+trait IoStream: Read + Write + Send + 'static {}
+impl<T: Read + Write + Send + 'static> IoStream for T {}
+
+/// Duplex stream over an `ssh -W` child's stdin/stdout pipes.
+struct PipeStream {
+    reader: ChildStdout,
+    writer: ChildStdin,
+}
+
+impl Read for PipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl Write for PipeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
 }
 
 /// Run one HTTP/1.1 GET over the scope transport's stream to the origin.
 ///
 /// Foothold transports (`SshLab`/`Ssh`) go through `ssh -W` (direct-tcpip);
 /// the `Direct` egress transport opens a raw TCP stream from the operator host
-/// (ADR-010). All slice6 gates (scheme, origin allowlist, redirects, caps)
-/// are transport-independent and already applied by the caller.
+/// (ADR-010). https:// URLs (ADR-013) are wrapped in rustls end-to-end, also
+/// over the ssh pipe (the tunnel carries ciphertext only). All slice6 gates
+/// (scheme, origin allowlist, redirects, caps) are transport-independent and
+/// already applied by the caller.
 fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, ConnectError> {
     if matches!(scope.transport, TransportConfig::Direct) {
-        return direct_tcp_get(scope, url, request);
+        let stream = tcp_connect(scope, url)?;
+        return exchange(scope, url, request, Box::new(stream), None);
     }
     let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
         .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
@@ -278,48 +313,26 @@ fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, Conn
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdin pipe missing")))?;
-    stdin.write_all(request.as_bytes())?;
-    // Keep stdin open: with Connection: close the server closes the stream after
-    // the response, which ends ssh and the read below.
-    let stdout_handle = spawn_pipe_reader(child.stdout.take());
-    let stderr_handle = spawn_pipe_reader(child.stderr.take());
-
-    let deadline = Instant::now() + Duration::from_secs(scope.max_timeout_secs);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ConnectError::Timeout(scope.max_timeout_secs));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    drop(stdin);
-    let raw = stdout_handle.join().unwrap_or_default();
-    let err = stderr_handle.join().unwrap_or_default();
-    if raw.is_empty() {
-        return Err(ConnectError::BadResponse(
-            url.raw.clone(),
-            String::from_utf8_lossy(&err).trim().to_string(),
-        ));
-    }
-    Ok(raw)
+    let pipe = PipeStream {
+        reader: child
+            .stdout
+            .take()
+            .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdout pipe missing")))?,
+        writer: child
+            .stdin
+            .take()
+            .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdin pipe missing")))?,
+    };
+    let stderr = child.stderr.take();
+    exchange(scope, url, request, Box::new(pipe), Some((child, stderr)))
 }
 
-/// One HTTP/1.1 GET over a raw host-side TCP stream (`TransportConfig::Direct`).
+/// Resolve and connect the raw host-side TCP stream (`TransportConfig::Direct`).
 ///
-/// Resolves the (already validated) host, connects with a hard timeout, writes
-/// the rebuilt request, and reads until the server closes (we always send
-/// `Connection: close`). The raw response is capped at ~2x `max_output_bytes`
-/// plus headroom so a hostile origin cannot flood memory; `parse_response`
-/// applies the real output cap afterwards. No new dependencies (ADR-010).
-fn direct_tcp_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, ConnectError> {
+/// Uses the already validated host, a hard connect timeout derived from
+/// `Scope::max_timeout_secs`, and socket read/write timeouts so a black-holed
+/// origin cannot stall a run (ADR-010).
+fn tcp_connect(scope: &Scope, url: &HttpUrl) -> Result<TcpStream, ConnectError> {
     let timeout = Duration::from_secs(scope.max_timeout_secs);
     let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
         .to_socket_addrs()
@@ -347,7 +360,7 @@ fn direct_tcp_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>
             Err(e) => last_err = format!("{addr}: {e}"),
         }
     }
-    let mut stream = stream.ok_or_else(|| {
+    let stream = stream.ok_or_else(|| {
         ConnectError::DirectConnect(format!(
             "{}:{} connect failed: {}",
             url.host,
@@ -361,50 +374,187 @@ fn direct_tcp_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>
     })?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
-    // With `Connection: close` the server ends the stream after the response.
-    let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        if Instant::now() >= deadline {
-            return Err(ConnectError::Timeout(scope.max_timeout_secs));
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len() >= cap {
-                    break;
-                }
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err(ConnectError::Timeout(scope.max_timeout_secs));
-            }
-            Err(e) => return Err(ConnectError::Io(e)),
-        }
-    }
-    if raw.is_empty() {
-        return Err(ConnectError::BadResponse(
-            url.raw.clone(),
-            "empty response (connection closed before any bytes)".into(),
-        ));
-    }
-    Ok(raw)
+    Ok(stream)
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            let _ = reader.read_to_end(&mut buf);
+/// All inputs for one bounded GET exchange (struct keeps us under the
+/// `too_many_arguments` deny limit).
+struct ExchangeJob {
+    io: Box<dyn IoStream>,
+    tls: Option<(
+        Arc<rustls::ClientConfig>,
+        rustls::pki_types::ServerName<'static>,
+    )>,
+    host: String,
+    raw_url: String,
+    request: String,
+    cap: usize,
+    timeout: Duration,
+}
+
+impl ExchangeJob {
+    /// Write the rebuilt request and read until the server closes (`Connection:
+    /// close`), capping the raw response at ~2x `max_output_bytes` plus headroom
+    /// so a hostile origin cannot flood memory; `parse_response` applies the
+    /// real output cap afterwards.
+    fn run(self) -> Result<Vec<u8>, ConnectError> {
+        let use_tls = self.tls.is_some();
+        let host = self.host.clone();
+        let mut stream: Box<dyn IoStream> = match self.tls {
+            Some((config, name)) => {
+                let conn = rustls::ClientConnection::new(config, name)
+                    .map_err(|e| ConnectError::Tls(host.clone(), e.to_string()))?;
+                Box::new(rustls::StreamOwned::new(conn, self.io))
+            }
+            None => self.io,
+        };
+        // Handshake failures (bad cert, plaintext port, reset) surface as io
+        // errors on the first write/read; classify them as Tls while the
+        // handshake is still in flight.
+        let mut handshaken = false;
+        if let Err(e) = stream
+            .write_all(self.request.as_bytes())
+            .and_then(|()| stream.flush())
+        {
+            return Err(if use_tls {
+                ConnectError::Tls(host, e.to_string())
+            } else {
+                ConnectError::Io(e)
+            });
         }
-        buf
-    })
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    handshaken = true;
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() >= self.cap {
+                        break;
+                    }
+                }
+                // After a completed handshake, some servers close the TCP stream
+                // without a TLS close_notify; treat that as a clean EOF (the
+                // response is capped and Content-Length-checked downstream).
+                Err(e) if handshaken && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(ConnectError::Timeout(self.timeout.as_secs()));
+                }
+                Err(e) => {
+                    return Err(if use_tls && !handshaken {
+                        ConnectError::Tls(host, e.to_string())
+                    } else {
+                        ConnectError::Io(e)
+                    });
+                }
+            }
+        }
+        if raw.is_empty() {
+            return Err(ConnectError::BadResponse(
+                self.raw_url,
+                "empty response (connection closed before any bytes)".into(),
+            ));
+        }
+        Ok(raw)
+    }
+}
+
+/// One bounded HTTP/1.1 GET over an open stream, plain or TLS (ADR-013).
+///
+/// The blocking exchange runs on a worker thread; the caller thread enforces
+/// the deadline and kills the ssh child on timeout (pipe EOF then unblocks the
+/// worker). Direct streams carry socket read/write timeouts instead.
+fn exchange(
+    scope: &Scope,
+    url: &HttpUrl,
+    request: &str,
+    io: Box<dyn IoStream>,
+    child: Option<(Child, Option<ChildStderr>)>,
+) -> Result<Vec<u8>, ConnectError> {
+    let timeout = Duration::from_secs(scope.max_timeout_secs);
+    let deadline = Instant::now() + timeout;
+    let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
+    let tls = if url.scheme == "https" {
+        Some(tls_config(scope, &url.host)?)
+    } else {
+        None
+    };
+    let job = ExchangeJob {
+        io,
+        tls,
+        host: url.host.clone(),
+        raw_url: url.raw.clone(),
+        request: request.to_string(),
+        cap,
+        timeout,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(job.run());
+    });
+    let mut child = child;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ConnectError::Io(std::io::Error::other(
+                    "exchange worker exited without a result",
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= deadline {
+            if let Some((mut c, _)) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(ConnectError::Timeout(scope.max_timeout_secs));
+        }
+    }
+}
+
+/// Build the rustls client config (ADR-013): public webpki roots always. In
+/// `mode: "lab"` an optional extra PEM CA bundle from `scope.tls_ca_path` is
+/// added so the self-signed lab DMZ fixture can be pinned. Verification is
+/// never disabled; live mode ignores `tls_ca_path` entirely.
+fn tls_config(
+    scope: &Scope,
+    host: &str,
+) -> Result<
+    (
+        Arc<rustls::ClientConfig>,
+        rustls::pki_types::ServerName<'static>,
+    ),
+    ConnectError,
+> {
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if scope.mode == "lab"
+        && let Some(path) = &scope.tls_ca_path
+    {
+        let pem = std::fs::read(path).map_err(ConnectError::Io)?;
+        let mut reader = std::io::BufReader::new(&pem[..]);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let cert = cert
+                .map_err(|e| ConnectError::InvalidUrl(format!("invalid CA cert in {path}: {e}")))?;
+            roots.add(cert).map_err(|e| {
+                ConnectError::InvalidUrl(format!("unusable CA cert in {path}: {e}"))
+            })?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ConnectError::Tls(host.to_string(), format!("tls provider init failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| ConnectError::InvalidUrl(format!("invalid tls server name '{host}': {e}")))?;
+    Ok((Arc::new(config), name))
 }
 
 /// Split one raw HTTP/1.1 response into status, headers, and a capped body.
@@ -490,11 +640,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_https_userinfo_spaces_and_control_chars() {
-        assert!(matches!(
-            parse_http_url("https://example.internal"),
-            Err(ConnectError::SchemeNotAllowed(_))
-        ));
+    fn parse_http_url_https_canonicalizes_origin() {
+        // ADR-013: https is accepted, default port 443, origin keeps the scheme.
+        let u = parse_http_url("HTTPS://Example.Internal").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.origin, "https://example.internal:443");
+        assert_eq!(u.authority, "example.internal:443");
+        assert_eq!(u.port, 443);
+        let u = parse_http_url("https://example.internal:8443/x").unwrap();
+        assert_eq!(u.origin, "https://example.internal:8443");
+        assert_eq!(u.port, 8443);
+        // http keeps default port 80.
+        let d = parse_http_url("http://example.internal").unwrap();
+        assert_eq!(d.origin, "http://example.internal:80");
+    }
+
+    #[test]
+    fn parse_rejects_userinfo_spaces_and_control_chars() {
         assert!(matches!(
             parse_http_url("http://user@host/"),
             Err(ConnectError::InvalidUrl(_))
@@ -585,9 +747,10 @@ mod tests {
             connect_bounded(&scope, "http://evil.internal/", true),
             Err(ConnectError::OriginNotAllowlisted(_))
         ));
+        // https origin is not in the http-only allowlist: refused at the gate.
         assert!(matches!(
             connect_bounded(&scope, "https://h.internal/x", true),
-            Err(ConnectError::SchemeNotAllowed(_))
+            Err(ConnectError::OriginNotAllowlisted(_))
         ));
     }
 
@@ -632,15 +795,16 @@ mod tests {
     }
 
     #[test]
-    fn direct_transport_refuses_non_allowlisted_origin_and_https() {
+    fn direct_transport_refuses_non_allowlisted_origins() {
         let scope = direct_scope(9);
         assert!(matches!(
             connect_bounded(&scope, "http://127.0.0.1:8/", false),
             Err(ConnectError::OriginNotAllowlisted(_))
         ));
+        // ADR-013: https is allowed only when its https:// origin is allowlisted.
         assert!(matches!(
             connect_bounded(&scope, &format!("https://127.0.0.1:{}/", 9), false),
-            Err(ConnectError::SchemeNotAllowed(_))
+            Err(ConnectError::OriginNotAllowlisted(_))
         ));
     }
 
@@ -663,6 +827,126 @@ mod tests {
         assert!(out.dry_run);
         assert_eq!(out.status, 0);
         assert!(out.body.contains("GET /x HTTP/1.1"));
+    }
+
+    /// Spawn a one-shot TLS responder (self-signed cert for `localhost`, dev-dep
+    /// rcgen) on 127.0.0.1 and return (port, `ca_pem`).
+    fn tls_one_shot_server(response: &'static str) -> (u16, String) {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let ca_pem = cert.pem();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let _ = tls.write_all(response.as_bytes());
+                let _ = tls.flush();
+                // Client tolerates a missing close_notify after the handshake.
+            }
+        });
+        (port, ca_pem)
+    }
+
+    fn https_scope(port: u16, ca_path: Option<String>) -> Scope {
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("https://localhost:{port}")];
+        scope.tls_ca_path = ca_path;
+        scope
+    }
+
+    fn write_temp_ca(tag: &str, port: u16, ca_pem: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "genesis-r2-ca-{tag}-{}-{port}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, ca_pem).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn https_get_with_lab_ca_succeeds() {
+        let (port, ca_pem) = tls_one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+        );
+        let ca_file = write_temp_ca("ok", port, &ca_pem);
+        let scope = https_scope(port, Some(ca_file.clone()));
+        let out = connect_bounded(
+            &scope,
+            &format!("https://localhost:{port}/api/v1/status"),
+            false,
+        )
+        .unwrap();
+        assert!(!out.dry_run);
+        assert_eq!(out.status, 200);
+        assert!(out.body.contains("pong"));
+        assert_eq!(out.origin, format!("https://localhost:{port}"));
+        let _ = std::fs::remove_file(ca_file);
+    }
+
+    #[test]
+    fn https_get_without_lab_ca_fails_verification() {
+        // Self-signed cert is not in webpki roots: handshake must fail as Tls.
+        let (port, _ca_pem) = tls_one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+        );
+        let scope = https_scope(port, None);
+        let err =
+            connect_bounded(&scope, &format!("https://localhost:{port}/x"), false).unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_, _)), "got {err:?}");
+    }
+
+    #[test]
+    fn live_mode_ignores_tls_ca_path() {
+        // ADR-013: only lab mode may pin an extra CA; live always verifies
+        // against public roots only, even with a valid window.
+        use crate::scope::Window;
+        let (port, ca_pem) = tls_one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+        );
+        let ca_file = write_temp_ca("live", port, &ca_pem);
+        let mut scope = https_scope(port, Some(ca_file.clone()));
+        scope.mode = "live".into();
+        let now = crate::scope::now_unix();
+        scope.window = Some(Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        let err =
+            connect_bounded(&scope, &format!("https://localhost:{port}/x"), false).unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_, _)), "got {err:?}");
+        let _ = std::fs::remove_file(ca_file);
+    }
+
+    #[test]
+    fn https_to_plain_http_port_fails_handshake() {
+        // TLS ClientHello against a plaintext HTTP server must fail, never pass.
+        let port = one_shot_server("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("https://127.0.0.1:{port}")];
+        let err =
+            connect_bounded(&scope, &format!("https://127.0.0.1:{port}/x"), false).unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Tls(_, _) | ConnectError::Io(_)),
+            "got {err:?}"
+        );
     }
 
     #[test]

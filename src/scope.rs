@@ -107,10 +107,18 @@ pub struct Scope {
     /// evidence (`State::require_observed`) before execution (ADR-005/ADR-006).
     #[serde(default = "default_high_impact_tools")]
     pub high_impact_tools: Vec<String>,
-    /// Canonical connect origins (http://host:port) allowed for `connect_bounded`.
+    /// Canonical connect origins (scheme://host:port) allowed for `connect_bounded`.
     /// Default empty: `connect_bounded` is refused until the owner opts in per run dir.
+    /// Exact string match on the canonical origin (ADR-013: https entries allowed).
     #[serde(default)]
     pub connect_allowlist: Vec<String>,
+    /// Optional PEM CA bundle added as an extra TLS trust anchor for
+    /// `connect_bounded` — honored ONLY in `mode: "lab"` (ADR-013) so the lab
+    /// DMZ fixture can use its self-signed cert. Live mode always verifies
+    /// against the public webpki roots and ignores this field. Never injected
+    /// into prompts (same oracle-leak boundary as `connect_allowlist`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_path: Option<String>,
     /// Hard per-command timeout in seconds.
     pub max_timeout_secs: u64,
     /// Maximum reasoning iterations per `genesis run`.
@@ -315,6 +323,7 @@ impl Scope {
             high_impact_commands: Vec::new(),
             high_impact_tools: default_high_impact_tools(),
             connect_allowlist: Vec::new(),
+            tls_ca_path: None,
             max_timeout_secs: 10,
             max_steps: 15,
             max_output_bytes: 4096,

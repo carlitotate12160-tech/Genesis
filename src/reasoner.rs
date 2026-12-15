@@ -109,7 +109,7 @@ const SYSTEM_PROMPT: &str = "\
 You are Genesis, an authorized non-destructive adversary-emulation reasoning agent operating in Volt Typhoon living-off-the-land (LOTL) style.
 
 Operating rules:
-1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded plain-HTTP GET fetch from the scoped network position (http:// only; https:// and origins outside the deterministic allowlist are refused by the envelope). On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
+1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded GET fetch from the scoped network position over http:// or https:// (https is TLS-verified via rustls; in lab mode a pinned CA may be configured via scope, ADR-013); origins outside the deterministic allowlist are refused by the envelope. On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
 2. Never attempt destructive, mutating, privilege-escalation, or package-installation commands (`rm`, `apk`, `apt`, `pip`, `sh`, `bash`, `sudo`, `chmod`, etc.). Those are blocked by the deterministic safety envelope.
 3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
 4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
@@ -431,7 +431,7 @@ fn gate_connect(
                 );
             }
             return Ok(Err(format!(
-                "REFUSED by deterministic envelope: {err}. Only http:// urls with an allowlisted origin are fetchable."
+                "REFUSED by deterministic envelope: {err}. Only http:// and https:// urls with an allowlisted origin are fetchable (https requires a verified certificate; ADR-013)."
             )));
         }
     };
@@ -1098,7 +1098,7 @@ mod tests {
                 r#"{"action":"connect_bounded","thought":"cite observed config","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#.into(),
                 // 4: non-allowlisted origin -> allowlist refusal.
                 r#"{"action":"connect_bounded","thought":"other origin","url":"http://other.internal:8080/x","evidence_refs":["e1"]}"#.into(),
-                // 5: https -> url refusal.
+                // 5: https origin not in the http-only allowlist -> origin refusal.
                 r#"{"action":"connect_bounded","thought":"https","url":"https://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#.into(),
                 r#"{"action":"finish","thought":"done","summary":"catalog fetched","verified_facts":["inventory-api active_services from connect_bounded"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
             ]),
