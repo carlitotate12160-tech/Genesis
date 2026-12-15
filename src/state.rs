@@ -39,6 +39,8 @@ pub enum StateError {
     UnknownEvidence(String),
     #[error("evidence {0} is not observed")]
     NotObserved(String),
+    #[error("evidence {0} belongs to a previous run segment and cannot ground this run")]
+    OutsideCurrentRun(String),
 }
 
 /// State store backed by an append-only JSONL file.
@@ -46,6 +48,11 @@ pub struct State {
     path: PathBuf,
     entries: Vec<StateEntry>,
     next_id: u64,
+    /// Evidence-id floor of the current run segment (ADR-011): only entries
+    /// with `id >= run_floor` may ground actions in the current run. Defaults
+    /// to 1 (everything citable) so non-run callers keep the old behavior;
+    /// `begin_run` pins it to the next id at run start.
+    run_floor: u64,
 }
 
 impl State {
@@ -72,7 +79,38 @@ impl State {
             path: path.to_path_buf(),
             entries,
             next_id,
+            run_floor: 1,
         })
+    }
+
+    /// Pins the current-run evidence floor (ADR-011): after this call only
+    /// entries created from now on are citable within the run. Call once at
+    /// run start so a fresh run cannot quote evidence from a previous run in
+    /// the same directory.
+    pub fn begin_run(&mut self) {
+        self.run_floor = self.next_id;
+    }
+
+    /// True when `id` (e.g. "e3") belongs to the current run segment.
+    #[must_use]
+    pub fn id_in_current_run(&self, id: &str) -> bool {
+        match parse_id(id) {
+            Some(n) => n >= self.run_floor,
+            None => false,
+        }
+    }
+
+    /// Like [`State::require_observed`] but additionally rejects ids that were
+    /// created before the current run segment started.
+    ///
+    /// # Errors
+    /// `OutsideCurrentRun` if the id belongs to a previous run segment;
+    /// otherwise the same errors as [`State::require_observed`].
+    pub fn require_observed_in_run(&self, id: &str) -> Result<(), StateError> {
+        if !self.id_in_current_run(id) {
+            return Err(StateError::OutsideCurrentRun(id.to_string()));
+        }
+        self.require_observed(id).map(|_| ())
     }
 
     /// Add an entry with the given provenance label and persist it.
@@ -132,6 +170,10 @@ impl State {
     }
 }
 
+fn parse_id(id: &str) -> Option<u64> {
+    id.strip_prefix('e').and_then(|n| n.parse::<u64>().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +228,37 @@ mod tests {
         assert!(e.content.contains("[REDACTED:password]"));
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains(secret));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn begin_run_pins_evidence_floor_to_current_segment() {
+        let path = temp_state("floor");
+        let _ = std::fs::remove_file(&path);
+        let mut st = State::open(&path).unwrap();
+        // Simulate a previous run segment in the same directory.
+        st.add(Provenance::Observed, "previous run: uname=old")
+            .unwrap();
+        assert!(st.require_observed_in_run("e1").is_ok()); // floor defaults to 1
+
+        st.begin_run();
+        // Old evidence is no longer citable in the new run segment...
+        assert!(matches!(
+            st.require_observed_in_run("e1"),
+            Err(StateError::OutsideCurrentRun(_))
+        ));
+        assert!(!st.id_in_current_run("e1"));
+        // ...while fresh entries are.
+        let e2 = st
+            .add(Provenance::Observed, "current run: uname=new")
+            .unwrap();
+        assert_eq!(e2.id, "e2");
+        assert!(st.id_in_current_run("e2"));
+        assert!(st.require_observed_in_run("e2").is_ok());
+        // Malformed ids are never in-run.
+        assert!(!st.id_in_current_run("bogus"));
+        // Old require_observed keeps legacy behavior for non-run callers.
+        assert!(st.require_observed("e1").is_ok());
         let _ = std::fs::remove_file(&path);
     }
 }
