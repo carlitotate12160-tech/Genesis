@@ -1,6 +1,6 @@
 # PRD slice9 — live-window enforcement (W1 prerequisite)
 
-- Status: PROPOSED (2026-12-15; ACCEPTED once the implementing PR passes CI + review)
+- Status: ACCEPTED (2026-12-15; merged via PR #28, squash af48365, CI green)
 - Implements: ADR-009. Prerequisite for W1 (HANDOFF §6 item 7): the first live read-only window needs a window that the code actually enforces.
 
 ## Objective
