@@ -85,6 +85,14 @@ impl Executor {
         } else {
             format!("{program} {}", args.join(" "))
         };
+        if matches!(self.transport, TransportConfig::Direct) {
+            // Refused even in dry-run: the outside position has no foothold, so
+            // exec must never appear available on this transport.
+            return Err(ExecError::UnsupportedTransport(
+                "direct egress transport has no remote shell (outside position, no foothold); only connect_bounded is available"
+                    .to_string(),
+            ));
+        }
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
@@ -193,6 +201,8 @@ impl Executor {
                 cmd.arg("exec").arg(container).arg(program).args(args);
                 cmd
             }
+            // Guarded: `run()` refuses `Direct` before ever reaching `build_command`.
+            TransportConfig::Direct => unreachable!("Direct transport has no remote shell"),
         }
     }
 }
@@ -261,8 +271,11 @@ pub fn direct_tcpip_command(
             Ok(cmd)
         }
         TransportConfig::DockerExec { container } => Err(ExecError::UnsupportedTransport(format!(
-            "docker exec into '{container}' has no direct-tcpip stream; connect_bounded requires an SSH transport"
+            "docker exec into '{container}' has no direct-tcpip stream; connect_bounded requires an SSH or direct transport"
         ))),
+        TransportConfig::Direct => Err(ExecError::UnsupportedTransport(
+            "direct egress transport opens host-side TCP streams; connect_bounded handles it itself".to_string(),
+        )),
     }
 }
 
@@ -336,6 +349,18 @@ mod tests {
         assert_eq!(out.exit_code, -1);
         assert_eq!(out.command, "uname -a");
         assert!(!out.truncated);
+    }
+
+    #[test]
+    fn direct_transport_refuses_exec_deterministically() {
+        let ex = Executor::from_transport(TransportConfig::Direct, 1, 4096);
+        // Even in dry-run mode the transport itself is refused: the outside
+        // position has no foothold, so exec must never be silently "dry".
+        let err = ex.run("id", &[], true).unwrap_err();
+        assert!(matches!(err, ExecError::UnsupportedTransport(_)));
+        assert!(err.to_string().contains("no remote shell"));
+        let err = ex.run("id", &[], false).unwrap_err();
+        assert!(matches!(err, ExecError::UnsupportedTransport(_)));
     }
 
     #[test]

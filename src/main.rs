@@ -161,7 +161,17 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         scope.max_timeout_secs,
         scope.max_output_bytes,
     );
-    let outcome = executor.run(program, &cmd_args, effective_dry_run)?;
+    let outcome = match executor.run(program, &cmd_args, effective_dry_run) {
+        Ok(o) => o,
+        Err(e) => {
+            let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+            audit.append(
+                AuditKind::Refusal,
+                &format!("refused command {program}: {e}"),
+            )?;
+            return Err(anyhow::anyhow!("refused: {e}"));
+        }
+    };
 
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;

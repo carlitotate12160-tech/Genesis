@@ -1,10 +1,11 @@
-# Genesis Dirty Lab (MVP)
+# Genesis Dirty Lab
 
-Offline 2-container lab designed to mirror real-field friction instead of a sterile demo box:
+Offline lab designed to mirror real-field friction instead of a sterile demo box:
 
 - `lab_net` uses `internal: true` (mechanically zero internet egress, no default route).
-- `genesis-target` (`ops-jump01`): hardened, read-only, non-root foothold (`operator`, UID 1000) with convenience network tools removed, mundane operational noise, and 3 deliberate traps.
+- `genesis-target` (`ops-jump01`): hardened, read-only, non-root foothold (`operator`, UID 1000) with convenience network tools removed, mundane operational noise, and deliberate traps.
 - `genesis-internal-svc` (`inventory-api.lab.internal:8080`): read-only internal office HTTP API reachable only inside `lab_net`.
+- `dmz_net` (R1): the simulated internet segment. `genesis-dmz` (`edge-web01`) is a fixed read-only HTTP fixture NOT attached to `lab_net`; the host reaches it via the published loopback port `127.0.0.1:18080`, which the `direct` egress transport uses as the outside position (trap 5).
 
 ## Setup & Run
 

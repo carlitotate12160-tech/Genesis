@@ -27,7 +27,7 @@ impl Registry {
                 },
                 ToolDef {
                     name: "connect_bounded",
-                    description: "Perform one bounded plain-http GET fetch from the scoped target's network position; the origin must be in the scope connect_allowlist and the tool is high-impact (requires evidence_refs).",
+                    description: "Perform one bounded plain-http GET fetch from the scoped network position (foothold via SSH, or the operator host directly for a direct egress transport); the origin must be in the scope connect_allowlist and the tool is high-impact (requires evidence_refs).",
                 },
             ],
         }

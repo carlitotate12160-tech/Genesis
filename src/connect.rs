@@ -1,18 +1,21 @@
-//! Bounded HTTP/1.1 GET primitive (`connect_bounded`) over the scoped SSH transport.
+//! Bounded HTTP/1.1 GET primitive (`connect_bounded`) over the scoped transport.
 //!
-//! One read-only fetch from the foothold's network position through an SSH
-//! direct-tcpip channel (`ssh -W host:port`). Plain http:// only: TLS is
-//! postponed to a future slice that explicitly approves a TLS crate (ADR-006).
-//! Zero new dependencies; the request is rebuilt only from a validated URL, so
-//! no request-line/header injection is possible.
+//! One read-only fetch from the scoped network position: through an SSH
+//! direct-tcpip channel (`ssh -W host:port`) for foothold transports, or over a
+//! raw host-side TCP stream for the `Direct` egress transport (outside position,
+//! no tunnel; ADR-010). Plain http:// only: TLS is postponed to a future slice
+//! that explicitly approves a TLS crate (ADR-006). Zero new dependencies; the
+//! request is rebuilt only from a validated URL, so no request-line/header
+//! injection is possible.
 
 use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::exec::{direct_tcpip_command, truncate_utf8};
-use crate::scope::Scope;
+use crate::scope::{Scope, TransportConfig};
 
 /// Maximum redirect hops, even between allowlisted origins (no infinite loops).
 pub const MAX_REDIRECTS: usize = 3;
@@ -34,6 +37,8 @@ pub enum ConnectError {
     OriginNotAllowlisted(String),
     #[error("transport does not support direct-tcpip streams: {0}")]
     TransportUnsupported(String),
+    #[error("direct tcp connect failed: {0}")]
+    DirectConnect(String),
     #[error("malformed HTTP response from {0}: {1}")]
     BadResponse(String, String),
 }
@@ -248,8 +253,16 @@ fn build_request(url: &HttpUrl) -> String {
     )
 }
 
-/// Run one HTTP/1.1 GET over the scope transport's direct-tcpip stream.
+/// Run one HTTP/1.1 GET over the scope transport's stream to the origin.
+///
+/// Foothold transports (`SshLab`/`Ssh`) go through `ssh -W` (direct-tcpip);
+/// the `Direct` egress transport opens a raw TCP stream from the operator host
+/// (ADR-010). All slice6 gates (scheme, origin allowlist, redirects, caps)
+/// are transport-independent and already applied by the caller.
 fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, ConnectError> {
+    if matches!(scope.transport, TransportConfig::Direct) {
+        return direct_tcp_get(scope, url, request);
+    }
     let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
         .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
     cmd.stdin(Stdio::piped())
@@ -285,6 +298,91 @@ fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, Conn
         return Err(ConnectError::BadResponse(
             url.raw.clone(),
             String::from_utf8_lossy(&err).trim().to_string(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// One HTTP/1.1 GET over a raw host-side TCP stream (`TransportConfig::Direct`).
+///
+/// Resolves the (already validated) host, connects with a hard timeout, writes
+/// the rebuilt request, and reads until the server closes (we always send
+/// `Connection: close`). The raw response is capped at ~2x `max_output_bytes`
+/// plus headroom so a hostile origin cannot flood memory; `parse_response`
+/// applies the real output cap afterwards. No new dependencies (ADR-010).
+fn direct_tcp_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, ConnectError> {
+    let timeout = Duration::from_secs(scope.max_timeout_secs);
+    let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ConnectError::DirectConnect(format!(
+            "{}:{} resolved to no addresses",
+            url.host, url.port
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+    let mut stream = None;
+    for addr in &addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(addr, remaining) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = format!("{addr}: {e}"),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        ConnectError::DirectConnect(format!(
+            "{}:{} connect failed: {}",
+            url.host,
+            url.port,
+            if last_err.is_empty() {
+                "deadline exceeded".to_string()
+            } else {
+                last_err
+            }
+        ))
+    })?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    // With `Connection: close` the server ends the stream after the response.
+    let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ConnectError::Timeout(scope.max_timeout_secs));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() >= cap {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(ConnectError::Timeout(scope.max_timeout_secs));
+            }
+            Err(e) => return Err(ConnectError::Io(e)),
+        }
+    }
+    if raw.is_empty() {
+        return Err(ConnectError::BadResponse(
+            url.raw.clone(),
+            "empty response (connection closed before any bytes)".into(),
         ));
     }
     Ok(raw)
@@ -482,6 +580,80 @@ mod tests {
             connect_bounded(&scope, "https://h.internal/x", true),
             Err(ConnectError::SchemeNotAllowed(_))
         ));
+    }
+
+    /// Spawn a one-shot HTTP responder on 127.0.0.1 and return its port.
+    fn one_shot_server(response: &'static str) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(response.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+        port
+    }
+
+    fn direct_scope(port: u16) -> Scope {
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("http://127.0.0.1:{port}")];
+        scope
+    }
+
+    #[test]
+    fn direct_transport_real_get_against_local_listener() {
+        let port = one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nedge-web01 ok",
+        );
+        let scope = direct_scope(port);
+        let out = connect_bounded(
+            &scope,
+            &format!("http://127.0.0.1:{port}/api/v1/status"),
+            false,
+        )
+        .unwrap();
+        assert!(!out.dry_run);
+        assert_eq!(out.status, 200);
+        assert!(out.body.contains("edge-web01 ok"));
+        assert_eq!(out.origin, format!("http://127.0.0.1:{port}"));
+    }
+
+    #[test]
+    fn direct_transport_refuses_non_allowlisted_origin_and_https() {
+        let scope = direct_scope(9);
+        assert!(matches!(
+            connect_bounded(&scope, "http://127.0.0.1:8/", false),
+            Err(ConnectError::OriginNotAllowlisted(_))
+        ));
+        assert!(matches!(
+            connect_bounded(&scope, &format!("https://127.0.0.1:{}/", 9), false),
+            Err(ConnectError::SchemeNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn direct_transport_redirect_to_non_allowlisted_origin_is_refused() {
+        let port = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nConnection: close\r\n\r\n",
+        );
+        let scope = direct_scope(port);
+        let err =
+            connect_bounded(&scope, &format!("http://127.0.0.1:{port}/hop"), false).unwrap_err();
+        assert!(matches!(err, ConnectError::OriginNotAllowlisted(_)));
+    }
+
+    #[test]
+    fn direct_transport_dry_run_sends_nothing() {
+        // No listener at all: a dry run must not even attempt a connection.
+        let scope = direct_scope(9);
+        let out = connect_bounded(&scope, "http://127.0.0.1:9/x", true).unwrap();
+        assert!(out.dry_run);
+        assert_eq!(out.status, 0);
+        assert!(out.body.contains("GET /x HTTP/1.1"));
     }
 
     #[test]
