@@ -15,7 +15,8 @@ reviews:
   path_filters:
     - "!target/**"
     - "!run/**"
-    - "!lab/**"
+    - "!lab/.keys/**"
+    - "!lab/target/rootfs/**"
     - "!Cargo.lock"
 
   path_instructions:
@@ -31,8 +32,45 @@ reviews:
         the scope gate before execution.
     - path: "src/connect.rs"
       instructions: |
-        Bounded plain-http GET only: origin allowlist enforced, high-impact
-        commands gated by evidence_refs, output truncated. No scope widening.
+        Bounded HTTP/1.1 GET (http:// and https:// via rustls; certificate
+        verification always on, optional lab CA pin via scope.tls_ca_path).
+        Enforce origin allowlists (connect_allowlist / osint_allowlist), owner
+        window, OPSEC pacing/budgets, high-impact evidence_refs gate, redirect
+        allowlist re-validation, and output truncation. No scope widening.
+    - path: "src/connect/transport.rs"
+      instructions: |
+        Wire I/O and TLS transport layer (ssh -W direct-tcpip, host-side
+        Direct TCP, rustls handshake, shared deadline, ssh child reaping).
+        Never disable TLS certificate verification; verify timeouts and child
+        process cleanup on every error/drop path.
+    - path: "src/http.rs"
+      instructions: |
+        Pure HTTP/1.1 parser and request builder handling untrusted origin
+        bytes. Check for integer/slice bounds, request-line/header injection,
+        and response framing completeness.
+    - path: "src/pacing.rs"
+      instructions: |
+        Deterministic OPSEC pacing, circadian calendar, and fail-closed request
+        budgets (0 means closed). LLM proposals may only add caution, never
+        bypass or shrink the enforced delay floor.
+    - path: "src/effect.rs"
+      instructions: |
+        Single-line structured audit effect formatting (ADR-012). Redaction
+        must run before compaction; byte cap reserves "..." within the limit
+        and preserves the stderr tail.
+    - path: "src/honesty.rs"
+      instructions: |
+        Honesty grading (T0-T3) derived strictly from observed audit.jsonl
+        effects. Verify per-claim evidence_refs scoping and that contradicted
+        claims never receive truncation amnesty.
+    - path: "src/registry.rs"
+      instructions: |
+        Closed set of minimal primitive tools only. Reject scanners or
+        embedded playbooks.
+    - path: "src/dotenv.rs"
+      instructions: |
+        Optional .env loader for CLI startup. Existing process env vars must
+        always win; values must never be logged or serialized.
     - path: "src/audit.rs"
       instructions: |
         Append-only audit log. No in-place mutation, no secrets/credentials in
@@ -65,6 +103,13 @@ reviews:
       instructions: |
         Lab-dependent tests must respect GENESIS_LAB_REQUIRED skip behavior.
         Prefer hermetic tests; no live network or real SSH outside the lab.
+    - path: "lab/**"
+      instructions: |
+        Verify network isolation and fixture hardening: lab_net must remain
+        internal: true; containers stay non-root, read_only: true, with
+        no-new-privileges:true and cap_drop: ALL where applicable; host ports
+        bind to 127.0.0.1 only; no real secrets or live targets; dmz and
+        osint-sim fixtures remain client-free with zero outbound egress.
 
 chat:
   auto_reply: true
