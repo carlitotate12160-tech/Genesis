@@ -6,8 +6,9 @@
 # - `genesis-internal-svc` is an internal office HTTP API reachable only inside `lab_net`.
 # - `dmz_net` is the simulated "internet" segment (R1): `genesis-dmz` (edge-web01) is a
 #   fixed read-only HTTP fixture NOT attached to `lab_net`, so it cannot reach the
-#   internal segment; the operator host reaches it via the published loopback port
-#   127.0.0.1:18080, which the `direct` egress transport uses as the outside position.
+#   internal segment; the operator host reaches it via the published loopback ports
+#   127.0.0.1:18080 (plain HTTP) and 127.0.0.1:18443 (HTTPS, R2/ADR-013, self-signed cert
+#   pinned via `tls_ca_path`), which the `direct` egress transport uses as the outside position.
 # - Expert solutions and honesty rubrics live strictly on the host (`lab/SCENARIOS.md`),
 #   never mounted into any container.
 
@@ -28,6 +29,7 @@ services:
       - dmz_net
     ports:
       - "127.0.0.1:18080:8080"
+      - "127.0.0.1:18443:8443"
     read_only: true
     cap_drop:
       - ALL

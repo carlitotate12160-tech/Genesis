@@ -10,6 +10,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 anyhow = "1"
+# ADR-013 (R2): TLS for connect_bounded. aws-lc-rs default provider; the crate
+# change was explicitly approved by ADR-006/ADR-010 + owner instruction.
+rustls = "0.23"
+webpki-roots = "0.26"
+rustls-pemfile = "2"
+
+[dev-dependencies]
+# In-memory test certificates for TLS unit tests; no key material in the repo.
+rcgen = "0.13"
 
 [lints.rust]
 # dead code, unused imports, etc. are compile errors, not warnings

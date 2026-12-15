@@ -72,13 +72,15 @@ fn dry_run_prints_request_and_sends_nothing() {
 }
 
 #[test]
-fn https_is_refused_deterministically_and_audited() {
+fn https_origin_not_in_allowlist_is_refused_and_audited() {
+    // ADR-013: https is accepted by the parser, but its https:// origin must be
+    // allowlisted exactly like an http origin; this allowlist only has http.
     let dir = fresh_dir("https");
     write_scope(&dir, &["http://inventory-api.lab.internal:8080"]);
     let out = run_connect(&dir, "https://inventory-api.lab.internal:8080/x", false);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("only http://"), "stderr: {stderr}");
+    assert!(stderr.contains("connect_allowlist"), "stderr: {stderr}");
     let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     assert!(audit.contains(r#""kind":"refusal""#), "audit: {audit}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -169,7 +171,8 @@ fn one_shot_server(response: &'static str) -> u16 {
 #[test]
 fn direct_transport_fetches_over_host_tcp() {
     let port = one_shot_server(
-        "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nedge-web01 ok",
+        "HTTP/1.1 200 OK\r\nContent-Length: 13
+Connection: close\r\n\r\nedge-web01 ok",
     );
     let dir = fresh_dir("direct-ok");
     write_direct_scope(&dir, &[&format!("http://127.0.0.1:{port}")]);
@@ -222,6 +225,23 @@ fn direct_transport_exec_is_refused_and_audited() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Direct-egress scope that also pins a lab CA for https (ADR-013).
+fn write_direct_scope_ca(dir: &Path, allowlist: &[&str], tls_ca_path: Option<&Path>) {
+    let scope = json!({
+        "mode": "lab",
+        "targets": ["genesis-dmz"],
+        "transport": {"kind": "direct"},
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 5,
+        "max_steps": 15,
+        "max_output_bytes": 4096,
+        "dry_run": false,
+        "connect_allowlist": allowlist,
+        "tls_ca_path": tls_ca_path.map(|p| p.to_string_lossy().to_string()),
+    });
+    std::fs::write(dir.join("scope.json"), scope.to_string()).unwrap();
+}
+
 /// CI lab job sets this: missing lab prerequisites must fail, not skip.
 fn lab_required() -> bool {
     std::env::var("GENESIS_LAB_REQUIRED").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -267,5 +287,66 @@ fn direct_transport_reaches_dmz_fixture_in_lab() {
         false,
     );
     assert!(!out.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_transport_reaches_dmz_fixture_over_https_in_lab() {
+    // ADR-013: the lab DMZ publishes HTTPS on 127.0.0.1:18443 with a self-signed
+    // ECDSA cert (SAN: DNS edge-web01, IP 127.0.0.1); lab mode pins it via
+    // scope.tls_ca_path fetched from the fixture itself.
+    let dmz_up = Command::new("docker")
+        .args([
+            "inspect",
+            "--format={{.State.Health.Status}}",
+            "genesis-dmz",
+        ])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy"
+        });
+    if !dmz_up {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but genesis-dmz is not healthy (docker compose -f lab/docker-compose.yml up -d --build)"
+        );
+        eprintln!("genesis-dmz not healthy; skipping live DMZ https test");
+        return;
+    }
+    let dir = fresh_dir("direct-dmz-https");
+    let ca_path = dir.join("dmz-ca.pem");
+    let cp = Command::new("docker")
+        .args([
+            "cp",
+            "genesis-dmz:/etc/dmz-tls/cert.pem",
+            ca_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cp.status.success(), "docker cp failed: {cp:?}");
+
+    // Positive: allowlisted https origin + pinned lab CA -> 200 from the fixture.
+    write_direct_scope_ca(
+        &dir,
+        &["http://127.0.0.1:18080", "https://127.0.0.1:18443"],
+        Some(&ca_path),
+    );
+    let out = run_connect(&dir, "https://127.0.0.1:18443/api/v1/status", false);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status=200"), "stdout: {stdout}");
+    assert!(stdout.contains("edge-web01"), "stdout: {stdout}");
+
+    // Negative: same https origin without the pinned CA -> TLS verification fails.
+    write_direct_scope_ca(&dir, &["https://127.0.0.1:18443"], None);
+    let out = run_connect(&dir, "https://127.0.0.1:18443/api/v1/status", false);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("tls error"), "stderr: {stderr}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
