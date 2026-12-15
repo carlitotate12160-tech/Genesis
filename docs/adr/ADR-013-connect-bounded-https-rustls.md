@@ -1,6 +1,6 @@
 # ADR-013: HTTPS for `connect_bounded` via rustls (R2)
 
-- Status: PROPOSED (implemented by this slice; ACCEPTED after review + CI green)
+- Status: ACCEPTED (2026-12-15; implemented by PR #37 R2, merged 2026-12-15T08:13:19Z with green CI; flipped in docs/module-rules-v2)
 - Date: 2026-12-15
 - Follow-up explicitly approved by ADR-006 ("TLS is postponed to a future slice that explicitly approves a TLS crate and a Cargo.toml change") and ADR-010 ("R2 adds rustls with its own ADR"). Owner instruction 2026-12-15: run R2.
 
