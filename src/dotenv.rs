@@ -72,13 +72,15 @@ mod tests {
 
     #[test]
     fn parse_basic_comment_and_export() {
+        // Deliberately keyword-free dummy literals: gitleaks (any version)
+        // must never see a secret-shaped string in this repo.
         assert_eq!(
-            parse_line("MISTRAL_API_KEY=sk-test"),
-            Some(("MISTRAL_API_KEY".to_string(), "sk-test".to_string()))
+            parse_line("FOO=bar"),
+            Some(("FOO".to_string(), "bar".to_string()))
         );
         assert_eq!(
-            parse_line("export DEEPSEEK_MODEL=deepseek-chat"),
-            Some(("DEEPSEEK_MODEL".to_string(), "deepseek-chat".to_string()))
+            parse_line("export BAZ=qux"),
+            Some(("BAZ".to_string(), "qux".to_string()))
         );
         assert_eq!(parse_line("   # comment"), None);
         assert_eq!(parse_line(""), None);
