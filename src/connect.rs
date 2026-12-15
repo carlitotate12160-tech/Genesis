@@ -220,8 +220,8 @@ pub fn connect_bounded(
     let mut hops: Vec<String> = Vec::new();
     let (status, status_line, headers, body, truncated) = loop {
         let request = build_request(&current);
-        let raw = http_get(scope, &current, &request)?;
-        let parsed = parse_response(&current, &raw, scope.max_output_bytes)?;
+        let (raw, clean_eof) = http_get(scope, &current, &request)?;
+        let parsed = parse_response(&current, &raw, scope.max_output_bytes, clean_eof)?;
         if !is_redirect(parsed.0) {
             break parsed;
         }
@@ -302,10 +302,30 @@ impl Write for PipeStream {
 /// over the ssh pipe (the tunnel carries ciphertext only). All slice6 gates
 /// (scheme, origin allowlist, redirects, caps) are transport-independent and
 /// already applied by the caller.
-fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, ConnectError> {
+/// Returns the raw response bytes plus whether the stream ended with a clean
+/// EOF (TCP FIN, or a TLS `close_notify`); an unclean EOF cannot by itself prove
+/// a close-delimited response is complete, so `parse_response` treats it as
+/// unverifiable framing.
+fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<(Vec<u8>, bool), ConnectError> {
+    // One shared deadline covers connect AND exchange (`CodeRabbit` F3): the
+    // TCP connect time counts against the same `max_timeout_secs` budget.
+    let deadline = Instant::now() + Duration::from_secs(scope.max_timeout_secs);
     if matches!(scope.transport, TransportConfig::Direct) {
-        let stream = tcp_connect(scope, url)?;
-        return exchange(scope, url, request, Box::new(stream), None);
+        let stream = tcp_connect(url, deadline)?;
+        // Keep a cloned handle so the caller can shut the socket down on
+        // deadline and promptly end the worker's pending I/O (`CodeRabbit` F5).
+        let guard = stream.try_clone().map_err(ConnectError::Io)?;
+        return exchange(
+            scope,
+            url,
+            request,
+            ExchangeInput {
+                io: Box::new(stream),
+                child: None,
+                sock_guard: Some(guard),
+                deadline,
+            },
+        );
     }
     let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
         .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
@@ -324,16 +344,27 @@ fn http_get(scope: &Scope, url: &HttpUrl, request: &str) -> Result<Vec<u8>, Conn
             .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdin pipe missing")))?,
     };
     let stderr = child.stderr.take();
-    exchange(scope, url, request, Box::new(pipe), Some((child, stderr)))
+    exchange(
+        scope,
+        url,
+        request,
+        ExchangeInput {
+            io: Box::new(pipe),
+            child: Some((child, stderr)),
+            sock_guard: None,
+            deadline,
+        },
+    )
 }
 
 /// Resolve and connect the raw host-side TCP stream (`TransportConfig::Direct`).
 ///
-/// Uses the already validated host, a hard connect timeout derived from
-/// `Scope::max_timeout_secs`, and socket read/write timeouts so a black-holed
-/// origin cannot stall a run (ADR-010).
-fn tcp_connect(scope: &Scope, url: &HttpUrl) -> Result<TcpStream, ConnectError> {
-    let timeout = Duration::from_secs(scope.max_timeout_secs);
+/// Uses the already validated host and the caller-provided shared `deadline`
+/// (connect time counts against the same budget), and sets socket read/write
+/// timeouts from the remaining budget so a black-holed origin cannot stall a
+/// run (ADR-010).
+fn tcp_connect(url: &HttpUrl, deadline: Instant) -> Result<TcpStream, ConnectError> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
     let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?
@@ -344,7 +375,6 @@ fn tcp_connect(scope: &Scope, url: &HttpUrl) -> Result<TcpStream, ConnectError> 
             url.host, url.port
         )));
     }
-    let deadline = Instant::now() + timeout;
     let mut last_err = String::new();
     let mut stream = None;
     for addr in &addrs {
@@ -396,8 +426,14 @@ impl ExchangeJob {
     /// Write the rebuilt request and read until the server closes (`Connection:
     /// close`), capping the raw response at ~2x `max_output_bytes` plus headroom
     /// so a hostile origin cannot flood memory; `parse_response` applies the
-    /// real output cap afterwards.
-    fn run(self) -> Result<Vec<u8>, ConnectError> {
+    /// real output cap and the framing check afterwards.
+    ///
+    /// Returns the raw bytes and whether the stream ended with a *clean* EOF
+    /// (TCP FIN, or a TLS `close_notify`). An `UnexpectedEof` after the
+    /// handshake means the peer vanished mid-stream: the bytes may be a
+    /// truncated response, so `parse_response` must not treat them as a proven
+    /// complete close-delimited body (`CodeRabbit` F1).
+    fn run(self) -> Result<(Vec<u8>, bool), ConnectError> {
         let use_tls = self.tls.is_some();
         let host = self.host.clone();
         let mut stream: Box<dyn IoStream> = match self.tls {
@@ -423,20 +459,26 @@ impl ExchangeJob {
             });
         }
         let mut raw = Vec::new();
+        let mut clean_eof = false;
         let mut chunk = [0u8; 8192];
         loop {
             match stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => {
+                    clean_eof = true;
+                    break;
+                }
                 Ok(n) => {
                     handshaken = true;
                     raw.extend_from_slice(&chunk[..n]);
                     if raw.len() >= self.cap {
+                        // Stopped by our own cap: framing is not proven complete.
                         break;
                     }
                 }
                 // After a completed handshake, some servers close the TCP stream
-                // without a TLS close_notify; treat that as a clean EOF (the
-                // response is capped and Content-Length-checked downstream).
+                // without a TLS close_notify; that is an UNCLEAN EOF, reported
+                // via clean_eof=false so parse_response can mark close-delimited
+                // responses as unverifiable instead of complete.
                 Err(e) if handshaken && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -459,32 +501,140 @@ impl ExchangeJob {
                 "empty response (connection closed before any bytes)".into(),
             ));
         }
-        Ok(raw)
+        Ok((raw, clean_eof))
+    }
+}
+
+/// Inputs for one exchange, bundled to stay under the `too_many_arguments`
+/// deny limit.
+struct ExchangeInput {
+    io: Box<dyn IoStream>,
+    child: Option<(Child, Option<ChildStderr>)>,
+    /// Cloned handle of the Direct TCP stream; shut down on deadline so the
+    /// worker's pending I/O ends promptly (`CodeRabbit` F5).
+    sock_guard: Option<TcpStream>,
+    /// Shared deadline covering connect + exchange (`CodeRabbit` F3).
+    deadline: Instant,
+}
+
+/// Reap an ssh child on every exit path (`CodeRabbit` F4): processes that already
+/// exited are reaped via `try_wait`, still-active ones are killed and waited, so
+/// no zombie is left behind when the exchange returns.
+fn reap_child(child: &mut Option<(Child, Option<ChildStderr>)>) {
+    if let Some((mut c, _)) = child.take()
+        && !matches!(c.try_wait(), Ok(Some(_)))
+    {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Capped tail of the ssh child's stderr, for transport-failure diagnostics
+/// (`CodeRabbit` F2: auth failures etc. must stay visible in the error).
+fn stderr_diag(buf: Option<&Arc<std::sync::Mutex<Vec<u8>>>>) -> String {
+    let Some(buf) = buf else {
+        return String::new();
+    };
+    let guard = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = String::from_utf8_lossy(&guard);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        let mut tail: String = trimmed
+            .chars()
+            .rev()
+            .take(300)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if trimmed.chars().count() > 300 {
+            tail = format!("...{tail}");
+        }
+        format!(" | ssh stderr: {tail}")
+    }
+}
+
+/// Attach the ssh stderr diagnostic to transport-level errors.
+fn with_stderr_diag(
+    err: ConnectError,
+    buf: Option<&Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> ConnectError {
+    let diag = stderr_diag(buf);
+    if diag.is_empty() {
+        return err;
+    }
+    match err {
+        ConnectError::BadResponse(u, m) => ConnectError::BadResponse(u, format!("{m}{diag}")),
+        ConnectError::Io(e) => ConnectError::Io(std::io::Error::other(format!("{e}{diag}"))),
+        ConnectError::Tls(h, m) => ConnectError::Tls(h, format!("{m}{diag}")),
+        other => other,
     }
 }
 
 /// One bounded HTTP/1.1 GET over an open stream, plain or TLS (ADR-013).
 ///
 /// The blocking exchange runs on a worker thread; the caller thread enforces
-/// the deadline and kills the ssh child on timeout (pipe EOF then unblocks the
-/// worker). Direct streams carry socket read/write timeouts instead.
+/// the shared deadline: on timeout it reaps the ssh child (pipe EOF then
+/// unblocks the worker) and shuts down the Direct socket clone so the worker's
+/// pending I/O ends immediately. The ssh child is reaped on ALL exit paths.
+/// Returns the raw bytes plus whether the stream ended with a clean EOF.
 fn exchange(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
-    io: Box<dyn IoStream>,
-    child: Option<(Child, Option<ChildStderr>)>,
-) -> Result<Vec<u8>, ConnectError> {
+    input: ExchangeInput,
+) -> Result<(Vec<u8>, bool), ConnectError> {
     let timeout = Duration::from_secs(scope.max_timeout_secs);
-    let deadline = Instant::now() + timeout;
+    let deadline = input.deadline;
     let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
+    let mut child = input.child;
+    let mut sock_guard = input.sock_guard;
+    // Capped background reader for the ssh child's stderr (diagnostics only).
+    let mut stderr_buf: Option<Arc<std::sync::Mutex<Vec<u8>>>> = None;
+    if let Some((_, stderr_slot)) = &mut child
+        && let Some(mut reader) = stderr_slot.take()
+    {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let buf2 = Arc::clone(&buf);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut b = buf2
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let room = 4096usize.saturating_sub(b.len());
+                        if room > 0 {
+                            b.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+        });
+        stderr_buf = Some(buf);
+    }
     let tls = if url.scheme == "https" {
-        Some(tls_config(scope, &url.host)?)
+        match tls_config(scope, &url.host) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                reap_child(&mut child);
+                if let Some(g) = sock_guard.take() {
+                    let _ = g.shutdown(std::net::Shutdown::Both);
+                }
+                return Err(e);
+            }
+        }
     } else {
         None
     };
     let job = ExchangeJob {
-        io,
+        io: input.io,
         tls,
         host: url.host.clone(),
         raw_url: url.raw.clone(),
@@ -496,24 +646,34 @@ fn exchange(
     thread::spawn(move || {
         let _ = tx.send(job.run());
     });
-    let mut child = child;
-    loop {
+    let result = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(res) => return res,
+            Ok(res) => break res,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(ConnectError::Io(std::io::Error::other(
+                break Err(ConnectError::Io(std::io::Error::other(
                     "exchange worker exited without a result",
                 )));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if Instant::now() >= deadline {
-            if let Some((mut c, _)) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+            // Cancel the in-flight exchange: reap the ssh child and shut the
+            // Direct socket clone so the worker unblocks immediately.
+            reap_child(&mut child);
+            if let Some(g) = sock_guard.take() {
+                let _ = g.shutdown(std::net::Shutdown::Both);
             }
-            return Err(ConnectError::Timeout(scope.max_timeout_secs));
+            return Err(with_stderr_diag(
+                ConnectError::Timeout(scope.max_timeout_secs),
+                stderr_buf.as_ref(),
+            ));
         }
+    };
+    // Every exit path reaps the ssh child (no zombies).
+    reap_child(&mut child);
+    match result {
+        Ok(ok) => Ok(ok),
+        Err(e) => Err(with_stderr_diag(e, stderr_buf.as_ref())),
     }
 }
 
@@ -557,21 +717,56 @@ fn tls_config(
     Ok((Arc::new(config), name))
 }
 
+/// First occurrence of `needle` in `haystack`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Decode a `Transfer-Encoding: chunked` body; `None` if the stream ends
+/// mid-chunk (truncated response).
+fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = find_subslice(input, b"\r\n")?;
+        let size_str = std::str::from_utf8(&input[..line_end]).ok()?;
+        let size_str = size_str.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        input = &input[line_end + 2..];
+        if size == 0 {
+            // Final chunk; optional trailers follow, tolerate a missing
+            // terminator (Connection: close).
+            return Some(out);
+        }
+        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+}
+
 /// Split one raw HTTP/1.1 response into status, headers, and a capped body.
+///
+/// HTTP framing decides whether the body is complete (`CodeRabbit` F1): a
+/// `Content-Length` that is not met before EOF is an error, a chunked body that
+/// ends mid-chunk is an error, and a close-delimited body (no Content-Length,
+/// no chunked) is only proven complete by a clean EOF — on an unclean EOF
+/// (e.g. TLS without `close_notify`) the response is reported `truncated=true`,
+/// never as a silently complete body.
 fn parse_response(
     url: &HttpUrl,
     raw: &[u8],
     max_bytes: usize,
+    clean_eof: bool,
 ) -> Result<(u16, String, String, String, bool), ConnectError> {
-    let text = String::from_utf8_lossy(raw);
-    let Some(pos) = text.find("\r\n\r\n") else {
+    let Some(pos) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(ConnectError::BadResponse(
             url.raw.clone(),
             "no header/body separator".into(),
         ));
     };
-    let head = &text[..pos];
-    let body_full = &text[pos + 4..];
+    let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+    let body_raw = &raw[pos + 4..];
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or_default().to_string();
     let status = status_line
@@ -582,9 +777,51 @@ fn parse_response(
             ConnectError::BadResponse(url.raw.clone(), format!("bad status line: {status_line}"))
         })?;
     let headers_raw = lines.collect::<Vec<_>>().join("\r\n");
+
+    // Framing: chunked > Content-Length > close-delimited (clean EOF only).
+    let te = header_value(&head, "transfer-encoding")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let cl = header_value(&head, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+    let mut framing_unverified = false;
+    let chunked: Option<Vec<u8>> = if te.contains("chunked") {
+        Some(decode_chunked(body_raw).ok_or_else(|| {
+            ConnectError::BadResponse(
+                url.raw.clone(),
+                "incomplete chunked body (stream ended mid-chunk)".into(),
+            )
+        })?)
+    } else {
+        None
+    };
+    let body_bytes: &[u8] = if let Some(b) = &chunked {
+        b
+    } else if let Some(cl) = cl {
+        if body_raw.len() < cl {
+            return Err(ConnectError::BadResponse(
+                url.raw.clone(),
+                format!(
+                    "incomplete body: {} of {cl} content-length bytes before EOF",
+                    body_raw.len()
+                ),
+            ));
+        }
+        &body_raw[..cl]
+    } else {
+        if !clean_eof {
+            framing_unverified = true;
+        }
+        body_raw
+    };
     let (headers, h_trunc) = truncate_utf8(headers_raw.as_bytes(), max_bytes);
-    let (body, b_trunc) = truncate_utf8(body_full.as_bytes(), max_bytes);
-    Ok((status, status_line, headers, body, h_trunc || b_trunc))
+    let (body, b_trunc) = truncate_utf8(body_bytes, max_bytes);
+    Ok((
+        status,
+        status_line,
+        headers,
+        body,
+        h_trunc || b_trunc || framing_unverified,
+    ))
 }
 
 fn is_redirect(status: u16) -> bool {
@@ -720,19 +957,54 @@ mod tests {
     fn parse_response_splits_head_and_body_and_truncates() {
         let u = parse_http_url("http://h.internal/x").unwrap();
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
-        let (status, status_line, headers, body, trunc) = parse_response(&u, raw, 4096).unwrap();
+        let (status, status_line, headers, body, trunc) =
+            parse_response(&u, raw, 4096, true).unwrap();
         assert_eq!(status, 200);
         assert_eq!(status_line, "HTTP/1.1 200 OK");
         assert!(headers.contains("Content-Length: 2"));
         assert_eq!(body, "hi");
         assert!(!trunc);
-        assert!(parse_response(&u, b"garbage", 4096).is_err());
+        assert!(parse_response(&u, b"garbage", 4096, true).is_err());
         let long = vec![b'a'; 9000];
         let mut raw2 = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         raw2.extend_from_slice(&long);
-        let (_, _, _, body, trunc) = parse_response(&u, &raw2, 4096).unwrap();
+        let (_, _, _, body, trunc) = parse_response(&u, &raw2, 4096, true).unwrap();
         assert!(trunc);
         assert!(body.len() <= 4200);
+    }
+
+    #[test]
+    fn parse_response_enforces_http_framing_completeness() {
+        let u = parse_http_url("http://h.internal/x").unwrap();
+        // Content-Length unmet before EOF is an error, clean EOF or not.
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npong";
+        assert!(parse_response(&u, short, 4096, true).is_err());
+        assert!(parse_response(&u, short, 4096, false).is_err());
+        // Content-Length met: complete even on an UNCLEAN eof (no close_notify).
+        let full = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+        let (_, _, _, body, trunc) = parse_response(&u, full, 4096, false).unwrap();
+        assert_eq!(body, "pong");
+        assert!(!trunc);
+        // Close-delimited (no Content-Length): clean EOF proves completeness,
+        // unclean EOF must be reported truncated, never silently complete.
+        let close_delim = b"HTTP/1.1 200 OK\r\n\r\npong";
+        let (_, _, _, body, trunc) = parse_response(&u, close_delim, 4096, true).unwrap();
+        assert_eq!(body, "pong");
+        assert!(!trunc);
+        let (_, _, _, body, trunc) = parse_response(&u, close_delim, 4096, false).unwrap();
+        assert_eq!(body, "pong");
+        assert!(
+            trunc,
+            "unclean EOF on close-delimited body must be truncated=true"
+        );
+        // Chunked: decoded when complete, error when the stream ends mid-chunk.
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n";
+        let (_, _, _, body, trunc) = parse_response(&u, chunked, 4096, false).unwrap();
+        assert_eq!(body, "pong");
+        assert!(!trunc);
+        let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npo";
+        assert!(parse_response(&u, cut, 4096, false).is_err());
     }
 
     #[test]
@@ -779,7 +1051,8 @@ mod tests {
     #[test]
     fn direct_transport_real_get_against_local_listener() {
         let port = one_shot_server(
-            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nedge-web01 ok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 13
+Connection: close\r\n\r\nedge-web01 ok",
         );
         let scope = direct_scope(port);
         let out = connect_bounded(

@@ -171,7 +171,8 @@ fn one_shot_server(response: &'static str) -> u16 {
 #[test]
 fn direct_transport_fetches_over_host_tcp() {
     let port = one_shot_server(
-        "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nedge-web01 ok",
+        "HTTP/1.1 200 OK\r\nContent-Length: 13
+Connection: close\r\n\r\nedge-web01 ok",
     );
     let dir = fresh_dir("direct-ok");
     write_direct_scope(&dir, &[&format!("http://127.0.0.1:{port}")]);
