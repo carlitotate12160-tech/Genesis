@@ -97,6 +97,8 @@ fn exec_refuses_destructive_and_package_install_commands() {
 #[test]
 fn run_reports_missing_api_key_cleanly() {
     let (dir, run) = fresh_run("run-nokey");
+    // The child runs with this empty temp dir as cwd (no `.env` inside).
+    std::fs::create_dir_all(&dir).unwrap();
     let out = Command::new(bin())
         .args([
             "run",
@@ -106,6 +108,9 @@ fn run_reports_missing_api_key_cleanly() {
             "--provider",
             "mistral",
         ])
+        // Run from the empty temp dir so the CLI's `.env` auto-load cannot pick
+        // up a key from the repo root and mask the missing-key path.
+        .current_dir(&dir)
         .env_remove("MISTRAL_API_KEY")
         .env_remove("GENESIS_LLM_API_KEY")
         .output()
