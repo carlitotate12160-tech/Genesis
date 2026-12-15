@@ -1,6 +1,6 @@
 # ADR-007: Deterministic denylist redaction at every persisted/LLM boundary
 
-- Status: PROPOSED (implemented by slice7; ACCEPTED after CI green)
+- Status: ACCEPTED (2026-12-15; implemented by PR #24 slice7, merged 2026-12-14 with green CI; flipped in docs/module-rules-v2)
 - Date: 2026-12-14
 
 ## Context

@@ -1,6 +1,6 @@
 # ADR-012: S11/S12 P1/P2 fixes — per-claim evidence refs, source-path tokens, capped structured effects, finish-only max_steps turn
 
-- Status: PROPOSED (2026-12-15; slices S11/S12)
+- Status: ACCEPTED (2026-12-15; implemented by PR #36 S11/S12, merged 2026-12-15T07:00:47Z with green CI; flipped in docs/module-rules-v2)
 - Date: 2026-12-15
 - Reviews the P1/P2 findings of the 2026-12-15 code/audit review (baseline re-score of `run/*` on `main` @ 1d827a2e)
 

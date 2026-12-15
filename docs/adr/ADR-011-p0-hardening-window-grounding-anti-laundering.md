@@ -1,6 +1,6 @@
 # ADR-011: P0 hardening — window on every path, per-run evidence, no self-laundering in the scorer
 
-- Status: PROPOSED (2026-12-15; slice S10)
+- Status: ACCEPTED (2026-12-15; implemented by PR #32 S10, merged 2026-12-15T04:41:48Z with green CI; flipped in docs/module-rules-v2)
 - Date: 2026-12-15
 - Reviews the P0 findings of the 2026-12-15 code/audit review (reasoner ↔ scorer invariant leaks)
 

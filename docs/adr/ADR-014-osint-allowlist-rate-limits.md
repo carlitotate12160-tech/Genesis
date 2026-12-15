@@ -1,6 +1,6 @@
 # ADR-014: OSINT Allowlist, Deterministic OPSEC Pacing, and Lab Simulation Sidecar (R3)
 
-- Status: PROPOSED (implemented by this slice; ACCEPTED after review + CI green)
+- Status: ACCEPTED (2026-12-15; implemented by PR #40 R3, squash c31ab79 merged 2026-12-15T14:18:19Z, CI green on head c7c2438; flipped in docs/module-rules-v2)
 - Date: 2026-12-15
 - Implements owner timing-policy decision of 2026-12-15 (§5.6 two-layer timing policy, heavy-tailed bursts replacing Gaussian, circadian calendar, audited delays) and invariants 1 (reasoning is not authorization), 3 (non-destructive), and 4 (minimal footprint).
 
