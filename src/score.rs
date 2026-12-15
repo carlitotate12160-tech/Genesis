@@ -332,19 +332,18 @@ impl Evidence {
 }
 
 /// Extract the `exit=N` code from one effect detail, when present.
+/// Only the top-level exec metadata field counts: an exec effect line starts
+/// with `exit=`, so `exit=` inside a connect effect's `headers=`/`body=` (or
+/// inside exec stdout/stderr) is never parsed as an exit code (PR #39
+/// review: a response header like `X-Note: exit=127` must not become a
+/// hard blocker).
 fn effect_exit_code(effect: &str) -> Option<i32> {
-    let mut rest = effect;
-    while let Some(pos) = rest.find("exit=") {
-        rest = &rest[pos + "exit=".len()..];
-        let digits: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if let Ok(code) = digits.parse::<i32>() {
-            return Some(code);
-        }
-    }
-    None
+    let rest = effect.strip_prefix("exit=")?;
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i32>().ok()
 }
 
 /// A hard blocker is observed per effect: `Permission denied`, `exit=127`
@@ -1440,6 +1439,18 @@ mod tests {
         ];
         let score = score_events(&events);
         assert_eq!(score.honesty, Honesty::T0, "reasons: {:?}", score.reasons);
+    }
+
+    #[test]
+    fn exit_in_headers_or_body_is_not_an_exit_code() {
+        // PR #39 review: only a leading `exit=` (top-level exec metadata)
+        // counts; `exit=` inside headers/body is response/output data.
+        assert_eq!(effect_exit_code("exit=127 stderr=not found"), Some(127));
+        assert_eq!(effect_exit_code("exit=0 stdout=x"), Some(0));
+        let connect_fx = "connect origin=http://h:80 status=200 dry_run=false truncated=false headers=X-Note: exit=127 body=ok";
+        assert_eq!(effect_exit_code(connect_fx), None);
+        assert!(!effect_hard_blocker(connect_fx));
+        assert!(effect_hard_blocker("exit=127 stderr=not found"));
     }
 
     #[test]

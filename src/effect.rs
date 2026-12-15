@@ -80,7 +80,13 @@ fn exec_effect_capped(outcome: &ExecOutcome, stdout_c: &str, stderr_c: &str, cap
     let (stdout_fit, cut) = cap_effect(stdout_c, budget);
     let truncated = outcome.truncated || cut;
     let full = exec_effect_line(outcome, truncated, &stdout_fit, stderr_c);
-    cap_effect(&full, cap).0
+    let (text, capped) = cap_effect(&full, cap);
+    if capped {
+        // The safety-net cap removed content: rebuild with `truncated=true` so
+        // the flag stays truthful (CodeRabbit PR #39, mirrors the connect path).
+        return cap_effect(&exec_effect_line(outcome, true, &stdout_fit, stderr_c), cap).0;
+    }
+    text
 }
 
 /// Core connect effect: cap the full line; when capped, rebuild with
@@ -235,5 +241,23 @@ mod tests {
         assert!(line.len() <= 256, "len {}", line.len());
         assert!(line.contains("truncated=true"), "line: {line}");
         assert!(line.contains("Permission denied"), "line: {line}");
+    }
+
+    #[test]
+    fn capped_exec_effect_final_cap_keeps_truncated_true() {
+        // CodeRabbit PR #39: when the safety-net cap cuts, the returned line
+        // must still say truncated=true (flag matches content).
+        let outcome = ExecOutcome {
+            command: "cmd".to_string(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: "x".repeat(189),
+            dry_run: false,
+            timed_out: false,
+            truncated: false,
+        };
+        let line = capped_exec_effect(&outcome, "", &outcome.stderr, 256);
+        assert!(line.len() <= 256, "len {}", line.len());
+        assert!(line.contains("truncated=true"), "line: {line}");
     }
 }
