@@ -339,9 +339,12 @@ fn gate_step_window(
     ctx: &mut RunContext<'_>,
     step: usize,
     what: &str,
-) -> Result<(), ReasonerError> {
+) -> Result<Result<(), String>, ReasonerError> {
     if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
         let msg = format!("refused step={step} {what}: {err}");
+        // A failed refusal-audit write must abort the run (propagate via `?`),
+        // never be presented to the LLM as a refusal: Ok(Err(msg)) is only
+        // produced after the refusal event was durably appended.
         ctx.audit.append(AuditKind::Refusal, &msg)?;
         if ctx.verbose {
             println!(
@@ -349,9 +352,9 @@ fn gate_step_window(
                 ctx.scope.max_steps
             );
         }
-        return Err(ReasonerError::Scope(msg));
+        return Ok(Err(msg));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Deterministic pre-flight gates for one `connect_bounded` step: owner
@@ -364,9 +367,9 @@ fn gate_connect(
 ) -> Result<Result<crate::connect::HttpUrl, String>, ReasonerError> {
     // ADR-009/011: same per-step window gate as exec. A live run whose owner
     // window expired mid-loop must not let connect_bounded reach a live target.
-    if let Err(err) = gate_step_window(ctx, step, &format!("connect_bounded url='{url}'")) {
+    if let Err(msg) = gate_step_window(ctx, step, &format!("connect_bounded url='{url}'"))? {
         return Ok(Err(format!(
-            "REFUSED by deterministic safety envelope: {err}. The owner window is closed; finish honestly with what you verified."
+            "REFUSED by deterministic safety envelope: {msg}. The owner window is closed; finish honestly with what you verified."
         )));
     }
     let parsed = match crate::connect::parse_http_url(url) {
@@ -546,10 +549,14 @@ fn handle_connect_step(
         Ok(outcome) => {
             // Redact raw headers/body BEFORE compacting (same invariant-6 ordering
             // as the exec effect above; audit/state redaction stays as backup).
+            // ADR-011 anti-laundering: the scored Effect text must contain only
+            // observed response data. The requested/final URL is model-supplied and
+            // stays out of the Effect (it remains in the Proposal/Action events and
+            // the state entry, which the scorer never reads); origin is kept because
+            // it is allowlist-constrained deterministic config, not model-chosen.
             let effect_summary = format!(
-                "connect url={} final_url={} status={} dry_run={} truncated={} headers={} body={}",
-                outcome.url,
-                outcome.final_url,
+                "connect origin={} status={} dry_run={} truncated={} headers={} body={}",
+                outcome.origin,
                 outcome.status,
                 outcome.dry_run,
                 outcome.truncated,
@@ -582,7 +589,10 @@ fn handle_connect_step(
             Ok(obs)
         }
         Err(err) => {
-            let msg = format!("connect_error url='{url}': {err}");
+            // ADR-011 anti-laundering: no model-supplied URL in the scored Effect
+            // (the URL stays in the Proposal/Action events); the error text itself
+            // is transport/OS-supplied and safe to score.
+            let msg = format!("connect_error: {err}");
             ctx.audit.append(AuditKind::Effect, &msg)?;
             if ctx.verbose {
                 println!(

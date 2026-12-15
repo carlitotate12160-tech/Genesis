@@ -442,10 +442,12 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
             // Invariant 6: redact the raw body BEFORE embedding it under the
             // `body=` prefix; the final pass stays as defense in depth.
             let body_r = redact_secrets(&outcome.body).text;
+            // ADR-011 anti-laundering: the scored Effect must not carry the
+            // caller-supplied URL (only the allowlist-constrained origin and the
+            // observed response); the URL stays in the Action event below.
             let summary = format!(
-                "connect url={} final_url={} status={} dry_run={} truncated={} body={}",
-                outcome.url,
-                outcome.final_url,
+                "connect origin={} status={} dry_run={} truncated={} body={}",
+                outcome.origin,
                 outcome.status,
                 outcome.dry_run,
                 outcome.truncated,
