@@ -1,6 +1,6 @@
 # ADR-009: live-window enforcement — the owner window is a required, code-enforced field in `scope.json`
 
-- Status: PROPOSED (2026-12-15; to be ACCEPTED once this slice passes review)
+- Status: ACCEPTED (2026-12-15; implemented by PR #28, squash af48365, CI green)
 - Date: 2026-12-15
 - Implements the window half of the W1 spec (HANDOFF §6 item 7) and owner decisions 2/4 (HANDOFF §5)
 
