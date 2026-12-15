@@ -8,16 +8,20 @@
 use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
-use crate::connect::{ConnectOutcome, ConnectRunner};
+use crate::connect::ConnectRunner;
+use crate::effect::{connect_effect_summary, exec_effect_summary};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
     strip_think_blocks,
 };
-use crate::redact::redact_secrets;
 use crate::registry::Registry;
 use crate::scope::Scope;
 use crate::state::{Provenance, State, StateError};
+
+// Re-exported for API stability (PR #25 pattern); the implementation lives in
+// `src/effect.rs` so the reasoner and the CLI share one effect format.
+pub use crate::effect::{cap_effect, compact_effect_text};
 
 /// Execution abstraction implemented by `Executor` and mock test runners.
 pub trait CommandRunner {
@@ -665,94 +669,6 @@ fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> S
         out.push_str("(no output)\n");
     }
     out
-}
-
-/// Compact one output stream for the single-line structured effect: newlines
-/// become a literal `\n` so the effect stays one line in audit.jsonl.
-#[must_use]
-pub fn compact_effect_text(text: &str) -> String {
-    text.trim().replace('\n', "\\n")
-}
-
-/// Cap a structured effect string at `cap` bytes on a char boundary. The
-/// `...` marker is reserved WITHIN the cap, so the result never exceeds `cap`
-/// bytes (PR #36 review); caps below 3 bytes cut without the marker.
-/// Returns the capped text and whether truncation happened.
-#[must_use]
-pub fn cap_effect(text: &str, cap: usize) -> (String, bool) {
-    if text.len() <= cap {
-        return (text.to_string(), false);
-    }
-    if cap >= 3 {
-        let budget = cap - 3;
-        let mut cut = budget;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        (format!("{}...", &text[..cut]), true)
-    } else {
-        let mut cut = cap;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        (text[..cut].to_string(), true)
-    }
-}
-
-fn build_exec_effect(outcome: &ExecOutcome, truncated: bool, stdout: &str, stderr: &str) -> String {
-    format!(
-        "exit={} dry_run={} truncated={truncated} stdout={stdout} stderr={stderr}",
-        outcome.exit_code, outcome.dry_run
-    )
-}
-
-fn build_connect_effect(
-    outcome: &ConnectOutcome,
-    truncated: bool,
-    headers: &str,
-    body: &str,
-) -> String {
-    format!(
-        "connect origin={} status={} dry_run={} truncated={truncated} headers={headers} body={body}",
-        outcome.origin, outcome.status, outcome.dry_run
-    )
-}
-
-/// Structured exec effect line, newline-compacted and capped at `cap` bytes
-/// (ADR-012: 4096B via `scope.max_output_bytes`). Redaction happens before
-/// compaction so compacted lines cannot hide key=value pairs from the redactor.
-fn exec_effect_summary(outcome: &ExecOutcome, cap: usize) -> String {
-    let stdout_c = compact_effect_text(&redact_secrets(&outcome.stdout).text);
-    let stderr_c = compact_effect_text(&redact_secrets(&outcome.stderr).text);
-    // Reserve the FULL stderr diagnostics plus the longest header before
-    // budgeting stdout, so a huge stdout can never push a blocker string
-    // (e.g. "Permission denied") out of the capped effect and hide it from
-    // the scorer (CodeRabbit PR #36). `truncated=false` is the longest flag.
-    let head_long = format!(
-        "exit={} dry_run={} truncated=false stdout=",
-        outcome.exit_code, outcome.dry_run
-    );
-    let suffix = format!(" stderr={stderr_c}");
-    let budget = cap.saturating_sub(head_long.len() + suffix.len());
-    let (stdout_fit, cut) = cap_effect(&stdout_c, budget);
-    let truncated = outcome.truncated || cut;
-    let full = build_exec_effect(outcome, truncated, &stdout_fit, &stderr_c);
-    // Safety net: hard cap at `cap` (Scope::load clamps the cap to
-    // MIN_EFFECT_CAP_BYTES, so the metadata fields always fit).
-    cap_effect(&full, cap).0
-}
-
-/// Structured connect effect line, same cap and redaction ordering as exec.
-fn connect_effect_summary(outcome: &ConnectOutcome, cap: usize) -> String {
-    let headers_c = compact_effect_text(&redact_secrets(&outcome.headers).text);
-    let body_c = compact_effect_text(&redact_secrets(&outcome.body).text);
-    let full = build_connect_effect(outcome, outcome.truncated, &headers_c, &body_c);
-    let (text, capped) = cap_effect(&full, cap);
-    if capped {
-        let rebuilt = build_connect_effect(outcome, true, &headers_c, &body_c);
-        return cap_effect(&rebuilt, cap).0;
-    }
-    text
 }
 
 #[cfg(test)]
@@ -1605,23 +1521,6 @@ mod tests {
         assert!(state_raw.contains("\"id\":\"e1\""));
 
         let _ = std::fs::remove_dir_all(&rig.dir);
-    }
-
-    #[test]
-    fn cap_effect_keeps_ellipsis_inside_the_cap() {
-        let text = "A".repeat(300);
-        let (capped, truncated) = cap_effect(&text, 256);
-        assert!(truncated);
-        assert!(capped.len() <= 256, "len {}", capped.len());
-        assert!(capped.ends_with("..."));
-        // Caps below 3 bytes still never exceed the cap.
-        let (capped, truncated) = cap_effect(&text, 2);
-        assert!(truncated);
-        assert!(capped.len() <= 2);
-        // Short text passes through untouched.
-        let (same, truncated) = cap_effect("short", 256);
-        assert!(!truncated);
-        assert_eq!(same, "short");
     }
 
     struct DeniedRunner;

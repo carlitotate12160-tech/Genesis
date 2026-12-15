@@ -88,6 +88,26 @@ Review a touched module for extraction when:
 Size is an advisory review trigger, not a CI limit or proof of a
 God Object. Existing size alone does not require repository-wide cleanup.
 
+Same-PR extraction rule: when a PR would push a production module past
+roughly 500 non-test lines or add a second responsibility with an
+independent reason to change, perform the behavior-preserving extraction
+in the SAME PR. Deferring extraction ("we'll do it later") requires an
+explicit owner waiver recorded in the PR description; unrecorded deferral
+is treated as scope drift in review. This is what keeps progress
+monotonic instead of back-and-forth.
+
+New-module admission (anti helper-sprawl): a new src module must
+(a) have a domain-specific name (never utils.rs, common.rs, helpers.rs,
+or another catch-all), (b) have at least one real caller in the same
+PR, (c) move its tests with it, and (d) keep dependencies directional (no
+import cycles). Never create a generic manager/helper module "just in
+case"; when two callers share logic, extract that logic under a
+domain-specific name. Every PR description states the one-sentence
+responsibility of each touched module, so the review is mechanical.
+
+Decisions are recorded once (ADR ACCEPTED, owner decisions) and are not
+re-litigated without new evidence.
+
 When a responsibility boundary is clear, perform the smallest cohesive
 extraction needed by the current change:
 - move behavior and its relevant tests together;

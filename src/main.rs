@@ -14,11 +14,10 @@ use std::process::ExitCode;
 
 use genesis::audit::{AuditKind, AuditLog};
 use genesis::connect::{ConnectRunner, ScopeConnector};
+use genesis::effect::{capped_connect_effect, capped_exec_effect};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
-use genesis::reasoner::{
-    RunContext, RunMeta, RunOutcome, cap_effect, compact_effect_text, run_loop,
-};
+use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
 use genesis::redact::{RedactingLlm, redact_secrets};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
@@ -208,37 +207,6 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         eprintln!("{}", stderr_r.trim());
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Structured `exec` effect line for the CLI: newline-compacted and capped at
-/// `cap` bytes, with `truncated=true` kept truthful when capped (ADR-012).
-fn capped_exec_effect(
-    outcome: &genesis::exec::ExecOutcome,
-    stdout_r: &str,
-    stderr_r: &str,
-    cap: usize,
-) -> String {
-    let stdout_c = compact_effect_text(stdout_r);
-    let stderr_c = compact_effect_text(stderr_r);
-    // Reserve the FULL stderr diagnostics plus the longest header before
-    // budgeting stdout, so a huge stdout can never hide a blocker string
-    // (e.g. "Permission denied") from the scorer (CodeRabbit PR #36).
-    // `truncated=false` is the longest flag value.
-    let head_long = format!(
-        "exit={} timed_out={} truncated=false stdout=",
-        outcome.exit_code, outcome.timed_out
-    );
-    let suffix = format!(" stderr={stderr_c}");
-    let budget = cap.saturating_sub(head_long.len() + suffix.len());
-    let (stdout_fit, cut) = cap_effect(&stdout_c, budget);
-    let truncated = outcome.truncated || cut;
-    let full = format!(
-        "exit={} timed_out={} truncated={truncated} stdout={stdout_fit} stderr={stderr_c}",
-        outcome.exit_code, outcome.timed_out
-    );
-    // Safety net: hard cap at `cap` (Scope::load clamps the cap to
-    // MIN_EFFECT_CAP_BYTES, so the metadata fields always fit).
-    cap_effect(&full, cap).0
 }
 
 struct RunCliOpts {
@@ -472,36 +440,20 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     }
     match connector.connect(url, scope.dry_run || dry_run_flag) {
         Ok(outcome) => {
-            // Invariant 6: redact the raw body BEFORE embedding it under the
-            // `body=` prefix; the final pass stays as defense in depth.
+            // Invariant 6: redact the raw headers/body BEFORE embedding them
+            // under the `headers=`/`body=` prefixes; the final pass stays as
+            // defense in depth.
+            let headers_r = redact_secrets(&outcome.headers).text;
             let body_r = redact_secrets(&outcome.body).text;
             // ADR-011 anti-laundering: the scored Effect must not carry the
             // caller-supplied URL (only the allowlist-constrained origin and the
             // observed response); the URL stays in the Action event below.
             // ADR-012: one structured line, newline-compacted and capped at
             // scope.max_output_bytes, carrying the evidence id of the state
-            // entry added before the audit append.
-            let effect_full = format!(
-                "connect origin={} status={} dry_run={} truncated={} body={}",
-                outcome.origin,
-                outcome.status,
-                outcome.dry_run,
-                outcome.truncated,
-                compact_effect_text(&body_r)
-            );
-            let (effect, capped) = cap_effect(&effect_full, scope.max_output_bytes);
-            let effect = if capped {
-                let rebuilt = format!(
-                    "connect origin={} status={} dry_run={} truncated=true body={}",
-                    outcome.origin,
-                    outcome.status,
-                    outcome.dry_run,
-                    compact_effect_text(&body_r)
-                );
-                cap_effect(&rebuilt, scope.max_output_bytes).0
-            } else {
-                effect
-            };
+            // entry added before the audit append. Same format as the reasoner
+            // loop, via `genesis::effect`.
+            let effect =
+                capped_connect_effect(&outcome, &headers_r, &body_r, scope.max_output_bytes);
             let effect = redact_secrets(&effect).text;
             audit.append(AuditKind::Action, &format!("connect_bounded {url}"))?;
             let entry = state.add(Provenance::Observed, &effect)?;
