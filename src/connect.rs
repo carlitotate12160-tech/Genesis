@@ -737,7 +737,10 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
             // terminator (Connection: close).
             return Some(out);
         }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+        // checked_add: a hostile chunk size like FFFFFFFFFFFFFFFF must not
+        // overflow `size + 2` and panic the process (slice index / add overflow).
+        let end = size.checked_add(2)?;
+        if input.len() < end || &input[size..end] != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&input[..size]);
@@ -1005,6 +1008,11 @@ mod tests {
         assert!(!trunc);
         let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npo";
         assert!(parse_response(&u, cut, 4096, false).is_err());
+        // Hostile chunk size at usize::MAX must error, never panic on
+        // `size + 2` overflow / out-of-range slicing.
+        let evil = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
+        assert!(parse_response(&u, evil, 4096, false).is_err());
+        assert!(decode_chunked(b"FFFFFFFFFFFFFFFF\r\npo").is_none());
     }
 
     #[test]
