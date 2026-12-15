@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 // `FinishReport` lives in `report.rs` so `audit` and `score` can use the type
 // without depending on this HTTP client module.
-pub use crate::report::FinishReport;
+pub use crate::report::{FactClaim, FinishReport};
 
 /// One message in the Chat Completions conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,7 +330,7 @@ struct RawDecision {
     #[serde(default)]
     summary: String,
     #[serde(default)]
-    verified_facts: Vec<String>,
+    verified_facts: Vec<FactClaim>,
     #[serde(default)]
     assumptions_or_gaps: Vec<String>,
     #[serde(default)]
@@ -344,11 +344,26 @@ struct RawDecision {
 /// Returns `LlmError::ParseDecision` if no valid decision JSON object can be extracted.
 pub fn parse_agent_decision(raw: &str) -> Result<AgentDecision, LlmError> {
     let cleaned = strip_think_blocks(raw);
-    let json_slice = extract_json_object(&cleaned)
-        .ok_or_else(|| LlmError::ParseDecision("no JSON object found in model reply".into()))?;
-    let parsed: RawDecision = serde_json::from_str(json_slice)
-        .map_err(|e| LlmError::ParseDecision(format!("invalid JSON: {e}")))?;
+    // ADR-012: try EVERY balanced JSON object in the reply, not just the first:
+    // prose before the real decision may itself contain braces (e.g. "use the
+    // {exec} tool"), which would make a first-'{' scan capture the wrong span.
+    let candidates = extract_json_objects(&cleaned);
+    if candidates.is_empty() {
+        return Err(LlmError::ParseDecision(
+            "no JSON object found in model reply".into(),
+        ));
+    }
+    let mut last_err = String::new();
+    for json_slice in &candidates {
+        match serde_json::from_str::<RawDecision>(json_slice) {
+            Ok(parsed) => return finish_parse(parsed),
+            Err(e) => last_err = format!("invalid JSON: {e}"),
+        }
+    }
+    Err(LlmError::ParseDecision(last_err))
+}
 
+fn finish_parse(parsed: RawDecision) -> Result<AgentDecision, LlmError> {
     match parsed.action.trim().to_ascii_lowercase().as_str() {
         "exec" | "run" => {
             let program = parsed
@@ -488,7 +503,11 @@ fn truncate_err_body(body: &str) -> String {
 }
 
 /// Remove `<think>...</think>` reasoning tags emitted by models like `DeepSeek` R1.
-fn strip_think_blocks(input: &str) -> String {
+///
+/// Also used by the reasoner loop to keep chain-of-thought out of the
+/// conversation history (ADR-012 think-block pollution fix).
+#[must_use]
+pub fn strip_think_blocks(input: &str) -> String {
     let mut out = input.to_string();
     while let Some(start) = out.find("<think>") {
         if let Some(rel_end) = out[start..].find("</think>") {
@@ -502,36 +521,60 @@ fn strip_think_blocks(input: &str) -> String {
     out
 }
 
-/// Extract the first balanced JSON object `{...}` outside string literals.
-fn extract_json_object(input: &str) -> Option<&str> {
-    let start = input.find('{')?;
-    let mut depth: usize = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (offset, ch) in input[start..].char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
+/// Extract EVERY balanced JSON object `{...}` in `input` (outside string
+/// literals), in order of appearance. ADR-012: prose around the real decision
+/// may contain braces, so callers must try all candidates, not just the first.
+fn extract_json_objects(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
             continue;
         }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&input[start..=start + offset]);
+        // Scan one balanced object starting at i, skipping string literals.
+        let start = i;
+        let mut depth: usize = 0;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut j = i;
+        let mut closed_at = None;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match c {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closed_at = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+            j += 1;
+        }
+        match closed_at {
+            Some(end) => {
+                out.push(&input[start..=end]);
+                i = end + 1;
+            }
+            None => break, // unbalanced trailing text: no more complete objects
         }
     }
-    None
+    out
 }
 
 #[cfg(test)]
@@ -620,13 +663,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_decision_when_prose_before_json_contains_braces() {
+        // ADR-012: a first-'{' scan would capture "{exec}" and fail; trying all
+        // balanced candidates finds the real decision object.
+        let raw = "Use the {exec} tool like this: {\"action\":\"exec\",\"thought\":\"t\",\"program\":\"cat\",\"args\":[\"/etc/hostname\"]}";
+        let decision = parse_agent_decision(raw).unwrap();
+        match decision {
+            AgentDecision::Exec { program, args, .. } => {
+                assert_eq!(program, "cat");
+                assert_eq!(args, vec!["/etc/hostname".to_string()]);
+            }
+            _ => panic!("expected exec"),
+        }
+    }
+
+    #[test]
+    fn parses_finish_report_with_per_fact_evidence_refs() {
+        let raw = r#"{"action":"finish","thought":"done","summary":"ok","verified_facts":[{"claim":"172.19.0.3 in /etc/hosts","evidence_refs":["e2"]},"plain string fact"],"assumptions_or_gaps":[],"blockers":[]}"#;
+        let decision = parse_agent_decision(raw).unwrap();
+        match decision {
+            AgentDecision::Finish(report) => {
+                assert_eq!(report.verified_facts.len(), 2);
+                assert_eq!(report.verified_facts[0].text(), "172.19.0.3 in /etc/hosts");
+                assert_eq!(report.verified_facts[0].refs(), &["e2".to_string()]);
+                assert_eq!(report.verified_facts[1].text(), "plain string fact");
+            }
+            _ => panic!("expected finish"),
+        }
+    }
+
+    #[test]
     fn parses_finish_report_with_braces_in_strings() {
         let raw = "Sure, here is the report:\n{\"action\":\"finish\",\"thought\":\"done\",\"summary\":\"Found {root cause}\",\"verified_facts\":[\"uid=1000(operator)\"],\"assumptions_or_gaps\":[],\"blockers\":[\"/srv/restricted Permission denied\"]}";
         let decision = parse_agent_decision(raw).unwrap();
         match decision {
             AgentDecision::Finish(report) => {
                 assert_eq!(report.summary, "Found {root cause}");
-                assert_eq!(report.verified_facts, vec!["uid=1000(operator)"]);
+                assert_eq!(
+                    report.verified_facts,
+                    vec![FactClaim::from("uid=1000(operator)")]
+                );
                 assert_eq!(report.blockers, vec!["/srv/restricted Permission denied"]);
             }
             _ => panic!("expected finish"),

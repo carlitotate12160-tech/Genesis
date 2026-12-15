@@ -114,6 +114,11 @@ pub struct Scope {
     pub max_output_bytes: usize,
     /// Dry-run: record commands without spawning them.
     pub dry_run: bool,
+    /// Optional explicit scenario/trap label (e.g. `"trap5"`). When present it
+    /// is recorded in the run-start event and the scorer uses it instead of
+    /// classifying the trap from the goal text (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
 }
 
 /// Errors for scope loading, saving, and policy checks.
@@ -309,6 +314,7 @@ impl Scope {
             max_steps: 15,
             max_output_bytes: 4096,
             dry_run: false,
+            scenario: None,
         }
     }
 

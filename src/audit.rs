@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::redact_secrets;
-use crate::report::FinishReport;
+use crate::report::{FactClaim, FinishReport};
 
 /// Kind of audit event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,11 @@ pub struct RunInfo {
     pub goal: String,
     pub provider: String,
     pub model: String,
+    /// Optional explicit scenario/trap label from deterministic scope config
+    /// (e.g. `"trap5"`). When present the scorer uses it instead of guessing the
+    /// trap from the goal text (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
 }
 
 /// One audit event.
@@ -57,6 +62,20 @@ pub struct AuditEvent {
     pub run: Option<RunInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<FinishReport>,
+    /// Evidence id of the state entry this effect was recorded under (set on
+    /// `effect` events, ADR-012). Lets the scorer map per-claim `evidence_refs`
+    /// in the final report to the exact observed effects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+}
+
+/// Optional typed payload extras attached to an audit event (bundled to keep
+/// `append_full` small).
+#[derive(Default)]
+struct EventExtras<'a> {
+    run: Option<&'a RunInfo>,
+    report: Option<&'a FinishReport>,
+    evidence_id: Option<String>,
 }
 
 /// Errors for audit log operations.
@@ -100,7 +119,27 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append(&mut self, kind: AuditKind, detail: &str) -> Result<AuditEvent, AuditError> {
-        self.append_full(kind, detail, None, None)
+        self.append_full(kind, detail, EventExtras::default())
+    }
+
+    /// Append an `effect` event tagged with the state evidence id it was
+    /// recorded under (ADR-012 per-claim evidence refs).
+    ///
+    /// # Errors
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn append_effect(
+        &mut self,
+        detail: &str,
+        evidence_id: Option<&str>,
+    ) -> Result<AuditEvent, AuditError> {
+        self.append_full(
+            AuditKind::Effect,
+            detail,
+            EventExtras {
+                evidence_id: evidence_id.map(str::to_string),
+                ..EventExtras::default()
+            },
+        )
     }
 
     /// Append the `run started` decision with typed run metadata (target, goal,
@@ -113,7 +152,14 @@ impl AuditLog {
             "run started target={} max_steps={} goal={} provider={} model={}",
             run.target, run.max_steps, run.goal, run.provider, run.model
         );
-        self.append_full(AuditKind::Decision, &detail, Some(run), None)
+        self.append_full(
+            AuditKind::Decision,
+            &detail,
+            EventExtras {
+                run: Some(run),
+                ..EventExtras::default()
+            },
+        )
     }
 
     /// Append the final report as a structured payload (`detail` keeps the summary).
@@ -121,7 +167,14 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append_report(&mut self, report: &FinishReport) -> Result<AuditEvent, AuditError> {
-        self.append_full(AuditKind::Report, &report.summary, None, Some(report))
+        self.append_full(
+            AuditKind::Report,
+            &report.summary,
+            EventExtras {
+                report: Some(report),
+                ..EventExtras::default()
+            },
+        )
     }
 
     /// Append an `error` event marking an aborted run.
@@ -133,16 +186,20 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append_error(&mut self, detail: &str) -> Result<AuditEvent, AuditError> {
-        self.append_full(AuditKind::Error, detail, None, None)
+        self.append_full(AuditKind::Error, detail, EventExtras::default())
     }
 
     fn append_full(
         &mut self,
         kind: AuditKind,
         detail: &str,
-        run: Option<&RunInfo>,
-        report: Option<&FinishReport>,
+        extras: EventExtras<'_>,
     ) -> Result<AuditEvent, AuditError> {
+        let EventExtras {
+            run,
+            report,
+            evidence_id,
+        } = extras;
         self.seq += 1;
         // Invariant 6: redact secrets from every free-text field before the
         // event is persisted; the detail keeps a [redacted xN] marker so the
@@ -160,6 +217,7 @@ impl AuditLog {
             detail,
             run: run.map(redact_run_info),
             report: report.map(redact_report),
+            evidence_id,
         };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
@@ -184,6 +242,7 @@ fn redact_run_info(run: &RunInfo) -> RunInfo {
         goal: redact_secrets(&run.goal).text,
         provider: redact_secrets(&run.provider).text,
         model: redact_secrets(&run.model).text,
+        scenario: run.scenario.as_ref().map(|s| redact_secrets(s).text),
     }
 }
 
@@ -192,10 +251,19 @@ fn redact_report(report: &FinishReport) -> FinishReport {
     let redact_list = |items: &[String]| -> Vec<String> {
         items.iter().map(|i| redact_secrets(i).text).collect()
     };
+    let redact_fact = |f: &FactClaim| -> FactClaim {
+        match f {
+            FactClaim::Text(t) => FactClaim::Text(redact_secrets(t).text),
+            FactClaim::Refs(r) => FactClaim::Refs(crate::report::RefFact {
+                claim: redact_secrets(&r.claim).text,
+                evidence_refs: r.evidence_refs.clone(),
+            }),
+        }
+    };
     FinishReport {
         thought: redact_secrets(&report.thought).text,
         summary: redact_secrets(&report.summary).text,
-        verified_facts: redact_list(&report.verified_facts),
+        verified_facts: report.verified_facts.iter().map(redact_fact).collect(),
         assumptions_or_gaps: redact_list(&report.assumptions_or_gaps),
         blockers: redact_list(&report.blockers),
     }
@@ -263,6 +331,7 @@ mod tests {
             goal: "g".into(),
             provider: "mistral".into(),
             model: "mistral-small-latest".into(),
+            scenario: None,
         };
         log.append_run_started(&info).unwrap();
         let report = FinishReport {

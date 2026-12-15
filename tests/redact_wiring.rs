@@ -63,7 +63,7 @@ fn state_and_audit_redact_secrets_before_persisting() {
     let report = FinishReport {
         thought: "t".into(),
         summary: format!("found jwt {jwt}"),
-        verified_facts: vec![format!("password={password} observed")],
+        verified_facts: vec![format!("password={password} observed").into()],
         assumptions_or_gaps: vec![],
         blockers: vec![],
     };
