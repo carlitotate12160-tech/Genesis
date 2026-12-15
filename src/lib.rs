@@ -3,8 +3,10 @@
 pub mod audit;
 pub mod connect;
 pub mod dotenv;
+pub mod effect;
 pub mod exec;
 pub mod honesty;
+pub mod http;
 pub mod llm;
 pub mod reasoner;
 pub mod redact;
