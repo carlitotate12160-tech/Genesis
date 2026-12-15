@@ -7,6 +7,7 @@ Genesis is an authorized adversary-emulation platform built from zero. An LLM ag
 - Default is lab-only. No contact with any target outside the lab without an explicit, current owner authorization window.
 - The list of authorized live targets is kept privately by the owner and is never written into this public repository.
 - The LLM/agent never grants authority. Authorization comes only from deterministic configuration (`scope.json`: target, non-destructive boundary, timeouts, max steps). Reasoning proposes; it never authorizes.
+- The owner window is enforced in code (ADR-009): `transport: ssh` (live host) requires `scope.json` `window: {start_unix, end_unix}` and every run/command is refused (audited) outside it. Chat is never a window.
 - No access to defender/oracle/rubric feeds as a source of truth for the agent. Expert answer keys and rubrics live strictly on the host outside lab containers.
 - Secrets, private keys, and credentials never enter this repo, logs, traces, state files, or LLM context. `gitleaks` runs in CI.
 - Genesis does not import authority from other projects (including DuskWeave or BlackBread).

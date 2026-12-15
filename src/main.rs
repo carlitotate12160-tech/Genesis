@@ -139,6 +139,15 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         return Err(anyhow::anyhow!("refused: {e}"));
     }
 
+    if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+        audit.append(
+            AuditKind::Refusal,
+            &format!("refused command {program}: {e}"),
+        )?;
+        return Err(anyhow::anyhow!("refused: {e}"));
+    }
+
     let target = scope
         .targets
         .first()
@@ -283,6 +292,11 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
     let mut state = State::open(&opts.dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open(&opts.dir.join("audit.jsonl"))?;
 
+    if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
+        audit.append(AuditKind::Refusal, &format!("refused run start: {e}"))?;
+        return Err(anyhow::anyhow!("refused: {e}"));
+    }
+
     let outcome = match run_loop_guarded(&opts, &scope, &mut state, &mut audit) {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -406,6 +420,13 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     let connector = ScopeConnector { scope: &scope };
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
+    if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
+        audit.append(
+            AuditKind::Refusal,
+            &format!("refused connect_bounded {url}: {e}"),
+        )?;
+        return Err(anyhow::anyhow!("refused: {e}"));
+    }
     match connector.connect(url, scope.dry_run || dry_run_flag) {
         Ok(outcome) => {
             // Invariant 6: redact the raw body BEFORE embedding it under the

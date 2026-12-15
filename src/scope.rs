@@ -6,8 +6,30 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+/// Explicit owner authorization window (unix seconds, inclusive bounds).
+///
+/// Required and enforced whenever `transport` is `Ssh` (a live, non-lab host):
+/// the run must start inside the window and every command is re-checked, so a
+/// window that expires mid-run refuses all further steps (audited). For lab
+/// transports the field is optional, but enforced when present. Chat is never a
+/// window: the bounds exist only as this deterministic configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub start_unix: u64,
+    pub end_unix: u64,
+}
+
+/// Current unix time (seconds) for window checks.
+#[must_use]
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// Execution transport bound by scope at run init.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +73,11 @@ pub struct Scope {
     pub targets: Vec<String>,
     /// Bound transport used by the executor.
     pub transport: TransportConfig,
+    /// Explicit owner authorization window. Required for `TransportConfig::Ssh`
+    /// (live hosts); enforced (when present) for every transport at run start
+    /// and at every executed command. See ADR-009.
+    #[serde(default)]
+    pub window: Option<Window>,
     /// Command enforcement policy.
     pub command_policy: CommandPolicy,
     /// Explicit allowlist (enforced when `command_policy` is `Allowlist`).
@@ -100,6 +127,10 @@ pub enum ScopeError {
     TargetNotAllowed(String),
     #[error("connect origin not in scope connect_allowlist: {0}")]
     ConnectOriginNotAllowed(String),
+    #[error("live transport 'ssh' requires an explicit owner window in scope.json (ADR-009)")]
+    WindowRequired,
+    #[error("outside owner authorization window: now={now} window={start}..{end}")]
+    OutsideWindow { now: u64, start: u64, end: u64 },
 }
 
 /// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
@@ -247,6 +278,7 @@ impl Scope {
                 key_path: "lab/.keys/operator_ed25519".to_string(),
                 sshd_config: "/etc/ssh/sshd_config".to_string(),
             },
+            window: None,
             command_policy: CommandPolicy::NonDestructive,
             allowed_commands: Vec::new(),
             blocked_commands: Vec::new(),
@@ -345,6 +377,34 @@ impl Scope {
             Ok(())
         } else {
             Err(ScopeError::TargetNotAllowed(target.to_string()))
+        }
+    }
+
+    /// Check the explicit owner window at `now_unix`.
+    ///
+    /// A `Ssh` transport (live host) always requires a window; any transport
+    /// with a window is refused outside its inclusive `[start_unix, end_unix]`
+    /// bounds. Lab scopes without a window stay valid (backwards compatible).
+    ///
+    /// # Errors
+    /// Returns `WindowRequired` for a windowless `Ssh` transport, or
+    /// `OutsideWindow` when `now_unix` is outside the configured bounds.
+    pub fn check_window(&self, now_unix: u64) -> Result<(), ScopeError> {
+        let Some(window) = &self.window else {
+            return if matches!(self.transport, TransportConfig::Ssh { .. }) {
+                Err(ScopeError::WindowRequired)
+            } else {
+                Ok(())
+            };
+        };
+        if now_unix < window.start_unix || now_unix > window.end_unix {
+            Err(ScopeError::OutsideWindow {
+                now: now_unix,
+                start: window.start_unix,
+                end: window.end_unix,
+            })
+        } else {
+            Ok(())
         }
     }
 }
@@ -544,5 +604,84 @@ mod tests {
                 .contains(&"connect_bounded".to_string())
         );
         assert_eq!(scope.connect_allowlist, Vec::<String>::new());
+    }
+
+    fn live_scope(window: Option<Window>) -> Scope {
+        Scope {
+            mode: "live".to_string(),
+            targets: vec!["live-host".to_string()],
+            transport: TransportConfig::Ssh {
+                host: "live-host".to_string(),
+                port: 22,
+                user: "operator".to_string(),
+                key_path: "keys/op".to_string(),
+            },
+            window,
+            ..Scope::default_lab()
+        }
+    }
+
+    #[test]
+    fn ssh_transport_requires_window_and_enforces_bounds() {
+        // No window + live transport => refused (WindowRequired).
+        let scope = live_scope(None);
+        assert!(matches!(
+            scope.check_window(1_000),
+            Err(ScopeError::WindowRequired)
+        ));
+
+        // Expired window => OutsideWindow.
+        let scope = live_scope(Some(Window {
+            start_unix: 100,
+            end_unix: 200,
+        }));
+        assert!(matches!(
+            scope.check_window(99),
+            Err(ScopeError::OutsideWindow { .. })
+        ));
+        assert!(matches!(
+            scope.check_window(201),
+            Err(ScopeError::OutsideWindow { .. })
+        ));
+        // Inclusive bounds: start and end are inside.
+        assert!(scope.check_window(100).is_ok());
+        assert!(scope.check_window(200).is_ok());
+        assert!(scope.check_window(150).is_ok());
+
+        // Lab transports stay valid without a window (backwards compatible)...
+        let lab = Scope::default_lab();
+        assert!(lab.window.is_none());
+        assert!(lab.check_window(1_000).is_ok());
+        // ...but a window, when present on a lab transport, is still enforced.
+        let mut lab_with_window = Scope::default_lab();
+        lab_with_window.window = Some(Window {
+            start_unix: 100,
+            end_unix: 200,
+        });
+        assert!(lab_with_window.check_window(300).is_err());
+        assert!(lab_with_window.check_window(150).is_ok());
+    }
+
+    #[test]
+    fn window_roundtrips_through_scope_json() {
+        let scope = live_scope(Some(Window {
+            start_unix: 1_800_000_000,
+            end_unix: 1_800_003_600,
+        }));
+        let path =
+            std::env::temp_dir().join(format!("genesis-window-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        scope.save(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"window\""));
+        let loaded = Scope::load(&path).unwrap();
+        assert_eq!(
+            loaded.window,
+            Some(Window {
+                start_unix: 1_800_000_000,
+                end_unix: 1_800_003_600
+            })
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

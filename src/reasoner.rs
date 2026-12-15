@@ -282,7 +282,11 @@ fn handle_exec_step(
         &format!("step={step} thought={thought} cmd={display}"),
     )?;
 
-    if let Err(err) = ctx.scope.check_command(program, args) {
+    if let Err(err) = ctx
+        .scope
+        .check_command(program, args)
+        .and_then(|()| ctx.scope.check_window(crate::scope::now_unix()))
+    {
         let msg = format!("refused step={step} cmd='{display}': {err}");
         ctx.audit.append(AuditKind::Refusal, &msg)?;
         if ctx.verbose {
