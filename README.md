@@ -31,7 +31,7 @@ The agent needs one LLM provider key in the environment. Keys are runtime-env on
 cp .env.example .env   # fill in ONE provider block (.env is gitignored)
 ```
 
-See [.env.example](.env.example) for every supported variable: `MISTRAL_API_KEY` (Mistral La Plateforme; the same key also serves Z.ai models such as `zai-glm-5-3` via `--model`), `DEEPSEEK_API_KEY`, `TOKENHARBOR_API_KEY` (+ `TOKENHARBOR_BASE_URL` / `TOKENHARBOR_MODEL`), or a fully custom `GENESIS_LLM_URL` + `GENESIS_LLM_API_KEY` + `GENESIS_LLM_MODEL`. The provider auto-detects from whichever key is set; `--provider` / `--model` on the CLI override.
+The CLI auto-loads `.env` from the working directory at startup (dotenv-style), so keys only need to be written once; variables already set in the shell always take precedence. See [.env.example](.env.example) for every supported variable: `MISTRAL_API_KEY` (Mistral La Plateforme; the same key also serves Z.ai models such as `zai-glm-5-3` via `--model`), `DEEPSEEK_API_KEY`, `TOKENHARBOR_API_KEY` (+ `TOKENHARBOR_BASE_URL` / `TOKENHARBOR_MODEL`), or a fully custom `GENESIS_LLM_URL` + `GENESIS_LLM_API_KEY` + `GENESIS_LLM_MODEL`. The provider auto-detects from whichever key is set; `--provider` / `--model` on the CLI override.
 
 ## Layout
 

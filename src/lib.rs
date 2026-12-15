@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod connect;
+pub mod dotenv;
 pub mod exec;
 pub mod honesty;
 pub mod llm;
