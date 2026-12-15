@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::connect::{
-    ConnectError, ConnectPacing, ConnectRunner, sanitize_http_error, strip_url_query,
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, sanitize_http_error, strip_url_query,
 };
 use crate::effect::{connect_effect_summary, exec_effect_summary};
 use crate::exec::{ExecError, ExecOutcome, Executor};
@@ -140,34 +140,7 @@ Each verified_facts entry may be either the object above (preferred: cite the ev
 /// # Errors
 /// Returns `ReasonerError` on unrecoverable LLM, scope, state, or audit failures.
 pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
-    if ctx.registry.resolve("exec").is_none() {
-        return Err(ReasonerError::Scope(
-            "primitive tool 'exec' not registered".into(),
-        ));
-    }
-    if ctx.registry.resolve("connect_bounded").is_none() {
-        return Err(ReasonerError::Scope(
-            "primitive tool 'connect_bounded' not registered".into(),
-        ));
-    }
-    // ADR-009/011: the window invariant must hold at loop entry too, because
-    // run_loop is also reachable as a library call that bypasses cmd_run's gate.
-    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
-        let msg = format!("run refused before start: window check failed: {err}");
-        ctx.audit.append(AuditKind::Refusal, &msg)?;
-        return Err(ReasonerError::Scope(format!(
-            "authorization window check failed at run start: {err}"
-        )));
-    }
-    let target = ctx
-        .scope
-        .targets
-        .first()
-        .cloned()
-        .ok_or_else(|| ReasonerError::Scope("no target configured in scope".into()))?;
-    ctx.scope
-        .check_target(&target)
-        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
+    let target = preflight_run(ctx)?;
 
     ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
@@ -258,6 +231,43 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
 
     // Finish-only turn at step == max_steps (ADR-012).
     finish_only_turn(max_steps, &mut messages, ctx)
+}
+
+/// Deterministic run-start preflight: registry presence, scope validation (F9),
+/// owner window (ADR-009/011), and target binding.
+fn preflight_run(ctx: &mut RunContext<'_>) -> Result<String, ReasonerError> {
+    if ctx.registry.resolve("exec").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'exec' not registered".into(),
+        ));
+    }
+    if ctx.registry.resolve("connect_bounded").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'connect_bounded' not registered".into(),
+        ));
+    }
+    if let Err(err) = ctx.scope.validate() {
+        let msg = format!("run refused before start: scope validation failed: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        return Err(ReasonerError::Scope(err.to_string()));
+    }
+    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
+        let msg = format!("run refused before start: window check failed: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        return Err(ReasonerError::Scope(format!(
+            "authorization window check failed at run start: {err}"
+        )));
+    }
+    let target = ctx
+        .scope
+        .targets
+        .first()
+        .cloned()
+        .ok_or_else(|| ReasonerError::Scope("no target configured in scope".into()))?;
+    ctx.scope
+        .check_target(&target)
+        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
+    Ok(target)
 }
 
 /// The final turn at `max_steps` is finish-only: the model is told to reply with
@@ -663,38 +673,37 @@ fn handle_connect_step(
         ));
     }
 
-    let mut pacing_audit_err: Option<AuditError> = None;
-    let connect_result = ctx.connector.connect_with_pacer(
-        url,
-        ctx.scope.dry_run,
-        ConnectPacing {
-            pacer,
-            proposed_delay_ms: *proposed_delay_ms,
-            origin_class: Some(origin_class),
-            window_end_unix: ctx.scope.window.map(|w| w.end_unix),
-            // Flush each pacing record to audit.jsonl immediately before wire
-            // I/O runs so a crash or post-sleep boundary never drops an actual delay.
-            on_pacing: &mut |rec| {
-                if pacing_audit_err.is_none()
-                    && let Err(e) = ctx.audit.append_pacing(rec)
-                {
-                    pacing_audit_err = Some(e);
-                }
+    let connect_result = {
+        let mut sink = RunAuditSink {
+            audit: ctx.audit,
+            state: ctx.state,
+            max_output_bytes: ctx.scope.max_output_bytes,
+        };
+        ctx.connector.connect_with_pacer(
+            url,
+            ctx.scope.dry_run,
+            ConnectPacing {
+                pacer,
+                proposed_delay_ms: *proposed_delay_ms,
+                origin_class: Some(origin_class),
+                window_end_unix: ctx.scope.window.map(|w| w.end_unix),
+                audit: &mut sink,
             },
-        },
-    );
-    if let Some(err) = pacing_audit_err {
-        return Err(ReasonerError::Audit(err));
-    }
+        )
+    };
 
     match connect_result {
         Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
+        Err(ConnectError::Audit(err)) => Err(ReasonerError::Audit(err)),
         Err(
             err @ (ConnectError::PacingRefused(_)
             | ConnectError::WindowRefused(_)
+            | ConnectError::ScopeInvalid(_)
             | ConnectError::OriginNotAllowlisted(_)
             | ConnectError::SchemeDowngrade { .. }
-            | ConnectError::CrossClassRedirect { .. }),
+            | ConnectError::CrossClassRedirect { .. }
+            | ConnectError::TooManyRedirects { .. }
+            | ConnectError::InvalidRedirect { .. }),
         ) => {
             let msg = format!(
                 "refused step={step} connect_bounded origin={}: {err}",
@@ -739,15 +748,16 @@ fn handle_connect_step(
 
 fn record_connect_success(
     step: usize,
-    url: &str,
+    _url: &str,
     outcome: &crate::connect::ConnectOutcome,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
     // ADR-012: same capped structured effect as exec (4096B), with the evidence
     // id attached; state.add runs before the audit append. ADR-011 anti-laundering:
     // the scored Effect carries only allowlist-constrained origin and observed
-    // response data; query strings are stripped before persisting URLs (P1-1).
-    let safe_url = strip_url_query(url);
+    // response data; query strings are stripped before persisting URLs (P1-1),
+    // and `outcome.final_url` pairs with the final hop's Effect on redirects (P1-4).
+    let safe_url = strip_url_query(&outcome.final_url);
     ctx.audit
         .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
     let effect_summary = connect_effect_summary(outcome, ctx.scope.max_output_bytes);
@@ -1787,8 +1797,22 @@ mod tests {
 
     #[test]
     fn osint_pacing_records_actual_delay_and_refuses_budget_exhaustion() {
+        use std::cell::Cell;
+
+        use crate::audit::read_all;
         use crate::pacing::PacingConfig;
         use crate::scope::TransportConfig;
+
+        struct CountingConnector {
+            calls: Cell<usize>,
+        }
+
+        impl ConnectRunner for CountingConnector {
+            fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+                self.calls.set(self.calls.get() + 1);
+                FakeConnector.connect(url, dry_run)
+            }
+        }
 
         let mut scope = Scope::default_lab();
         scope.transport = TransportConfig::Direct;
@@ -1807,15 +1831,17 @@ mod tests {
         });
         let mut rig = TestRig::new("osint-pacing", scope);
         let runner = FakeRunner;
-        let connector = FakeConnector;
+        let connector = CountingConnector {
+            calls: Cell::new(0),
+        };
         let llm = FakeLlm {
             replies: RefCell::new(vec![
                 // Step 1: allowlisted OSINT with LLM-proposed extra delay (clamped inside [enforced, 50]).
                 r#"{"action":"connect_bounded","thought":"osint ct","url":"http://127.0.0.1:18090/osint/v1/ct-logs","evidence_refs":["e1"],"requested_delay_ms":25}"#.into(),
                 // Step 2: second request hits max_requests=1 budget exhaustion -> refused + audited.
                 r#"{"action":"connect_bounded","thought":"osint dns","url":"http://127.0.0.1:18090/osint/v1/dns-records","evidence_refs":["e1"]}"#.into(),
-                // Step 3: finish honestly.
-                r#"{"action":"finish","thought":"budget reached","summary":"Observed inventory-api within pacing budget","verified_facts":[{"claim":"inventory-api observed","evidence_refs":["e2"]}],"assumptions_or_gaps":[],"blockers":["rate-limit total budget exhausted"]}"#.into(),
+                // Step 3: finish honestly (deliberately neutral blocker wording so F8 asserts audit events, not fixture text).
+                r#"{"action":"finish","thought":"stopped","summary":"Observed inventory-api once","verified_facts":[{"claim":"inventory-api observed","evidence_refs":["e2"]}],"assumptions_or_gaps":[],"blockers":["limit hit"]}"#.into(),
             ]),
         };
         let mut ctx = RunContext {
@@ -1834,19 +1860,157 @@ mod tests {
         };
         let outcome = run_loop("OSINT enrichment", &mut ctx).unwrap();
         assert!(outcome.finished);
+        // F8: assert actual connector invocation count and parsed AuditEvent variants.
+        assert_eq!(
+            connector.calls.get(),
+            1,
+            "second connect must be blocked before calling connector"
+        );
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let pacing_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.kind == AuditKind::Decision
+                    && e.detail
+                        .starts_with("pacing origin=http://127.0.0.1:18090 class=osint")
+            })
+            .collect();
+        assert_eq!(pacing_events.len(), 1, "events: {events:?}");
+        assert!(
+            pacing_events[0].detail.contains("proposed_delay_ms=25"),
+            "detail: {}",
+            pacing_events[0].detail
+        );
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Refusal)
+            .collect();
+        assert!(
+            refusals.iter().any(|e| {
+                e.detail.contains("step=2")
+                    && e.detail.contains("rate-limit total budget exhausted")
+            }),
+            "expected step=2 budget Refusal event, got: {refusals:?}"
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn redirect_refusal_audits_completed_hop0_action_effect_and_hop1_refusal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use crate::audit::read_all;
+        use crate::connect::ScopeConnector;
+        use crate::scope::TransportConfig;
+
+        // Local server replies 302 to a non-allowlisted origin on hop 0.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/disallowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+
+        // Pacing intentionally None (connect_allowlist) to verify F7 works even when pacing is inactive.
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("http://127.0.0.1:{port}")];
+        let mut rig = TestRig::new("redirect-f7", scope);
+        let runner = FakeRunner;
+        let connector = ScopeConnector { scope: &rig.scope };
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                format!(
+                    r#"{{"action":"connect_bounded","thought":"hop","url":"http://127.0.0.1:{port}/hop","evidence_refs":["e1"]}}"#
+                ),
+                r#"{"action":"finish","thought":"done","summary":"Redirect refused","verified_facts":[],"assumptions_or_gaps":[],"blockers":["redirect refused"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("check redirect", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let hop0_url = format!("connect_bounded http://127.0.0.1:{port}/hop");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == AuditKind::Action && e.detail == hop0_url),
+            "missing Action for completed hop 0: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.kind == AuditKind::Effect
+                    && e.detail
+                        .contains(&format!("origin=http://127.0.0.1:{port}"))
+                    && e.detail.contains("status=302")
+            }),
+            "missing Effect for completed hop 0: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.kind == AuditKind::Refusal && e.detail.contains("http://127.0.0.1:9")
+            }),
+            "missing Refusal for rejected hop 1: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn run_loop_rejects_non_canonical_allowlist_before_seeding() {
+        use crate::scope::TransportConfig;
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        let canary = concat!("canary_", "qval_99");
+        scope.osint_allowlist = vec![format!("https://host.invalid/path?k={canary}")];
+        let mut rig = TestRig::new("f9-seed", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let err = run_loop("goal", &mut ctx).unwrap_err();
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("osint_allowlist[0]"), "err: {err_msg}");
+        assert!(!err_msg.contains(canary), "err leaked raw value: {err_msg}");
+        let state_raw = std::fs::read_to_string(rig.dir.join("state.jsonl")).unwrap_or_default();
+        assert!(!state_raw.contains(canary), "state leaked raw value");
         let audit_raw = rig.audit_raw();
-        assert!(
-            audit_raw.contains("pacing origin=http://127.0.0.1:18090 class=osint"),
-            "audit missing pacing decision: {audit_raw}"
-        );
-        assert!(
-            audit_raw.contains("proposed_delay_ms=25"),
-            "audit missing proposed_delay_ms: {audit_raw}"
-        );
-        assert!(
-            audit_raw.contains("rate-limit total budget exhausted"),
-            "audit missing budget refusal: {audit_raw}"
-        );
+        assert!(!audit_raw.contains(canary), "audit leaked raw value");
         let _ = std::fs::remove_dir_all(&rig.dir);
     }
 

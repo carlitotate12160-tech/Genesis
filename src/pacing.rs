@@ -382,6 +382,23 @@ impl Pacer {
         }
     }
 
+    /// Authoritative configuration bound to this pacer.
+    #[must_use]
+    pub const fn config(&self) -> &PacingConfig {
+        &self.config
+    }
+
+    /// Snapshot consumed counts and backoff state so a pacer can be rebuilt
+    /// under an authoritative `scope.pacing` config without losing history (F3).
+    #[must_use]
+    pub fn snapshot_counts(&self) -> PriorPacingCounts {
+        PriorPacingCounts {
+            total: self.total_used,
+            per_origin: self.per_origin.clone(),
+            consecutive_backoffs: self.consecutive_backoffs,
+        }
+    }
+
     /// Total non-dry-run requests committed so far.
     #[must_use]
     pub const fn total_used(&self) -> u32 {
@@ -484,10 +501,10 @@ impl Pacer {
             .max(req.proposed_delay_ms.unwrap_or(0))
             .min(self.config.max_delay_ms);
 
-        // Window and circadian projection safety: never sleep past the owner
-        // authorization window or into circadian off-hours under Refuse policy.
+        // Window and circadian projection safety: never admit past the owner
+        // authorization window (even for 0ms delay) or sleep into off-hours.
         let actual_delay_ms = if req.dry_run { 0 } else { planned_delay_ms };
-        if !req.dry_run && actual_delay_ms > 0 {
+        if !req.dry_run {
             let delay_secs = actual_delay_ms.div_ceil(1000);
             let wake_unix = req.now_unix.saturating_add(delay_secs);
             if let Some(end_unix) = req.window_end_unix
@@ -499,7 +516,8 @@ impl Pacer {
                     window_end_unix: end_unix,
                 });
             }
-            if let Some(cal) = &self.config.circadian
+            if actual_delay_ms > 0
+                && let Some(cal) = &self.config.circadian
                 && cal.off_hours_policy == OffHoursPolicy::Refuse
             {
                 let _ = cal.evaluate(wake_unix)?;

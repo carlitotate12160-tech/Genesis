@@ -9,11 +9,15 @@
 //!   genesis connect <run-dir> [--dry-run] <url>
 //!   genesis score <run-dir | runs-parent>
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use genesis::audit::{AuditError, AuditKind, AuditLog, read_all as read_audit_all};
-use genesis::connect::{ConnectPacing, ConnectRunner, ScopeConnector, strip_url_query};
+use genesis::connect::{
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, ScopeConnector, strip_url_query,
+};
 use genesis::effect::{capped_connect_effect, capped_exec_effect};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
@@ -430,6 +434,18 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     scope.check_target(&target)?;
 
     let connector = ScopeConnector { scope: &scope };
+    // F6: serialize concurrent CLI `genesis connect` processes sharing one run
+    // dir via an OS-managed exclusive file lock (`File::try_lock`, Rust std)
+    // across reconstruct_prior_pacing -> admission -> audit append -> I/O.
+    let _pacing_lock = if let Some(cfg) = &scope.pacing {
+        Some(acquire_pacing_lock(
+            &dir,
+            scope.max_timeout_secs,
+            cfg.max_delay_ms,
+        )?)
+    } else {
+        None
+    };
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
     if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
@@ -443,30 +459,24 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
         )),
         None => None,
     };
-    let mut pacing_audit_err: Option<AuditError> = None;
-    let result = connector.connect_with_pacer(
-        url,
-        scope.dry_run || dry_run_flag,
-        ConnectPacing {
-            pacer: pacer.as_mut(),
-            proposed_delay_ms: None,
-            origin_class: None,
-            window_end_unix: scope.window.map(|w| w.end_unix),
-            // Flush each pacing record to audit.jsonl immediately before wire
-            // I/O runs so a crash or concurrent call cannot lose committed budget.
-            on_pacing: &mut |rec| {
-                if pacing_audit_err.is_none()
-                    && let Err(e) = audit.append_pacing(rec)
-                {
-                    pacing_audit_err = Some(e);
-                }
+    let result = {
+        let mut sink = RunAuditSink {
+            audit: &mut audit,
+            state: &mut state,
+            max_output_bytes: scope.max_output_bytes,
+        };
+        connector.connect_with_pacer(
+            url,
+            scope.dry_run || dry_run_flag,
+            ConnectPacing {
+                pacer: pacer.as_mut(),
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: scope.window.map(|w| w.end_unix),
+                audit: &mut sink,
             },
-        },
-    );
-    if let Some(err) = pacing_audit_err {
-        return Err(err.into());
-    }
-    let safe_url = strip_url_query(url);
+        )
+    };
     match result {
         Ok(outcome) => {
             // Invariant 6: redact the raw headers/body BEFORE embedding them
@@ -476,20 +486,24 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
             let body_r = redact_secrets(&outcome.body).text;
             // ADR-011 anti-laundering: the scored Effect must not carry the
             // caller-supplied URL (only the allowlist-constrained origin and the
-            // observed response); the query-stripped URL stays in Action below.
-            // ADR-012: one structured line, newline-compacted and capped at
-            // scope.max_output_bytes, carrying the evidence id of the state
-            // entry added before the audit append. Same format as the reasoner
-            // loop, via `genesis::effect`.
+            // observed response); the query-stripped final hop URL stays in Action
+            // below (P1-4). ADR-012: one structured line, newline-compacted and
+            // capped at scope.max_output_bytes, carrying the evidence id of the
+            // state entry added before the audit append.
+            let safe_final_url = strip_url_query(&outcome.final_url);
             let effect =
                 capped_connect_effect(&outcome, &headers_r, &body_r, scope.max_output_bytes);
             let effect = redact_secrets(&effect).text;
-            audit.append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+            audit.append(
+                AuditKind::Action,
+                &format!("connect_bounded {safe_final_url}"),
+            )?;
             let entry = state.add(Provenance::Observed, &effect)?;
             audit.append_effect(&effect, Some(&entry.id))?;
             println!("{effect}");
             Ok(ExitCode::SUCCESS)
         }
+        Err(ConnectError::Audit(err)) => Err(err.into()),
         Err(err) => {
             let safe_err = redact_secrets(&err.to_string()).text;
             audit.append(
@@ -497,6 +511,58 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
                 &format!("refused connect_bounded: {safe_err}"),
             )?;
             Err(anyhow::anyhow!("refused: {safe_err}"))
+        }
+    }
+}
+
+/// Exclusive OS-managed RAII file lock guard for concurrent CLI pacing
+/// serialization (F6, P1-1 adversarial fix).
+///
+/// Backed by `std::fs::File::try_lock` (`flock` on Unix / `LockFileEx` on
+/// Windows): automatically released by the OS kernel on process exit or crash,
+/// eliminating unlink TOCTOU races, PID-reuse hazards, and non-Linux `/proc`
+/// assumptions without adding dependencies.
+struct PacingLock {
+    file: File,
+}
+
+impl Drop for PacingLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_pacing_lock(
+    dir: &Path,
+    timeout_secs: u64,
+    max_delay_ms: u64,
+) -> anyhow::Result<PacingLock> {
+    let lock_path = dir.join(".pacing.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let max_delay_secs = max_delay_ms.div_ceil(1000);
+    let wait_secs = timeout_secs
+        .saturating_mul(2)
+        .saturating_add(max_delay_secs)
+        .clamp(15, 120);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(PacingLock { file }),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "timed out waiting for pacing lock in {}",
+                        dir.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
 }

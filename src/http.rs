@@ -63,9 +63,9 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, HttpError> {
     } else if lower.starts_with("http://") {
         "http"
     } else {
-        return Err(HttpError::InvalidUrl(format!(
-            "only http:// and https:// urls are accepted: {trimmed}"
-        )));
+        return Err(HttpError::InvalidUrl(
+            "only http:// and https:// urls are accepted".into(),
+        ));
     };
     let after_scheme = &trimmed[scheme.len() + 3..];
     let (authority, path) = match after_scheme.find('/') {
@@ -90,7 +90,7 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, HttpError> {
         Some((h, p)) => {
             let port: u16 = p
                 .parse()
-                .map_err(|_| HttpError::InvalidUrl(format!("invalid port: {p}")))?;
+                .map_err(|_| HttpError::InvalidUrl("invalid port".into()))?;
             (h, port)
         }
         None => (authority, default_port),
@@ -100,7 +100,7 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, HttpError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
     {
-        return Err(HttpError::InvalidUrl(format!("invalid host: {host_raw}")));
+        return Err(HttpError::InvalidUrl("invalid host".into()));
     }
     let host = host_raw.to_ascii_lowercase();
     let origin = format!("{scheme}://{host}:{port}");
@@ -182,7 +182,7 @@ pub fn parse_response(
 ) -> Result<(u16, String, String, String, bool), HttpError> {
     let Some(pos) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(HttpError::BadResponse(
-            url.raw.clone(),
+            url.origin.clone(),
             "no header/body separator".into(),
         ));
     };
@@ -195,7 +195,10 @@ pub fn parse_response(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| {
-            HttpError::BadResponse(url.raw.clone(), format!("bad status line: {status_line}"))
+            // F1: never copy attacker-controlled raw response text into the
+            // error diagnostic (may contain unredacted query credentials or
+            // fabricated tokens); emit a fixed diagnostic with sanitized origin.
+            HttpError::BadResponse(url.origin.clone(), "invalid status line".to_string())
         })?;
     let headers_raw = lines.collect::<Vec<_>>().join("\r\n");
 
@@ -208,7 +211,7 @@ pub fn parse_response(
     let chunked: Option<Vec<u8>> = if te.contains("chunked") {
         Some(decode_chunked(body_raw).ok_or_else(|| {
             HttpError::BadResponse(
-                url.raw.clone(),
+                url.origin.clone(),
                 "incomplete chunked body (stream ended mid-chunk)".into(),
             )
         })?)
@@ -220,7 +223,7 @@ pub fn parse_response(
     } else if let Some(cl) = cl {
         if body_raw.len() < cl {
             return Err(HttpError::BadResponse(
-                url.raw.clone(),
+                url.origin.clone(),
                 format!(
                     "incomplete body: {} of {cl} content-length bytes before EOF",
                     body_raw.len()
@@ -437,5 +440,19 @@ mod tests {
         let evil = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
         assert!(parse_response(&u, evil, 4096, false).is_err());
         assert!(decode_chunked(b"FFFFFFFFFFFFFFFF\r\npo").is_none());
+    }
+
+    #[test]
+    fn bad_status_line_never_echoes_raw_response_text() {
+        // F1: a hostile server echoing a URL with query parameters in a malformed
+        // status line must never leak into the HttpError diagnostic.
+        let canary = concat!("qval_", "canary_f1");
+        let u = parse_http_url("http://127.0.0.1:18090/probe").unwrap();
+        let raw = format!("HTTP/1.1 ERR https://host.invalid/x?q={canary}\r\n\r\n");
+        let err = parse_response(&u, raw.as_bytes(), 4096, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid status line"), "msg: {msg}");
+        assert!(!msg.contains(canary), "leaked raw status line: {msg}");
+        assert!(!msg.contains("host.invalid"), "leaked raw host: {msg}");
     }
 }

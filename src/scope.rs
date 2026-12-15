@@ -167,6 +167,8 @@ pub enum ScopeError {
     TargetNotAllowed(String),
     #[error("connect origin not in scope connect_allowlist or osint_allowlist: {0}")]
     ConnectOriginNotAllowed(String),
+    #[error("invalid canonical origin in scope.{field}[{index}] (expected scheme://host:port)")]
+    InvalidAllowlistEntry { field: &'static str, index: usize },
     #[error("invalid pacing configuration: {0}")]
     InvalidPacing(#[from] PacingError),
     #[error("live transport 'ssh' requires an explicit owner window in scope.json (ADR-009)")]
@@ -360,10 +362,26 @@ impl Scope {
         // A cap too small for the effect metadata would cut the `truncated=`
         // field out of the structured effect; clamp to the minimum viable cap.
         scope.max_output_bytes = scope.max_output_bytes.max(MIN_EFFECT_CAP_BYTES);
-        if let Some(pacing) = &scope.pacing {
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    /// Validate deterministic scope invariants for both file-loaded and
+    /// programmatically constructed `Scope` values (F9).
+    ///
+    /// Rejects non-canonical allowlist entries (paths, queries, userinfo,
+    /// missing ports, uppercase hosts) without echoing raw entry values in the
+    /// error message, and validates pacing bounds when present.
+    ///
+    /// # Errors
+    /// Returns `InvalidAllowlistEntry` or `InvalidPacing`.
+    pub fn validate(&self) -> Result<(), ScopeError> {
+        validate_origin_list("connect_allowlist", &self.connect_allowlist)?;
+        validate_origin_list("osint_allowlist", &self.osint_allowlist)?;
+        if let Some(pacing) = &self.pacing {
             pacing.validate()?;
         }
-        Ok(scope)
+        Ok(())
     }
 
     /// Persist scope to a JSON file.
@@ -505,6 +523,21 @@ impl Scope {
 
 fn default_high_impact_tools() -> Vec<String> {
     vec!["connect_bounded".to_string()]
+}
+
+fn validate_origin_list(field: &'static str, origins: &[String]) -> Result<(), ScopeError> {
+    for (index, entry) in origins.iter().enumerate() {
+        let is_canonical = crate::http::parse_http_url(entry).is_ok_and(|parsed| {
+            parsed.origin == *entry
+                && parsed.path == "/"
+                && parsed.port > 0
+                && parsed.host.chars().any(|c| c.is_ascii_alphanumeric())
+        });
+        if !is_canonical {
+            return Err(ScopeError::InvalidAllowlistEntry { field, index });
+        }
+    }
+    Ok(())
 }
 
 fn validate_program_name(command: &str) -> Result<&str, ScopeError> {
@@ -884,6 +917,48 @@ mod tests {
         std::fs::write(&path, raw).unwrap();
         let err = Scope::load(&path).unwrap_err();
         assert!(matches!(err, ScopeError::InvalidPacing(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_load_rejects_non_canonical_allowlist_entries_without_echoing_value() {
+        // F9: non-canonical entries (path/query/missing port/uppercase) must be
+        // rejected with field name + index only, never echoing the raw value.
+        let dir = std::env::temp_dir().join(format!("genesis-f9-allowlist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scope.json");
+        let canary = concat!("qval_", "canary_f9");
+
+        let bad_osint = format!(
+            r#"{{"mode":"lab","targets":["genesis-osint-sim"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false,"osint_allowlist":["http://127.0.0.1:18090","https://host.invalid/path?q={canary}"]}}"#
+        );
+        std::fs::write(&path, bad_osint).unwrap();
+        let err = Scope::load(&path).unwrap_err();
+        assert!(matches!(
+            err,
+            ScopeError::InvalidAllowlistEntry {
+                field: "osint_allowlist",
+                index: 1
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("osint_allowlist[1]"), "msg: {msg}");
+        assert!(!msg.contains(canary), "error leaked raw entry: {msg}");
+        assert!(!msg.contains("host.invalid"), "error leaked host: {msg}");
+
+        // Missing explicit port on connect_allowlist is also non-canonical.
+        let bad_conn = r#"{"mode":"lab","targets":["genesis-dmz"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false,"connect_allowlist":["https://edge.invalid"]}"#;
+        std::fs::write(&path, bad_conn).unwrap();
+        let err2 = Scope::load(&path).unwrap_err();
+        assert!(matches!(
+            err2,
+            ScopeError::InvalidAllowlistEntry {
+                field: "connect_allowlist",
+                index: 0
+            }
+        ));
+        assert!(!err2.to_string().contains("edge.invalid"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

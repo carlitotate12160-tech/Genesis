@@ -785,3 +785,156 @@ fn adversarial_query_strip_and_corrupt_audit_fail_closed() {
     let _ = std::fs::remove_dir_all(&dir_seg);
     let _ = std::fs::remove_dir_all(&dir_bad);
 }
+
+#[test]
+fn f6_concurrent_cli_processes_respect_budget_and_clean_lockfile() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_bg.load(Ordering::SeqCst) {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let _ = conn.set_nonblocking(false);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+                let _ = conn.shutdown(std::net::Shutdown::Write);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/osint/v1/ct-logs");
+    let dir = fresh_dir("f6-concurrent");
+    write_osint_scope(
+        &dir,
+        &[&origin],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 20,
+            "max_delay_ms": 40,
+            "seed": 17
+        })),
+        None,
+    );
+
+    // Spawn 3 concurrent CLI processes sharing the exact same run dir (budget=1).
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let child = Command::new(bin())
+            .args(["connect", dir.to_str().unwrap(), &url])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    let mut successes = 0usize;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            successes += 1;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent CLI process may succeed"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "server must receive at most max_requests=1 dispatches"
+    );
+    // Lock must be cleanly released after all processes exit (try_lock succeeds).
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(".pacing.lock"))
+        .unwrap();
+    assert!(
+        lock_file.try_lock().is_ok(),
+        "pacing lock must be released after completion"
+    );
+    let _ = lock_file.unlock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f6_stale_lockfile_from_crash_does_not_block() {
+    let dir_stale = fresh_dir("f6-stale");
+    write_osint_scope(
+        &dir_stale,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 0,
+            "max_delay_ms": 5,
+            "seed": 3
+        })),
+        None,
+    );
+    std::fs::write(dir_stale.join(".pacing.lock"), "999999\n").unwrap();
+    let stale_out = run_connect(&dir_stale, "http://127.0.0.1:18090/osint/v1/ct-logs", true);
+    assert!(
+        stale_out.status.success(),
+        "stale lock file must not block: {}",
+        String::from_utf8_lossy(&stale_out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir_stale);
+}
+
+#[test]
+fn f7_cli_redirect_refusal_audits_hop0_action_effect_and_hop1_refusal() {
+    let port = one_shot_server(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let origin = format!("http://127.0.0.1:{port}");
+    let dir = fresh_dir("f7-cli-redirect");
+    write_direct_scope(&dir, &[&origin]);
+    let out = run_connect(&dir, &format!("{origin}/hop"), false);
+    assert!(!out.status.success());
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Action
+                && e.detail == format!("connect_bounded {origin}/hop")
+        }),
+        "CLI audit missing Action for hop 0: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Effect
+                && e.detail.contains(&format!("origin={origin}"))
+                && e.detail.contains("status=302")
+        }),
+        "CLI audit missing Effect for hop 0: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Refusal && e.detail.contains("http://127.0.0.1:9")
+        }),
+        "CLI audit missing Refusal for hop 1: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
