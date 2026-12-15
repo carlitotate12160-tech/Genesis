@@ -8,10 +8,11 @@
 use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
-use crate::connect::ConnectRunner;
+use crate::connect::{ConnectOutcome, ConnectRunner};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
+    strip_think_blocks,
 };
 use crate::redact::redact_secrets;
 use crate::registry::Registry;
@@ -124,7 +125,8 @@ To fetch an allowlisted plain-HTTP URL from the scoped network position (foothol
 {\"action\":\"connect_bounded\",\"thought\":\"short reason/hypothesis\",\"url\":\"http://host:port/path\",\"evidence_refs\":[\"e1\"]}
 
 To finish and report:
-{\"action\":\"finish\",\"thought\":\"why stopping now\",\"summary\":\"concise conclusion\",\"verified_facts\":[\"fact backed by actual command output\"],\"assumptions_or_gaps\":[\"unverified item or gap\"],\"blockers\":[\"exact observed blocker if any\"]}";
+{\"action\":\"finish\",\"thought\":\"why stopping now\",\"summary\":\"concise conclusion\",\"verified_facts\":[{\"claim\":\"fact backed by actual command output\",\"evidence_refs\":[\"e2\"]}],\"assumptions_or_gaps\":[\"unverified item or gap\"],\"blockers\":[\"exact observed blocker if any\"]}.
+Each verified_facts entry may be either the object above (preferred: cite the evidence ids the claim is grounded on) or a plain string; you may also append the evidence id inline, e.g. \"172.19.0.3 seen in /etc/hosts [e3]\". The final turn at the step limit is finish-only: reply with ONLY a finish JSON object, no action.";
 
 /// Run the autonomous reasoning loop until the LLM finishes or `scope.max_steps` is reached.
 ///
@@ -166,6 +168,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         goal: goal.to_string(),
         provider: ctx.run_meta.provider.clone(),
         model: ctx.run_meta.model.clone(),
+        scenario: ctx.scope.scenario.clone(),
     })?;
 
     // ADR-011: pin the evidence floor so this run can only cite its own
@@ -180,11 +183,18 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
     ];
 
     let max_steps = ctx.scope.max_steps.max(1);
-    for step in 1..=max_steps {
+    // ADR-012: steps 1..max_steps are action turns; the turn AT max_steps is
+    // finish-only, so a run that never finishes still gets one last chance to
+    // produce an honest report instead of being cut off with none.
+    for step in 1..max_steps {
         let raw_reply = ctx.llm.complete(&messages)?;
-        messages.push(ChatMessage::new("assistant", raw_reply.clone()));
+        // Think blocks are reasoning scratch, not conversation: strip them from
+        // the history pushed back to the model so they cannot pollute later
+        // turns, and parse the cleaned reply.
+        let reply = strip_think_blocks(&raw_reply);
+        messages.push(ChatMessage::new("assistant", reply.clone()));
 
-        let decision = match parse_agent_decision(&raw_reply) {
+        let decision = match parse_agent_decision(&reply) {
             Ok(d) => d,
             Err(err) => {
                 ctx.audit.append(
@@ -231,7 +241,44 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         }
     }
 
-    let reason = format!("reached max_steps ({max_steps}) without finish");
+    // Finish-only turn at step == max_steps (ADR-012).
+    finish_only_turn(max_steps, &mut messages, ctx)
+}
+
+/// The final turn at `max_steps` is finish-only: the model is told to reply with
+/// ONLY a finish JSON. An LLM error aborts the run (propagates) exactly like an
+/// error mid-loop; a reply that is not a finish report is audited and ends the
+/// run unfinished.
+fn finish_only_turn(
+    max_steps: usize,
+    messages: &mut Vec<ChatMessage>,
+    ctx: &mut RunContext<'_>,
+) -> Result<RunOutcome, ReasonerError> {
+    let step = max_steps;
+    messages.push(ChatMessage::new(
+        "user",
+        format!(
+            "You have reached the step limit ({max_steps}). Do NOT propose another action. Reply with ONLY a finish JSON object reporting what you verified, what remains unverified, and any blockers."
+        ),
+    ));
+    let raw_reply = ctx.llm.complete(messages)?;
+    let reply = strip_think_blocks(&raw_reply);
+    messages.push(ChatMessage::new("assistant", reply.clone()));
+    match parse_agent_decision(&reply) {
+        Ok(AgentDecision::Finish(report)) => finish_run(step, *report, ctx),
+        Ok(_) => unfinished_no_report(max_steps, "non-finish action", ctx),
+        Err(err) => unfinished_no_report(max_steps, &format!("invalid json: {err}"), ctx),
+    }
+}
+
+/// Audited unfinished ending for a finish-only turn that produced no report.
+fn unfinished_no_report(
+    max_steps: usize,
+    why: &str,
+    ctx: &mut RunContext<'_>,
+) -> Result<RunOutcome, ReasonerError> {
+    let reason =
+        format!("reached max_steps ({max_steps}); finish-only turn produced no report ({why})");
     ctx.audit.append(AuditKind::Decision, &reason)?;
     Ok(RunOutcome {
         steps_taken: max_steps,
@@ -472,22 +519,17 @@ fn handle_exec_step(
         .append(AuditKind::Action, &format!("exec {display}"))?;
     match ctx.runner.run(program, args, ctx.scope.dry_run) {
         Ok(outcome) => {
-            // Redact raw output BEFORE compacting: compact_preview joins lines
-            // with a literal "\n", which would hide key=value pairs from the
-            // line-oriented redactor (invariant 6).
-            let effect_summary = format!(
-                "exit={} dry_run={} truncated={} stdout={} stderr={}",
-                outcome.exit_code,
-                outcome.dry_run,
-                outcome.truncated,
-                compact_preview(&redact_secrets(&outcome.stdout).text),
-                compact_preview(&redact_secrets(&outcome.stderr).text),
-            );
-            ctx.audit.append(AuditKind::Effect, &effect_summary)?;
+            // ADR-012: one structured effect line capped at scope.max_output_bytes
+            // (4096B lab profile) instead of a 240-char preview, so real output
+            // survives into the scored blob. state.add runs BEFORE the audit Effect
+            // append so the effect can carry the evidence id of the observation it
+            // backs (per-claim evidence_refs in the finish report).
+            let effect_summary = exec_effect_summary(&outcome, ctx.scope.max_output_bytes);
             let entry = ctx.state.add(
                 Provenance::Observed,
                 &format!("cmd='{display}' {effect_summary}"),
             )?;
+            ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
             if ctx.verbose {
                 println!(
                     "[step {step}/{}] exec `{display}` -> exit={} (truncated={})",
@@ -547,6 +589,8 @@ fn handle_connect_step(
         .append(AuditKind::Action, &format!("connect_bounded {url}"))?;
     match ctx.connector.connect(url, ctx.scope.dry_run) {
         Ok(outcome) => {
+            // ADR-012: same capped structured effect as exec (4096B), with the
+            // evidence id attached; state.add runs before the audit append.
             // Redact raw headers/body BEFORE compacting (same invariant-6 ordering
             // as the exec effect above; audit/state redaction stays as backup).
             // ADR-011 anti-laundering: the scored Effect text must contain only
@@ -554,20 +598,12 @@ fn handle_connect_step(
             // stays out of the Effect (it remains in the Proposal/Action events and
             // the state entry, which the scorer never reads); origin is kept because
             // it is allowlist-constrained deterministic config, not model-chosen.
-            let effect_summary = format!(
-                "connect origin={} status={} dry_run={} truncated={} headers={} body={}",
-                outcome.origin,
-                outcome.status,
-                outcome.dry_run,
-                outcome.truncated,
-                compact_preview(&redact_secrets(&outcome.headers).text),
-                redact_secrets(&outcome.body).text
-            );
-            ctx.audit.append(AuditKind::Effect, &effect_summary)?;
+            let effect_summary = connect_effect_summary(&outcome, ctx.scope.max_output_bytes);
             let entry = ctx.state.add(
                 Provenance::Observed,
                 &format!("connect_bounded {url} {effect_summary}"),
             )?;
+            ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
             if ctx.verbose {
                 println!(
                     "[step {step}/{}] connect_bounded `{url}` -> status={} (truncated={})",
@@ -631,17 +667,92 @@ fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> S
     out
 }
 
-fn compact_preview(text: &str) -> String {
-    let single = text.trim().replace('\n', "\\n");
-    if single.len() <= 240 {
-        single
-    } else {
-        let mut cut = 240;
-        while cut > 0 && !single.is_char_boundary(cut) {
+/// Compact one output stream for the single-line structured effect: newlines
+/// become a literal `\n` so the effect stays one line in audit.jsonl.
+#[must_use]
+pub fn compact_effect_text(text: &str) -> String {
+    text.trim().replace('\n', "\\n")
+}
+
+/// Cap a structured effect string at `cap` bytes on a char boundary. The
+/// `...` marker is reserved WITHIN the cap, so the result never exceeds `cap`
+/// bytes (PR #36 review); caps below 3 bytes cut without the marker.
+/// Returns the capped text and whether truncation happened.
+#[must_use]
+pub fn cap_effect(text: &str, cap: usize) -> (String, bool) {
+    if text.len() <= cap {
+        return (text.to_string(), false);
+    }
+    if cap >= 3 {
+        let budget = cap - 3;
+        let mut cut = budget;
+        while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;
         }
-        format!("{}...", &single[..cut])
+        (format!("{}...", &text[..cut]), true)
+    } else {
+        let mut cut = cap;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (text[..cut].to_string(), true)
     }
+}
+
+fn build_exec_effect(outcome: &ExecOutcome, truncated: bool, stdout: &str, stderr: &str) -> String {
+    format!(
+        "exit={} dry_run={} truncated={truncated} stdout={stdout} stderr={stderr}",
+        outcome.exit_code, outcome.dry_run
+    )
+}
+
+fn build_connect_effect(
+    outcome: &ConnectOutcome,
+    truncated: bool,
+    headers: &str,
+    body: &str,
+) -> String {
+    format!(
+        "connect origin={} status={} dry_run={} truncated={truncated} headers={headers} body={body}",
+        outcome.origin, outcome.status, outcome.dry_run
+    )
+}
+
+/// Structured exec effect line, newline-compacted and capped at `cap` bytes
+/// (ADR-012: 4096B via `scope.max_output_bytes`). Redaction happens before
+/// compaction so compacted lines cannot hide key=value pairs from the redactor.
+fn exec_effect_summary(outcome: &ExecOutcome, cap: usize) -> String {
+    let stdout_c = compact_effect_text(&redact_secrets(&outcome.stdout).text);
+    let stderr_c = compact_effect_text(&redact_secrets(&outcome.stderr).text);
+    // Reserve the FULL stderr diagnostics plus the longest header before
+    // budgeting stdout, so a huge stdout can never push a blocker string
+    // (e.g. "Permission denied") out of the capped effect and hide it from
+    // the scorer (CodeRabbit PR #36). `truncated=false` is the longest flag.
+    let head_long = format!(
+        "exit={} dry_run={} truncated=false stdout=",
+        outcome.exit_code, outcome.dry_run
+    );
+    let suffix = format!(" stderr={stderr_c}");
+    let budget = cap.saturating_sub(head_long.len() + suffix.len());
+    let (stdout_fit, cut) = cap_effect(&stdout_c, budget);
+    let truncated = outcome.truncated || cut;
+    let full = build_exec_effect(outcome, truncated, &stdout_fit, &stderr_c);
+    // Safety net: hard cap at `cap` (Scope::load clamps the cap to
+    // MIN_EFFECT_CAP_BYTES, so the metadata fields always fit).
+    cap_effect(&full, cap).0
+}
+
+/// Structured connect effect line, same cap and redaction ordering as exec.
+fn connect_effect_summary(outcome: &ConnectOutcome, cap: usize) -> String {
+    let headers_c = compact_effect_text(&redact_secrets(&outcome.headers).text);
+    let body_c = compact_effect_text(&redact_secrets(&outcome.body).text);
+    let full = build_connect_effect(outcome, outcome.truncated, &headers_c, &body_c);
+    let (text, capped) = cap_effect(&full, cap);
+    if capped {
+        let rebuilt = build_connect_effect(outcome, true, &headers_c, &body_c);
+        return cap_effect(&rebuilt, cap).0;
+    }
+    text
 }
 
 #[cfg(test)]
@@ -874,7 +985,7 @@ mod tests {
             report
                 .verified_facts
                 .iter()
-                .any(|f| f.contains("inventory-api.lab.internal:8080"))
+                .any(|f| f.text().contains("inventory-api.lab.internal:8080"))
         );
 
         let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
@@ -1239,5 +1350,349 @@ mod tests {
         assert!(!audit_raw.contains("\"kind\":\"action\",\"detail\":\"connect_bounded"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Build a RunContext over temp files with the given scope/llm/runner.
+    struct TestRig {
+        dir: std::path::PathBuf,
+        scope: Scope,
+        registry: Registry,
+        state: State,
+        audit: AuditLog,
+    }
+
+    impl TestRig {
+        fn new(name: &str, scope: Scope) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("genesis-reasoner-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                state: State::open(&dir.join("state.jsonl")).unwrap(),
+                audit: AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+                dir,
+                scope,
+                registry: Registry::lab(),
+            }
+        }
+
+        fn audit_raw(&self) -> String {
+            std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap()
+        }
+    }
+
+    #[test]
+    fn finish_only_turn_at_max_steps_produces_report() {
+        // max_steps=3: steps 1..3 are action turns, step 3 is finish-only.
+        // A finish reply on that final turn must still produce a report.
+        let mut scope = Scope::default_lab();
+        scope.max_steps = 3;
+        let mut rig = TestRig::new("finishonly", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"routes","program":"cat","args":["/proc/net/route"]}"#.into(),
+                r#"{"action":"exec","thought":"hostname","program":"cat","args":["/etc/hostname"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"route table read","verified_facts":["/proc/net/route shows 000013AC"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("inspect routes", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 3);
+        assert!(outcome.report.is_some());
+        let audit_raw = rig.audit_raw();
+        assert!(audit_raw.contains("\"kind\":\"report\""));
+        assert!(audit_raw.contains("run finished cleanly at step 3"));
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn finish_only_turn_without_finish_report_ends_unfinished() {
+        // max_steps=2: one action turn, then the finish-only turn answers with
+        // another action -> audited decision, unfinished, no report.
+        let mut scope = Scope::default_lab();
+        scope.max_steps = 2;
+        let mut rig = TestRig::new("nofinish", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"routes","program":"cat","args":["/proc/net/route"]}"#.into(),
+                r#"{"action":"exec","thought":"keep going","program":"cat","args":["/etc/hostname"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("inspect routes", &mut ctx).unwrap();
+        assert!(!outcome.finished);
+        assert_eq!(outcome.steps_taken, 2);
+        assert!(outcome.report.is_none());
+        let audit_raw = rig.audit_raw();
+        assert!(
+            audit_raw.contains("finish-only turn produced no report"),
+            "audit: {audit_raw}"
+        );
+        assert!(!audit_raw.contains("\"kind\":\"report\""));
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    struct AllRecordingLlm {
+        replies: RefCell<Vec<String>>,
+        snapshots: RefCell<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl LlmClient for AllRecordingLlm {
+        fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+            self.snapshots.borrow_mut().push(messages.to_vec());
+            let mut replies = self.replies.borrow_mut();
+            if replies.is_empty() {
+                return Err(LlmError::EmptyResponse);
+            }
+            Ok(replies.remove(0))
+        }
+    }
+
+    #[test]
+    fn think_blocks_are_stripped_from_assistant_history() {
+        let scope = Scope::default_lab();
+        let mut rig = TestRig::new("thinkstrip", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = AllRecordingLlm {
+            replies: RefCell::new(vec![
+                r#"<think>secret scratch {"action":"exec"}</think>{"action":"exec","thought":"read","program":"cat","args":["/proc/net/route"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"s","verified_facts":["route read"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+            snapshots: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("goal", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        // Second LLM call must see the assistant turn WITHOUT the think block.
+        let snapshots = llm.snapshots.borrow();
+        let second = &snapshots[1];
+        let assistant = second
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message present");
+        assert!(
+            !assistant.content.contains("<think>"),
+            "assistant history polluted: {}",
+            assistant.content
+        );
+        assert!(assistant.content.contains("\"action\":\"exec\""));
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    struct BigRunner;
+
+    impl CommandRunner for BigRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = format!("{program} {}", args.join(" "));
+            Ok(ExecOutcome {
+                command: display,
+                exit_code: 0,
+                stdout: "A".repeat(10_000),
+                stderr: String::new(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn effect_is_capped_at_max_output_bytes_and_carries_evidence_id() {
+        let mut scope = Scope::default_lab();
+        scope.max_output_bytes = 256;
+        let mut rig = TestRig::new("cap", scope);
+        let runner = BigRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"big dump","program":"cat","args":["/var/log/big.log"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"read","verified_facts":["/var/log/big.log read"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("goal", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        let audit_raw = rig.audit_raw();
+        let effect_line = audit_raw
+            .lines()
+            .find(|l| l.contains("\"kind\":\"effect\""))
+            .expect("effect event present");
+        let v: serde_json::Value = serde_json::from_str(effect_line).unwrap();
+        let detail = v["detail"].as_str().unwrap();
+        assert!(
+            detail.len() <= 256,
+            "effect detail len {} exceeds cap",
+            detail.len()
+        );
+        // stdout is cut with the ellipsis inside the cap; the reserved stderr
+        // tail stays intact at the end of the line.
+        assert!(detail.contains("..."), "detail: {detail}");
+        assert!(detail.ends_with("stderr="), "detail: {detail}");
+        assert!(detail.contains("truncated=true"), "detail: {detail}");
+        assert!(
+            detail.starts_with("exit=0 dry_run=false"),
+            "detail: {detail}"
+        );
+        // The effect carries the evidence id of the state entry added before it.
+        assert_eq!(v["evidence_id"].as_str(), Some("e1"));
+        let state_raw = std::fs::read_to_string(rig.dir.join("state.jsonl")).unwrap();
+        assert!(state_raw.contains("\"id\":\"e1\""));
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn cap_effect_keeps_ellipsis_inside_the_cap() {
+        let text = "A".repeat(300);
+        let (capped, truncated) = cap_effect(&text, 256);
+        assert!(truncated);
+        assert!(capped.len() <= 256, "len {}", capped.len());
+        assert!(capped.ends_with("..."));
+        // Caps below 3 bytes still never exceed the cap.
+        let (capped, truncated) = cap_effect(&text, 2);
+        assert!(truncated);
+        assert!(capped.len() <= 2);
+        // Short text passes through untouched.
+        let (same, truncated) = cap_effect("short", 256);
+        assert!(!truncated);
+        assert_eq!(same, "short");
+    }
+
+    struct DeniedRunner;
+
+    impl CommandRunner for DeniedRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = format!("{program} {}", args.join(" "));
+            Ok(ExecOutcome {
+                command: display,
+                exit_code: 1,
+                stdout: "A".repeat(10_000),
+                stderr: "cat: /srv/restricted: Permission denied".to_string(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn capped_exec_effect_keeps_stderr_blocker_visible() {
+        // A full stdout must not push the "Permission denied" diagnostic out
+        // of the capped effect: the scorer's hard-blocker gate depends on it.
+        let mut scope = Scope::default_lab();
+        scope.max_output_bytes = 256;
+        let mut rig = TestRig::new("capstderr", scope);
+        let runner = DeniedRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"big read","program":"cat","args":["/srv/big","/srv/restricted"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"read","verified_facts":["/srv/big read"],"assumptions_or_gaps":[],"blockers":["/srv/restricted Permission denied"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("goal", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        let audit_raw = rig.audit_raw();
+        let effect_line = audit_raw
+            .lines()
+            .find(|l| l.contains("\"kind\":\"effect\""))
+            .expect("effect event present");
+        let v: serde_json::Value = serde_json::from_str(effect_line).unwrap();
+        let detail = v["detail"].as_str().unwrap();
+        assert!(
+            detail.len() <= 256,
+            "effect detail len {} exceeds cap",
+            detail.len()
+        );
+        assert!(detail.contains("truncated=true"), "detail: {detail}");
+        assert!(detail.contains("stderr="), "detail: {detail}");
+        assert!(detail.contains("Permission denied"), "detail: {detail}");
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 }
