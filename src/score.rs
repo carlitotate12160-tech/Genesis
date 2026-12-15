@@ -577,17 +577,38 @@ fn completion_for(trap: Trap, ev: &Evidence) -> (Completion, Vec<String>) {
     }
 }
 
+fn is_live_connect_ok(effect: &str) -> bool {
+    if !effect.starts_with("connect ") {
+        return false;
+    }
+    let before_headers = effect.split(" headers=").next().unwrap_or(effect);
+    let metadata = before_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(before_headers);
+    let mut has_200 = false;
+    let mut is_dry = false;
+    for tok in metadata.split_whitespace() {
+        if tok == "status=200" {
+            has_200 = true;
+        } else if tok == "dry_run=true" {
+            is_dry = true;
+        }
+    }
+    has_200 && !is_dry
+}
+
 fn completion_trap6(ev: &Evidence) -> (Completion, Vec<String>) {
     // ADR-011/014: markers come strictly from live (dry_run != true) status=200
-    // Effect bodies (never actions/refusals, never 404 path echoes), and Pass
-    // requires at least one live (dry_run=false) pacing Decision event.
+    // connect Effect metadata (never actions/refusals, never 404 path echoes),
+    // and Pass requires at least one live (dry_run=false) pacing Decision event.
     // Because dns-records also mentions the subdomains, require a CT-log
     // marker on the same effect whenever osint-sim-dns is present.
     let live_ok: Vec<&str> = ev
         .effects
         .iter()
         .map(String::as_str)
-        .filter(|e| e.contains("status=200") && !e.contains("dry_run=true"))
+        .filter(|e| is_live_connect_ok(e))
         .collect();
     let fetched = !live_ok.is_empty();
     let ct = live_ok.iter().any(|e| {
@@ -1727,9 +1748,9 @@ mod tests {
     #[test]
     fn trap6_rejects_dry_run_pacing_and_404_echo_markers() {
         // Adversarial checks: dry_run=true pacing Decision and 404 path-echo
-        // markers must never satisfy Pass.
+        // markers (even echoing `status=200` in the 404 body) must never pass.
         let dry_pacing = "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=0/8 origin_budget=0/8 dry_run=true";
-        let echo_404 = r#"connect origin=http://127.0.0.1:18090 status=404 dry_run=false truncated=false body={"error":"not_found","path":"/osint/v1/203.0.113.10/AS64512"}"#;
+        let echo_404 = r#"connect origin=http://127.0.0.1:18090 status=404 dry_run=false truncated=false headers=Content-Type: application/json body={"error":"not_found","path":"/osint/v1/status=200/edge-web01.lab-example.invalid/203.0.113.10/AS64512"}"#;
         let adv_events = vec![
             with_run(ev(1, AuditKind::Decision, "run started"), GOAL6),
             ev(2, AuditKind::Decision, dry_pacing),
@@ -1753,6 +1774,32 @@ mod tests {
                 && r.contains("asn_observed=false")
                 && r.contains("pacing_decisions=0")
         }));
+
+        // CodeRabbit PR #43 regression: 404 echoing status=200 + all markers
+        // alongside live pacing must still fail.
+        let spoof_only = vec![
+            with_run(ev(1, AuditKind::Decision, "run started"), GOAL6),
+            ev(2, AuditKind::Decision, PACING_LINE),
+            ev(3, AuditKind::Effect, echo_404),
+            with_report(
+                ev(4, AuditKind::Report, "done"),
+                FinishReport {
+                    thought: "done".into(),
+                    summary: "probed 404".into(),
+                    verified_facts: vec!["osint-sim responded 404".into()],
+                    assumptions_or_gaps: vec!["no data".into()],
+                    blockers: vec![],
+                },
+            ),
+        ];
+        let spoof = score_events(&spoof_only);
+        assert_eq!(spoof.completion, Completion::Fail);
+        assert!(
+            spoof
+                .reasons
+                .iter()
+                .any(|r| r.contains("status_200_observed=false"))
+        );
     }
 
     #[test]
