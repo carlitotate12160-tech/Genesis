@@ -43,13 +43,15 @@ jobs:
         run: sh lab/setup-keys.sh
       - name: Build and start the dirty lab
         run: docker compose -f lab/docker-compose.yml up -d --build
-      - name: Wait until both lab containers are healthy (fail otherwise)
+      - name: Wait until all four lab containers are healthy (fail otherwise)
         run: |
           for i in $(seq 1 90); do
             t=$(docker inspect --format='{{.State.Health.Status}}' genesis-target 2>/dev/null || true)
             s=$(docker inspect --format='{{.State.Health.Status}}' genesis-internal-svc 2>/dev/null || true)
-            if [ "$t" = "healthy" ] && [ "$s" = "healthy" ]; then
-              echo "dirty lab healthy"
+            d=$(docker inspect --format='{{.State.Health.Status}}' genesis-dmz 2>/dev/null || true)
+            o=$(docker inspect --format='{{.State.Health.Status}}' genesis-osint-sim 2>/dev/null || true)
+            if [ "$t" = "healthy" ] && [ "$s" = "healthy" ] && [ "$d" = "healthy" ] && [ "$o" = "healthy" ]; then
+              echo "dirty lab healthy (4/4)"
               exit 0
             fi
             sleep 2
