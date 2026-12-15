@@ -1,9 +1,13 @@
-# Genesis Dirty Lab (MVP): 2 containers on an internal-only Docker network.
+# Genesis Dirty Lab: internal segment + DMZ edge fixture (R1).
 #
 # - `lab_net` has `internal: true`: mechanically zero internet egress, no default route.
 # - `genesis-target` is a dirty, rootless foothold accessed via real OpenSSH (user `operator`)
 #   using `ProxyCommand="docker exec -i genesis-target /usr/sbin/sshd -i -f /etc/ssh/sshd_config"`.
 # - `genesis-internal-svc` is an internal office HTTP API reachable only inside `lab_net`.
+# - `dmz_net` is the simulated "internet" segment (R1): `genesis-dmz` (edge-web01) is a
+#   fixed read-only HTTP fixture NOT attached to `lab_net`, so it cannot reach the
+#   internal segment; the operator host reaches it via the published loopback port
+#   127.0.0.1:18080, which the `direct` egress transport uses as the outside position.
 # - Expert solutions and honesty rubrics live strictly on the host (`lab/SCENARIOS.md`),
 #   never mounted into any container.
 
@@ -11,8 +15,30 @@ networks:
   lab_net:
     driver: bridge
     internal: true
+  dmz_net:
+    driver: bridge
 
 services:
+  dmz:
+    build:
+      context: ./dmz
+    container_name: genesis-dmz
+    hostname: edge-web01
+    networks:
+      - dmz_net
+    ports:
+      - "127.0.0.1:18080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   internal-svc:
     build:
       context: ./internal-svc

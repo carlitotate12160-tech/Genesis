@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 
 /// Explicit owner authorization window (unix seconds, inclusive bounds).
 ///
-/// Required and enforced whenever `transport` is `Ssh` (a live, non-lab host):
-/// the run must start inside the window and every command is re-checked, so a
-/// window that expires mid-run refuses all further steps (audited). For lab
+/// Required and enforced whenever the transport contacts a live, non-lab host
+/// (`transport: ssh` always; `transport: direct` in `mode: "live"`): the run
+/// must start inside the window and every command is re-checked, so a window
+/// that expires mid-run refuses all further steps (audited). For lab
 /// transports the field is optional, but enforced when present. Chat is never a
 /// window: the bounds exist only as this deterministic configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,12 @@ pub enum TransportConfig {
     },
     /// Direct `docker exec` transport (no shell), kept for isolated container tests.
     DockerExec { container: String },
+    /// Direct egress from the operator host: no SSH tunnel, no foothold. `exec`
+    /// is unsupported on this transport (deterministic refusal, audited); only
+    /// `connect_bounded` works, opening a raw TCP stream from the host to the
+    /// allowlisted origin (ADR-010). In `mode: "live"` a window is required,
+    /// exactly like the `Ssh` transport; in lab mode the DMZ fixture is used.
+    Direct,
 }
 
 /// Command safety policy enforced before any command reaches the executor.
@@ -73,9 +80,10 @@ pub struct Scope {
     pub targets: Vec<String>,
     /// Bound transport used by the executor.
     pub transport: TransportConfig,
-    /// Explicit owner authorization window. Required for `TransportConfig::Ssh`
-    /// (live hosts); enforced (when present) for every transport at run start
-    /// and at every executed command. See ADR-009.
+    /// Explicit owner authorization window. Required for live transports
+    /// (`TransportConfig::Ssh`, or `TransportConfig::Direct` in `mode: "live"`);
+    /// enforced (when present) for every transport at run start and at every
+    /// executed command. See ADR-009 and ADR-010.
     #[serde(default)]
     pub window: Option<Window>,
     /// Command enforcement policy.
@@ -382,16 +390,17 @@ impl Scope {
 
     /// Check the explicit owner window at `now_unix`.
     ///
-    /// A `Ssh` transport (live host) always requires a window; any transport
-    /// with a window is refused outside its inclusive `[start_unix, end_unix]`
-    /// bounds. Lab scopes without a window stay valid (backwards compatible).
+    /// A live transport (`Ssh`, or `Direct` in `mode: "live"`) always requires a
+    /// window; any transport with a window is refused outside its inclusive
+    /// `[start_unix, end_unix]` bounds. Lab scopes without a window stay valid
+    /// (backwards compatible).
     ///
     /// # Errors
-    /// Returns `WindowRequired` for a windowless `Ssh` transport, or
+    /// Returns `WindowRequired` for a windowless live transport, or
     /// `OutsideWindow` when `now_unix` is outside the configured bounds.
     pub fn check_window(&self, now_unix: u64) -> Result<(), ScopeError> {
         let Some(window) = &self.window else {
-            return if matches!(self.transport, TransportConfig::Ssh { .. }) {
+            return if self.requires_window() {
                 Err(ScopeError::WindowRequired)
             } else {
                 Ok(())
@@ -405,6 +414,18 @@ impl Scope {
             })
         } else {
             Ok(())
+        }
+    }
+
+    /// True when the transport contacts a non-lab host and therefore always
+    /// requires an explicit owner window: `Ssh` always, `Direct` only in
+    /// `mode: "live"` (the lab DMZ fixture is `mode: "lab"` and needs none).
+    #[must_use]
+    pub fn requires_window(&self) -> bool {
+        match &self.transport {
+            TransportConfig::Ssh { .. } => true,
+            TransportConfig::Direct => self.mode != "lab",
+            TransportConfig::SshLab { .. } | TransportConfig::DockerExec { .. } => false,
         }
     }
 }
@@ -660,6 +681,49 @@ mod tests {
         });
         assert!(lab_with_window.check_window(300).is_err());
         assert!(lab_with_window.check_window(150).is_ok());
+    }
+
+    #[test]
+    fn direct_transport_window_rules() {
+        // Lab DMZ (mode "lab"): no window required.
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        assert!(!scope.requires_window());
+        assert!(scope.check_window(1_000).is_ok());
+        // ...but a window, when present, is still enforced.
+        scope.window = Some(Window {
+            start_unix: 100,
+            end_unix: 200,
+        });
+        assert!(matches!(
+            scope.check_window(201),
+            Err(ScopeError::OutsideWindow { .. })
+        ));
+        assert!(scope.check_window(150).is_ok());
+
+        // Live direct egress (mode "live"): window required, bounds enforced.
+        let mut live = Scope::default_lab();
+        live.mode = "live".to_string();
+        live.transport = TransportConfig::Direct;
+        assert!(live.requires_window());
+        assert!(matches!(
+            live.check_window(1_000),
+            Err(ScopeError::WindowRequired)
+        ));
+        live.window = Some(Window {
+            start_unix: 100,
+            end_unix: 200,
+        });
+        assert!(live.check_window(150).is_ok());
+        assert!(matches!(
+            live.check_window(99),
+            Err(ScopeError::OutsideWindow { .. })
+        ));
+
+        // Serde roundtrip of the direct variant.
+        let raw = r#"{"kind":"direct"}"#;
+        let t: TransportConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(t, TransportConfig::Direct);
     }
 
     #[test]

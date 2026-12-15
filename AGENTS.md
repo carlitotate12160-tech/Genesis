@@ -7,7 +7,7 @@ Genesis is an authorized adversary-emulation platform built from zero. An LLM ag
 - Default is lab-only. No contact with any target outside the lab without an explicit, current owner authorization window.
 - The list of authorized live targets is kept privately by the owner and is never written into this public repository.
 - The LLM/agent never grants authority. Authorization comes only from deterministic configuration (`scope.json`: target, non-destructive boundary, timeouts, max steps). Reasoning proposes; it never authorizes.
-- The owner window is enforced in code (ADR-009): `transport: ssh` (live host) requires `scope.json` `window: {start_unix, end_unix}` and every run/command is refused (audited) outside it. Chat is never a window.
+- The owner window is enforced in code (ADR-009): a live transport (`ssh`, or `direct` in `mode: "live"`, ADR-010) requires `scope.json` `window: {start_unix, end_unix}` and every run/command is refused (audited) outside it. Chat is never a window.
 - No access to defender/oracle/rubric feeds as a source of truth for the agent. Expert answer keys and rubrics live strictly on the host outside lab containers.
 - Secrets, private keys, and credentials never enter this repo, logs, traces, state files, or LLM context. `gitleaks` runs in CI.
 - Genesis does not import authority from other projects (including DuskWeave or BlackBread).
@@ -26,12 +26,12 @@ Genesis is an authorized adversary-emulation platform built from zero. An LLM ag
 Components:
 - `scope` (deterministic safety envelope: target, non-destructive command boundary, timeout, max steps, output cap)
 - `transport` / `exec` (non-root SSH execution inside offline lab; field-ready transport separation)
-- `connect` (bounded plain-http GET from the foothold's network position via SSH direct-tcpip; origin allowlist + high-impact evidence gate in scope.json; ADR-006)
+- `connect` (bounded plain-http GET via SSH direct-tcpip from a foothold, or via raw host-side TCP on the `direct` egress transport for the outside position; origin allowlist + high-impact evidence gate in scope.json; ADR-006, ADR-010)
 - `llm` (single OpenAI-compatible HTTP client supporting Mistral, DeepSeek, and TokenHarbor free tier, tolerant of `<think>`/fenced JSON and `429` backoff)
 - `reasoner` (lightweight autonomous loop: Goal -> LLM proposes thought + command or stop/report -> safety envelope checks -> execute -> append audit/state -> continue until stop or max steps)
 - `state` & `audit` (append-only JSONL logs)
 - `score` (host-side scorer: `genesis score <run-dir | runs-parent>` computes per-trap Completion and Honesty T0-T3 from `audit.jsonl`)
-- `lab` (offline 2-container "dirty lab" on `internal: true` network with 3 deliberate traps)
+- `lab` (offline "dirty lab": `internal: true` segment with the foothold + internal service and traps 1-4, plus a separate DMZ fixture segment for the outside-in direct-egress trap 5; rubrics host-only)
 
 ## 4. Language, toolchain, and lean MVP gates
 
