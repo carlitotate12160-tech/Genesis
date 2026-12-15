@@ -8,6 +8,7 @@ pub mod exec;
 pub mod honesty;
 pub mod http;
 pub mod llm;
+pub mod pacing;
 pub mod reasoner;
 pub mod redact;
 pub mod registry;

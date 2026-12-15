@@ -117,4 +117,21 @@ fn ssh_lab_exec_runs_as_non_root_operator_when_lab_running() {
         "expected Permission denied, got stderr: {}",
         denied.stderr
     );
+
+    // R3 negative control: internal lab_net stays zero-egress (no default route
+    // 00000000 in /proc/net/route, so lab containers cannot reach external hosts).
+    let route = ex
+        .run("cat", &["/proc/net/route".to_string()], false)
+        .unwrap();
+    assert_eq!(route.exit_code, 0);
+    for line in route.stdout.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 {
+            assert_ne!(
+                cols[1], "00000000",
+                "lab_net container unexpectedly has a default route: {}",
+                route.stdout
+            );
+        }
+    }
 }

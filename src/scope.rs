@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pacing::{OriginClass, PacingConfig, PacingError};
+
 /// Explicit owner authorization window (unix seconds, inclusive bounds).
 ///
 /// Required and enforced whenever the transport contacts a live, non-lab host
@@ -112,6 +114,18 @@ pub struct Scope {
     /// Exact string match on the canonical origin (ADR-013: https entries allowed).
     #[serde(default)]
     pub connect_allowlist: Vec<String>,
+    /// Canonical external OSINT origins (scheme://host:port) allowed through
+    /// `connect_bounded` (ADR-014). Default empty (refuses closed). Requires an
+    /// explicit `pacing` configuration with positive budgets before any OSINT
+    /// request may execute; exact string match on canonical origin.
+    #[serde(default)]
+    pub osint_allowlist: Vec<String>,
+    /// Deterministic OPSEC pacing, heavy-tailed jitter/burst, circadian calendar,
+    /// and rate-limit budget configuration for `connect_bounded` (ADR-014).
+    /// Required whenever an origin in `osint_allowlist` is accessed; enforced for
+    /// all `connect_bounded` calls whenever present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing: Option<PacingConfig>,
     /// Optional PEM CA bundle added as an extra TLS trust anchor for
     /// `connect_bounded` — honored ONLY in `mode: "lab"` (ADR-013) so the lab
     /// DMZ fixture can use its self-signed cert. Live mode always verifies
@@ -151,8 +165,10 @@ pub enum ScopeError {
     ArgumentBlocked(String),
     #[error("target not allowed by scope: {0}")]
     TargetNotAllowed(String),
-    #[error("connect origin not in scope connect_allowlist: {0}")]
+    #[error("connect origin not in scope connect_allowlist or osint_allowlist: {0}")]
     ConnectOriginNotAllowed(String),
+    #[error("invalid pacing configuration: {0}")]
+    InvalidPacing(#[from] PacingError),
     #[error("live transport 'ssh' requires an explicit owner window in scope.json (ADR-009)")]
     WindowRequired,
     #[error("outside owner authorization window: now={now} window={start}..{end}")]
@@ -323,6 +339,8 @@ impl Scope {
             high_impact_commands: Vec::new(),
             high_impact_tools: default_high_impact_tools(),
             connect_allowlist: Vec::new(),
+            osint_allowlist: Vec::new(),
+            pacing: None,
             tls_ca_path: None,
             max_timeout_secs: 10,
             max_steps: 15,
@@ -342,6 +360,9 @@ impl Scope {
         // A cap too small for the effect metadata would cut the `truncated=`
         // field out of the structured effect; clamp to the minimum viable cap.
         scope.max_output_bytes = scope.max_output_bytes.max(MIN_EFFECT_CAP_BYTES);
+        if let Some(pacing) = &scope.pacing {
+            pacing.validate()?;
+        }
         Ok(scope)
     }
 
@@ -400,16 +421,32 @@ impl Scope {
         self.high_impact_tools.iter().any(|t| t == tool)
     }
 
-    /// Check that a canonical connect origin is explicitly allowlisted.
+    /// Check that a canonical connect origin is explicitly allowlisted in either
+    /// `osint_allowlist` or `connect_allowlist`, returning its `OriginClass`.
+    ///
+    /// Exact string equality on the canonical `scheme://host:port` origin.
+    /// `osint_allowlist` is checked first (fail-stricter: OSINT origins always
+    /// require explicit deterministic pacing).
     ///
     /// # Errors
-    /// Returns `ConnectOriginNotAllowed` when the origin is not in `connect_allowlist`.
-    pub fn check_connect_origin(&self, origin: &str) -> Result<(), ScopeError> {
-        if self.connect_allowlist.iter().any(|o| o == origin) {
-            Ok(())
+    /// Returns `ConnectOriginNotAllowed` when the origin is in neither allowlist.
+    pub fn classify_connect_origin(&self, origin: &str) -> Result<OriginClass, ScopeError> {
+        if self.osint_allowlist.iter().any(|o| o == origin) {
+            Ok(OriginClass::Osint)
+        } else if self.connect_allowlist.iter().any(|o| o == origin) {
+            Ok(OriginClass::Connect)
         } else {
             Err(ScopeError::ConnectOriginNotAllowed(origin.to_string()))
         }
+    }
+
+    /// Check that a canonical connect origin is explicitly allowlisted.
+    ///
+    /// # Errors
+    /// Returns `ConnectOriginNotAllowed` when the origin is not in `connect_allowlist`
+    /// or `osint_allowlist`.
+    pub fn check_connect_origin(&self, origin: &str) -> Result<(), ScopeError> {
+        self.classify_connect_origin(origin).map(|_| ())
     }
 
     /// Check that a target is explicitly listed in scope.
@@ -800,5 +837,53 @@ mod tests {
             })
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn osint_allowlist_and_pacing_defaults_refuse_closed() {
+        // Legacy scope without osint_allowlist or pacing loads with closed defaults.
+        let raw = r#"{"mode":"lab","targets":["genesis-target"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+        let scope: Scope = serde_json::from_str(raw).unwrap();
+        assert_eq!(scope.osint_allowlist, Vec::<String>::new());
+        assert!(scope.pacing.is_none());
+        assert!(matches!(
+            scope.classify_connect_origin("http://127.0.0.1:18090"),
+            Err(ScopeError::ConnectOriginNotAllowed(_))
+        ));
+
+        // Explicit empty pacing object parses with zero budgets (refuses closed).
+        let raw_p = r#"{"mode":"lab","targets":["genesis-osint-sim"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false,"osint_allowlist":["http://127.0.0.1:18090"],"pacing":{}}"#;
+        let scope_p: Scope = serde_json::from_str(raw_p).unwrap();
+        assert_eq!(
+            scope_p
+                .classify_connect_origin("http://127.0.0.1:18090")
+                .unwrap(),
+            OriginClass::Osint
+        );
+        assert!(
+            scope_p
+                .classify_connect_origin("https://127.0.0.1:18090")
+                .is_err()
+        );
+        assert!(
+            scope_p
+                .classify_connect_origin("http://127.0.0.1:80")
+                .is_err()
+        );
+        let pacing = scope_p.pacing.as_ref().unwrap();
+        assert_eq!(pacing.max_requests, 0);
+        assert_eq!(pacing.max_requests_per_origin, 0);
+    }
+
+    #[test]
+    fn scope_load_rejects_malformed_pacing_config() {
+        let dir = std::env::temp_dir().join(format!("genesis-pacing-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scope.json");
+        let raw = r#"{"mode":"lab","targets":["genesis-osint-sim"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false,"pacing":{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":500,"max_delay_ms":100}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = Scope::load(&path).unwrap_err();
+        assert!(matches!(err, ScopeError::InvalidPacing(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
