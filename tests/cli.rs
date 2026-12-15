@@ -127,3 +127,75 @@ fn unknown_command_fails() {
     let out = Command::new(bin()).args(["bogus"]).output().unwrap();
     assert!(!out.status.success());
 }
+
+/// Write a live (`ssh` transport) scope.json with the given window into `run`.
+fn write_live_scope(run: &str, window_json: &str) {
+    let scope = format!(
+        r#"{{"mode":"live","targets":["live-host"],"transport":{{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op"}},"window":{window_json},"command_policy":"allowlist","allowed_commands":["uname","id"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}}"#
+    );
+    std::fs::write(Path::new(run).join("scope.json"), scope).unwrap();
+}
+
+#[test]
+fn ssh_transport_without_window_is_refused_and_audited() {
+    let (dir, run) = fresh_run("ssh-no-window");
+    init_run(&run);
+    // Remove the window key entirely: a windowless live transport must refuse.
+    let scope = r#"{"mode":"live","targets":["live-host"],"transport":{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op"},"command_policy":"allowlist","allowed_commands":["uname"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+    std::fs::write(Path::new(&run).join("scope.json"), scope).unwrap();
+
+    let out = Command::new(bin())
+        .args(["exec", &run, "uname", "-a"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("refused"), "stderr was: {stderr}");
+
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"kind\":\"refusal\"") && audit.contains("window"),
+        "audit was: {audit}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_transport_outside_window_is_refused_and_audited() {
+    let (dir, run) = fresh_run("ssh-expired-window");
+    init_run(&run);
+    // A window that ended long ago (year 2020): now is outside => refusal.
+    write_live_scope(&run, r#"{"start_unix":1577836800,"end_unix":1577840400}"#);
+
+    let out = Command::new(bin())
+        .args(["exec", &run, "uname", "-a"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("outside owner authorization window"),
+        "stderr was: {stderr}"
+    );
+
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"kind\":\"refusal\"")
+            && audit.contains("outside owner authorization window"),
+        "audit was: {audit}"
+    );
+
+    // `run` must refuse at start too (no LLM key needed to reach the gate).
+    let out = Command::new(bin())
+        .args(["run", &run, "--goal", "probe"])
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("GENESIS_LLM_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let audit = std::fs::read_to_string(Path::new(&run).join("audit.jsonl")).unwrap();
+    assert!(audit.contains("refused run start"), "audit was: {audit}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
