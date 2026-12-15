@@ -24,6 +24,9 @@ use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::state::{Provenance, State};
 
 fn main() -> ExitCode {
+    // Auto-load `.env` from the cwd so provider keys do not have to be exported
+    // twice; existing process env vars always win. Values are never logged.
+    genesis::dotenv::load();
     match run() {
         Ok(code) => code,
         Err(err) => {
