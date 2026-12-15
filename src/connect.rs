@@ -35,6 +35,8 @@ pub enum ConnectError {
     SchemeNotAllowed(String),
     #[error("origin not in scope connect_allowlist: {0}")]
     OriginNotAllowlisted(String),
+    #[error("authorization window refused connect (ADR-009/011): {0}")]
+    WindowRefused(String),
     #[error("transport does not support direct-tcpip streams: {0}")]
     TransportUnsupported(String),
     #[error("direct tcp connect failed: {0}")]
@@ -183,6 +185,13 @@ pub fn connect_bounded(
     raw_url: &str,
     dry_run: bool,
 ) -> Result<ConnectOutcome, ConnectError> {
+    // Defense in depth (ADR-011): the reasoner gates every step, but the
+    // window invariant must not depend on any single caller. In live mode a
+    // valid, unexpired authorization window is required even for read-only
+    // connects.
+    scope
+        .check_window(crate::scope::now_unix())
+        .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
     let first = parse_http_url(raw_url)?;
     check_origin(scope, &first.origin)?;
     if dry_run {
@@ -654,6 +663,36 @@ mod tests {
         assert!(out.dry_run);
         assert_eq!(out.status, 0);
         assert!(out.body.contains("GET /x HTTP/1.1"));
+    }
+
+    #[test]
+    fn live_window_is_enforced_inside_connect_bounded() {
+        use crate::scope::Window;
+        let mut scope = direct_scope(9);
+        scope.mode = "live".into();
+        // No window at all: refused before any URL/origin work, even dry-run.
+        let err = connect_bounded(&scope, "http://127.0.0.1:9/x", false).unwrap_err();
+        assert!(matches!(err, ConnectError::WindowRefused(_)));
+        let err = connect_bounded(&scope, "http://127.0.0.1:9/x", true).unwrap_err();
+        assert!(matches!(err, ConnectError::WindowRefused(_)));
+        // Expired window: refused.
+        scope.window = Some(Window {
+            start_unix: 1,
+            end_unix: 2,
+        });
+        let err = connect_bounded(&scope, "http://127.0.0.1:9/x", false).unwrap_err();
+        assert!(matches!(err, ConnectError::WindowRefused(_)));
+        // Valid window around now: passes the window gate, fails later at TCP.
+        let now = crate::scope::now_unix();
+        scope.window = Some(Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        let err = connect_bounded(&scope, "http://127.0.0.1:9/x", false).unwrap_err();
+        assert!(matches!(err, ConnectError::DirectConnect(_)));
+        // Lab scope without a window stays valid (backwards compatible).
+        let lab = direct_scope(9);
+        assert!(lab.check_window(crate::scope::now_unix()).is_ok());
     }
 
     #[test]

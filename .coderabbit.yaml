@@ -8,7 +8,6 @@ early_access: false
 reviews:
   profile: assertive
   request_changes_workflow: false
-  auto_incremental_review: true
   commit_status: true
   fail_commit_status: false
   collapse_walkthrough: true

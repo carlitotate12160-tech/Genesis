@@ -274,6 +274,18 @@ const BUILTIN_BLOCKED_COMMANDS: &[&str] = &[
 ];
 
 impl Scope {
+    /// Short stable label for the active transport, used in prompts and the
+    /// deterministic scope-seed evidence entry (never contains host names).
+    #[must_use]
+    pub fn transport_kind(&self) -> &'static str {
+        match &self.transport {
+            TransportConfig::SshLab { .. } => "ssh_lab",
+            TransportConfig::Ssh { .. } => "ssh",
+            TransportConfig::DockerExec { .. } => "docker_exec",
+            TransportConfig::Direct => "direct",
+        }
+    }
+
     /// Lab-only default scope using realistic non-root SSH into `genesis-target`.
     #[must_use]
     pub fn default_lab() -> Self {

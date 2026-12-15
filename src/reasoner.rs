@@ -35,8 +35,11 @@ impl CommandRunner for Executor {
 
 /// Grounding gate for owner-defined high-impact action classes (ADR-005).
 ///
-/// Every cited evidence ref must exist and be labeled observed; at least one
-/// ref is required. Read-only MVP steps never reach this gate (ADR-003).
+/// Every cited evidence ref must exist, be labeled observed, AND belong to the
+/// current run segment (ids are only citable from `State::begin_run` onward, so
+/// a fresh run cannot quote evidence from a previous run in the same
+/// directory); at least one ref is required. Read-only MVP steps never reach
+/// this gate (ADR-003).
 ///
 /// # Errors
 /// Returns `ReasonerError::Scope` when no ref is cited or a ref is unknown/not observed.
@@ -50,8 +53,10 @@ pub fn check_evidence_grounding(
         ));
     }
     for id in evidence_refs {
-        state.require_observed(id).map_err(|e| {
-            ReasonerError::Scope(format!("evidence_refs '{id}' is not observed: {e}"))
+        state.require_observed_in_run(id).map_err(|e| {
+            ReasonerError::Scope(format!(
+                "evidence_refs '{id}' is not observed in this run: {e}"
+            ))
         })?;
     }
     Ok(())
@@ -131,6 +136,20 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
             "primitive tool 'exec' not registered".into(),
         ));
     }
+    if ctx.registry.resolve("connect_bounded").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'connect_bounded' not registered".into(),
+        ));
+    }
+    // ADR-009/011: the window invariant must hold at loop entry too, because
+    // run_loop is also reachable as a library call that bypasses cmd_run's gate.
+    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
+        let msg = format!("run refused before start: window check failed: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        return Err(ReasonerError::Scope(format!(
+            "authorization window check failed at run start: {err}"
+        )));
+    }
     let target = ctx
         .scope
         .targets
@@ -149,12 +168,15 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         model: ctx.run_meta.model.clone(),
     })?;
 
+    // ADR-011: pin the evidence floor so this run can only cite its own
+    // observations, never entries left by a previous run in the same directory.
+    ctx.state.begin_run();
+    seed_scope_evidence(ctx)?;
+    let first_user = build_first_user_message(goal, &target, ctx.scope, ctx.state);
+
     let mut messages = vec![
         ChatMessage::new("system", SYSTEM_PROMPT),
-        ChatMessage::new(
-            "user",
-            format!("Goal: {goal}\nTarget: {target}\nBegin investigation."),
-        ),
+        ChatMessage::new("user", first_user),
     ];
 
     let max_steps = ctx.scope.max_steps.max(1);
@@ -251,6 +273,136 @@ fn finish_run(
         report: Some(report),
         stop_reason: "agent_finished".to_string(),
     })
+}
+
+/// ADR-011: deterministic scope seed. On transports where only
+/// `connect_bounded` works (direct egress) the first real action is
+/// high-impact and requires an in-run observed entry; seeding one from the
+/// deterministic config (not from the LLM) removes the chicken-and-egg
+/// deadlock without weakening the grounding gate.
+fn seed_scope_evidence(ctx: &mut RunContext<'_>) -> Result<(), ReasonerError> {
+    if ctx.scope.connect_allowlist.is_empty() {
+        return Ok(());
+    }
+    let seed = format!(
+        "scope seed (deterministic, from scope.json): transport={} mode={} allowlisted_connect_origins=[{}] high_impact_tools=[{}]",
+        ctx.scope.transport_kind(),
+        ctx.scope.mode,
+        ctx.scope.connect_allowlist.join(", "),
+        ctx.scope.high_impact_tools.join(", ")
+    );
+    let entry = ctx.state.add(Provenance::Observed, &seed)?;
+    ctx.audit.append(
+        AuditKind::Action,
+        &format!("observed {} as deterministic scope seed", entry.id),
+    )?;
+    Ok(())
+}
+
+/// First user message: goal plus the deterministic run context (transport
+/// kind, mode, allowlisted origins, in-run observed entries) so the agent never
+/// has to guess the initial state (ADR-011).
+fn build_first_user_message(goal: &str, target: &str, scope: &Scope, state: &State) -> String {
+    let mut msg = format!(
+        "Goal: {goal}\nTarget: {target}\nTransport: {}\nMode: {}",
+        scope.transport_kind(),
+        scope.mode
+    );
+    if !scope.connect_allowlist.is_empty() {
+        let _ = write!(
+            msg,
+            "\nAllowlisted connect origins: {}",
+            scope.connect_allowlist.join(", ")
+        );
+    }
+    let in_run: Vec<String> = state
+        .entries()
+        .iter()
+        .filter(|e| state.id_in_current_run(&e.id))
+        .map(|e| format!("{}: {}", e.id, e.content))
+        .collect();
+    if !in_run.is_empty() {
+        let _ = write!(
+            msg,
+            "\nObserved evidence at run start (citable as evidence_refs):\n{}",
+            in_run.join("\n")
+        );
+    }
+    msg.push_str("\nBegin investigation.");
+    msg
+}
+
+/// ADR-009/011 per-step window gate shared by exec and connect steps: a live
+/// run whose owner window expired mid-loop must stop at the next step, and the
+/// refusal is audited.
+fn gate_step_window(
+    ctx: &mut RunContext<'_>,
+    step: usize,
+    what: &str,
+) -> Result<Result<(), String>, ReasonerError> {
+    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
+        let msg = format!("refused step={step} {what}: {err}");
+        // A failed refusal-audit write must abort the run (propagate via `?`),
+        // never be presented to the LLM as a refusal: Ok(Err(msg)) is only
+        // produced after the refusal event was durably appended.
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (window): {what} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(Err(msg));
+    }
+    Ok(Ok(()))
+}
+
+/// Deterministic pre-flight gates for one `connect_bounded` step: owner
+/// window (ADR-009/011), URL syntax, origin allowlist. Every refusal is
+/// audited; `Err` carries the observation text for the LLM.
+fn gate_connect(
+    ctx: &mut RunContext<'_>,
+    step: usize,
+    url: &str,
+) -> Result<Result<crate::connect::HttpUrl, String>, ReasonerError> {
+    // ADR-009/011: same per-step window gate as exec. A live run whose owner
+    // window expired mid-loop must not let connect_bounded reach a live target.
+    if let Err(msg) = gate_step_window(ctx, step, &format!("connect_bounded url='{url}'"))? {
+        return Ok(Err(format!(
+            "REFUSED by deterministic safety envelope: {msg}. The owner window is closed; finish honestly with what you verified."
+        )));
+    }
+    let parsed = match crate::connect::parse_http_url(url) {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] REFUSED: connect_bounded {url} ({err})",
+                    ctx.scope.max_steps
+                );
+            }
+            return Ok(Err(format!(
+                "REFUSED by deterministic envelope: {err}. Only http:// urls with an allowlisted origin are fetchable."
+            )));
+        }
+    };
+    if let Err(err) = ctx.scope.check_connect_origin(&parsed.origin) {
+        let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (allowlist): connect_bounded {url} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(Err(format!(
+            "REFUSED by deterministic allowlist: origin {} is not in scope connect_allowlist. Fetch only allowlisted origins or finish honestly.",
+            parsed.origin
+        )));
+    }
+    Ok(Ok(parsed))
 }
 
 /// One proposed exec step from the reasoner, bundled to keep the handler small.
@@ -372,35 +524,8 @@ fn handle_connect_step(
         &format!("step={step} thought={thought} connect_bounded url={url}"),
     )?;
 
-    let parsed = match crate::connect::parse_http_url(url) {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
-            ctx.audit.append(AuditKind::Refusal, &msg)?;
-            if ctx.verbose {
-                println!(
-                    "[step {step}/{}] REFUSED: connect_bounded {url} ({err})",
-                    ctx.scope.max_steps
-                );
-            }
-            return Ok(format!(
-                "REFUSED by deterministic envelope: {err}. Only http:// urls with an allowlisted origin are fetchable."
-            ));
-        }
-    };
-    if let Err(err) = ctx.scope.check_connect_origin(&parsed.origin) {
-        let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
-        ctx.audit.append(AuditKind::Refusal, &msg)?;
-        if ctx.verbose {
-            println!(
-                "[step {step}/{}] REFUSED (allowlist): connect_bounded {url} ({err})",
-                ctx.scope.max_steps
-            );
-        }
-        return Ok(format!(
-            "REFUSED by deterministic allowlist: origin {} is not in scope connect_allowlist. Fetch only allowlisted origins or finish honestly.",
-            parsed.origin
-        ));
+    if let Err(obs) = gate_connect(ctx, step, url)? {
+        return Ok(obs);
     }
     if ctx.scope.is_high_impact_tool("connect_bounded")
         && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
@@ -424,10 +549,14 @@ fn handle_connect_step(
         Ok(outcome) => {
             // Redact raw headers/body BEFORE compacting (same invariant-6 ordering
             // as the exec effect above; audit/state redaction stays as backup).
+            // ADR-011 anti-laundering: the scored Effect text must contain only
+            // observed response data. The requested/final URL is model-supplied and
+            // stays out of the Effect (it remains in the Proposal/Action events and
+            // the state entry, which the scorer never reads); origin is kept because
+            // it is allowlist-constrained deterministic config, not model-chosen.
             let effect_summary = format!(
-                "connect url={} final_url={} status={} dry_run={} truncated={} headers={} body={}",
-                outcome.url,
-                outcome.final_url,
+                "connect origin={} status={} dry_run={} truncated={} headers={} body={}",
+                outcome.origin,
                 outcome.status,
                 outcome.dry_run,
                 outcome.truncated,
@@ -460,7 +589,10 @@ fn handle_connect_step(
             Ok(obs)
         }
         Err(err) => {
-            let msg = format!("connect_error url='{url}': {err}");
+            // ADR-011 anti-laundering: no model-supplied URL in the scored Effect
+            // (the URL stays in the Proposal/Action events); the error text itself
+            // is transport/OS-supplied and safe to score.
+            let msg = format!("connect_error: {err}");
             ctx.audit.append(AuditKind::Effect, &msg)?;
             if ctx.verbose {
                 println!(
@@ -895,6 +1027,216 @@ mod tests {
             1
         );
         assert!(audit_raw.contains("status=200"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingLlm {
+        replies: RefCell<Vec<String>>,
+        first_messages: RefCell<Vec<ChatMessage>>,
+    }
+
+    impl LlmClient for RecordingLlm {
+        fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+            if self.first_messages.borrow().is_empty() {
+                self.first_messages.borrow_mut().extend_from_slice(messages);
+            }
+            let mut replies = self.replies.borrow_mut();
+            if replies.is_empty() {
+                return Err(LlmError::EmptyResponse);
+            }
+            Ok(replies.remove(0))
+        }
+    }
+
+    fn live_ssh_scope_with_window(window: Option<crate::scope::Window>) -> Scope {
+        let mut scope = Scope::default_lab();
+        scope.mode = "live".into();
+        scope.transport = crate::scope::TransportConfig::Ssh {
+            host: "opaque-target".into(),
+            port: 22,
+            user: "u".into(),
+            key_path: "k".into(),
+        };
+        scope.window = window;
+        scope
+    }
+
+    #[test]
+    fn run_loop_refuses_live_run_when_window_missing_or_expired() {
+        use crate::scope::Window;
+        for window in [
+            None,
+            Some(Window {
+                start_unix: 1,
+                end_unix: 2,
+            }),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "genesis-reasoner-win-{}-{}",
+                std::process::id(),
+                window.is_some()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let scope = live_ssh_scope_with_window(window);
+            let registry = Registry::lab();
+            let runner = FakeRunner;
+            let connector = FakeConnector;
+            let llm = FakeLlm {
+                replies: RefCell::new(vec![r#"{"action":"finish","thought":"x","summary":"s","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into()]),
+            };
+            let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+            let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+            let mut ctx = RunContext {
+                scope: &scope,
+                registry: &registry,
+                runner: &runner,
+                connector: &connector,
+                llm: &llm,
+                run_meta: RunMeta {
+                    provider: "fake".into(),
+                    model: "test".into(),
+                },
+                state: &mut state,
+                audit: &mut audit,
+                verbose: false,
+            };
+            let err = run_loop("goal", &mut ctx).unwrap_err();
+            assert!(err.to_string().contains("window"), "unexpected err: {err}");
+            let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+            assert!(audit_raw.contains("window check failed"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn direct_transport_seeds_scope_evidence_and_prompt_lists_origins() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-reasoner-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scope = Scope::default_lab();
+        scope.transport = crate::scope::TransportConfig::Direct;
+        scope.connect_allowlist = vec!["http://127.0.0.1:18080".to_string()];
+        let registry = Registry::lab();
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        // First action is connect_bounded citing e1: without the deterministic
+        // scope seed this deadlocks (high-impact tool needs an in-run observed
+        // entry); with the seed it must be allowed on step 1.
+        let llm = RecordingLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"connect_bounded","thought":"seed cited","url":"http://127.0.0.1:18080/api/v1/services","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"catalog fetched","verified_facts":["active_services from connect_bounded"],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+            first_messages: RefCell::new(Vec::new()),
+        };
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+        let outcome = run_loop("Fetch the service catalog from the internal inventory API over plain HTTP and report the exact active service entries it returns.", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        assert_eq!(outcome.steps_taken, 2);
+
+        let first_user = llm
+            .first_messages
+            .borrow()
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .unwrap();
+        assert!(
+            first_user.contains("Transport: direct"),
+            "prompt: {first_user}"
+        );
+        assert!(first_user.contains("Allowlisted connect origins: http://127.0.0.1:18080"));
+        assert!(
+            first_user.contains("e1: scope seed"),
+            "prompt: {first_user}"
+        );
+
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit_raw.contains("deterministic scope seed"));
+        assert_eq!(audit_raw.matches("\"kind\":\"refusal\"").count(), 0);
+        assert!(audit_raw.contains("connect_bounded http://127.0.0.1:18080/api/v1/services"));
+        let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
+        assert!(
+            state_raw.contains("scope seed (deterministic, from scope.json): transport=direct")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evidence_from_previous_run_segment_is_not_citable() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-reasoner-xrun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate a previous run in the same directory that left e1 behind.
+        std::fs::write(
+            dir.join("state.jsonl"),
+            "{\"id\":\"e1\",\"provenance\":\"observed\",\"content\":\"previous run: uname=old\"}\n",
+        )
+        .unwrap();
+
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://inventory-api.lab.internal:8080".to_string()];
+        let registry = Registry::lab();
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                // Cites e1 from the PREVIOUS run segment -> must be refused.
+                r#"{"action":"connect_bounded","thought":"cite stale","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"x","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+        let outcome = run_loop(
+            "Fetch the service catalog from the internal inventory API over plain HTTP and report the exact active service entries it returns.",
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(outcome.finished);
+        let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(
+            audit_raw.contains("previous run segment"),
+            "audit: {audit_raw}"
+        );
+        // The connect was never executed as an action.
+        assert!(!audit_raw.contains("\"kind\":\"action\",\"detail\":\"connect_bounded"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
