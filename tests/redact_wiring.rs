@@ -97,7 +97,7 @@ fn state_and_audit_redact_secrets_before_persisting() {
         .as_array()
         .unwrap();
     assert_eq!(refs[0].as_str().unwrap(), "e2");
-    assert_eq!(refs[1].as_str().unwrap(), "[REDACTED:password]");
+    assert_eq!(refs[1].as_str().unwrap(), "PASSWORD=[REDACTED:password]");
 
     let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
     assert!(!state_raw.contains(&password));
