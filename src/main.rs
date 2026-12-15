@@ -9,14 +9,19 @@
 //!   genesis connect <run-dir> [--dry-run] <url>
 //!   genesis score <run-dir | runs-parent>
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use genesis::audit::{AuditKind, AuditLog};
-use genesis::connect::{ConnectRunner, ScopeConnector};
+use genesis::audit::{AuditError, AuditKind, AuditLog, read_all as read_audit_all};
+use genesis::connect::{
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, ScopeConnector, strip_url_query,
+};
 use genesis::effect::{capped_connect_effect, capped_exec_effect};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
+use genesis::pacing::{Pacer, PriorPacingCounts, parse_pacing_audit_line};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
 use genesis::redact::{RedactingLlm, redact_secrets};
 use genesis::registry::Registry;
@@ -429,16 +434,50 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     scope.check_target(&target)?;
 
     let connector = ScopeConnector { scope: &scope };
+    // F6: serialize concurrent CLI `genesis connect` processes sharing one run
+    // dir via an OS-managed exclusive file lock (`File::try_lock`, Rust std)
+    // across reconstruct_prior_pacing -> admission -> audit append -> I/O.
+    let _pacing_lock = if let Some(cfg) = &scope.pacing {
+        Some(acquire_pacing_lock(
+            &dir,
+            scope.max_timeout_secs,
+            cfg.max_delay_ms,
+        )?)
+    } else {
+        None
+    };
     let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
     if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
-        audit.append(
-            AuditKind::Refusal,
-            &format!("refused connect_bounded {url}: {e}"),
-        )?;
+        audit.append(AuditKind::Refusal, &format!("refused connect_bounded: {e}"))?;
         return Err(anyhow::anyhow!("refused: {e}"));
     }
-    match connector.connect(url, scope.dry_run || dry_run_flag) {
+    let mut pacer = match &scope.pacing {
+        Some(cfg) => Some(Pacer::from_counts(
+            cfg,
+            reconstruct_prior_pacing(audit.path())?,
+        )),
+        None => None,
+    };
+    let result = {
+        let mut sink = RunAuditSink {
+            audit: &mut audit,
+            state: &mut state,
+            max_output_bytes: scope.max_output_bytes,
+        };
+        connector.connect_with_pacer(
+            url,
+            scope.dry_run || dry_run_flag,
+            ConnectPacing {
+                pacer: pacer.as_mut(),
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: scope.window.map(|w| w.end_unix),
+                audit: &mut sink,
+            },
+        )
+    };
+    match result {
         Ok(outcome) => {
             // Invariant 6: redact the raw headers/body BEFORE embedding them
             // under the `headers=`/`body=` prefixes; the final pass stays as
@@ -447,28 +486,131 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
             let body_r = redact_secrets(&outcome.body).text;
             // ADR-011 anti-laundering: the scored Effect must not carry the
             // caller-supplied URL (only the allowlist-constrained origin and the
-            // observed response); the URL stays in the Action event below.
-            // ADR-012: one structured line, newline-compacted and capped at
-            // scope.max_output_bytes, carrying the evidence id of the state
-            // entry added before the audit append. Same format as the reasoner
-            // loop, via `genesis::effect`.
+            // observed response); the query-stripped final hop URL stays in Action
+            // below (P1-4). ADR-012: one structured line, newline-compacted and
+            // capped at scope.max_output_bytes, carrying the evidence id of the
+            // state entry added before the audit append.
+            let safe_final_url = strip_url_query(&outcome.final_url);
             let effect =
                 capped_connect_effect(&outcome, &headers_r, &body_r, scope.max_output_bytes);
             let effect = redact_secrets(&effect).text;
-            audit.append(AuditKind::Action, &format!("connect_bounded {url}"))?;
+            audit.append(
+                AuditKind::Action,
+                &format!("connect_bounded {safe_final_url}"),
+            )?;
             let entry = state.add(Provenance::Observed, &effect)?;
             audit.append_effect(&effect, Some(&entry.id))?;
             println!("{effect}");
             Ok(ExitCode::SUCCESS)
         }
+        Err(ConnectError::Audit(err)) => Err(err.into()),
         Err(err) => {
+            let safe_err = redact_secrets(&err.to_string()).text;
             audit.append(
                 AuditKind::Refusal,
-                &format!("refused connect_bounded {url}: {err}"),
+                &format!("refused connect_bounded: {safe_err}"),
             )?;
-            Err(anyhow::anyhow!("refused: {err}"))
+            Err(anyhow::anyhow!("refused: {safe_err}"))
         }
     }
+}
+
+/// Exclusive OS-managed RAII file lock guard for concurrent CLI pacing
+/// serialization (F6, P1-1 adversarial fix).
+///
+/// Backed by `std::fs::File::try_lock` (`flock` on Unix / `LockFileEx` on
+/// Windows): automatically released by the OS kernel on process exit or crash,
+/// eliminating unlink TOCTOU races, PID-reuse hazards, and non-Linux `/proc`
+/// assumptions without adding dependencies.
+struct PacingLock {
+    file: File,
+}
+
+impl Drop for PacingLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_pacing_lock(
+    dir: &Path,
+    timeout_secs: u64,
+    max_delay_ms: u64,
+) -> anyhow::Result<PacingLock> {
+    let lock_path = dir.join(".pacing.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let max_delay_secs = max_delay_ms.div_ceil(1000);
+    let wait_secs = timeout_secs
+        .saturating_mul(2)
+        .saturating_add(max_delay_secs)
+        .clamp(15, 120);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(PacingLock { file }),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "timed out waiting for pacing lock in {}",
+                        dir.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// Reconstruct persistent CLI pacing counts from the current segment of
+/// `audit.jsonl` so repeated `genesis connect` calls share one rate-limit
+/// budget and backoff state (ADR-014).
+///
+/// Fails closed (propagates `AuditError`) if `audit.jsonl` is corrupt or
+/// unreadable, rather than resetting the budget to zero (P1-2 adversarial fix).
+fn reconstruct_prior_pacing(audit_path: &Path) -> Result<PriorPacingCounts, AuditError> {
+    let events = read_audit_all(audit_path)?;
+    let start = events
+        .iter()
+        .rposition(|ev| {
+            ev.kind == AuditKind::Decision
+                && (ev.run.is_some() || ev.detail.starts_with("run started"))
+        })
+        .unwrap_or(0);
+    let mut prior = PriorPacingCounts::default();
+    for ev in &events[start..] {
+        if ev.kind == AuditKind::Decision
+            && let Some((origin, false)) = parse_pacing_audit_line(&ev.detail)
+        {
+            prior.total = prior.total.saturating_add(1);
+            let count = prior.per_origin.entry(origin).or_insert(0);
+            *count = count.saturating_add(1);
+        } else if ev.kind == AuditKind::Effect
+            && let Some(status) = parse_connect_effect_status(&ev.detail)
+        {
+            if status == 429 || (500..600).contains(&status) {
+                prior.consecutive_backoffs = prior.consecutive_backoffs.saturating_add(1);
+            } else if status > 0 {
+                prior.consecutive_backoffs = 0;
+            }
+        }
+    }
+    Ok(prior)
+}
+
+fn parse_connect_effect_status(detail: &str) -> Option<u16> {
+    if !detail.starts_with("connect ") {
+        return None;
+    }
+    detail
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("status="))
+        .and_then(|s| s.parse::<u16>().ok())
 }
 
 fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {

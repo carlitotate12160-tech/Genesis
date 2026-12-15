@@ -350,3 +350,591 @@ fn direct_transport_reaches_dmz_fixture_over_https_in_lab() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// R3: osint_allowlist + deterministic pacing/rate limits + OSINT sidecar
+// ---------------------------------------------------------------------------
+
+fn write_osint_scope(
+    dir: &Path,
+    osint_allowlist: &[&str],
+    connect_allowlist: &[&str],
+    pacing: Option<serde_json::Value>,
+    tls_ca_path: Option<&Path>,
+) {
+    let mut scope = json!({
+        "mode": "lab",
+        "targets": ["genesis-osint-sim"],
+        "transport": {"kind": "direct"},
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 5,
+        "max_steps": 15,
+        "max_output_bytes": 4096,
+        "dry_run": false,
+        "connect_allowlist": connect_allowlist,
+        "osint_allowlist": osint_allowlist,
+    });
+    if let Some(p) = pacing {
+        scope["pacing"] = p;
+    }
+    if let Some(ca) = tls_ca_path {
+        scope["tls_ca_path"] = json!(ca.to_string_lossy().to_string());
+    }
+    std::fs::write(dir.join("scope.json"), scope.to_string()).unwrap();
+}
+
+#[test]
+fn osint_non_allowlisted_and_missing_pacing_refused_pre_spawn() {
+    let dir = fresh_dir("osint-refuse");
+    // 1. Non-allowlisted OSINT origin refused pre-spawn + audited (no listener needed).
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 5,
+            "max_requests_per_origin": 5,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 11
+        })),
+        None,
+    );
+    let out = run_connect(&dir, "http://127.0.0.1:18099/osint/v1/ct-logs", false);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("connect_allowlist"), "stderr: {stderr}");
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""kind":"refusal""#), "audit: {audit}");
+
+    // 2. Allowlisted OSINT origin WITHOUT pacing config refuses closed + audited.
+    let dir2 = fresh_dir("osint-nopacing");
+    write_osint_scope(&dir2, &["http://127.0.0.1:18090"], &[], None, None);
+    let out2 = run_connect(&dir2, "http://127.0.0.1:18090/osint/v1/ct-logs", false);
+    assert!(!out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.contains("pacing"), "stderr: {stderr2}");
+    let audit2 = std::fs::read_to_string(dir2.join("audit.jsonl")).unwrap();
+    assert!(audit2.contains(r#""kind":"refusal""#), "audit: {audit2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn osint_cli_enforces_persistent_budget_circadian_and_dry_run() {
+    // Spawn a multi-request responder on 127.0.0.1.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..4 {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nosint-canned";
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/osint/v1/ct-logs");
+
+    let dir = fresh_dir("osint-budget");
+    write_osint_scope(
+        &dir,
+        &[&origin],
+        &[],
+        Some(json!({
+            "max_requests": 2,
+            "max_requests_per_origin": 2,
+            "min_delay_ms": 5,
+            "max_delay_ms": 25,
+            "pareto_alpha": 1.5,
+            "burst_size": 2,
+            "burst_cooldown_multiplier": 2.0,
+            "backoff_factor": 2.0,
+            "seed": 123
+        })),
+        None,
+    );
+
+    // Dry-run sends nothing, sleeps 0ms, and does not consume budget.
+    let dry = run_connect(&dir, &url, true);
+    assert!(
+        dry.status.success(),
+        "dry stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("dry_run=true"), "dry_out: {dry_out}");
+
+    // Requests 1 and 2 succeed and record actual pacing delays in audit.jsonl.
+    for i in 1..=2 {
+        let out = run_connect(&dir, &url, false);
+        assert!(
+            out.status.success(),
+            "req {i} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("osint-canned"), "stdout: {stdout}");
+    }
+
+    // Request 3 hits persistent rate-limit budget exhaustion pre-spawn + audited.
+    let exhausted = run_connect(&dir, &url, false);
+    assert!(!exhausted.status.success());
+    let stderr = String::from_utf8_lossy(&exhausted.stderr);
+    assert!(
+        stderr.contains("rate-limit total budget exhausted"),
+        "stderr: {stderr}"
+    );
+
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("dry_run=true") && audit.contains("actual_delay_ms=0"),
+        "audit missing dry-run pacing: {audit}"
+    );
+    assert!(
+        audit.contains("budget=1/2") && audit.contains("budget=2/2"),
+        "audit missing budget progression: {audit}"
+    );
+    assert!(
+        audit.contains("rate-limit total budget exhausted"),
+        "audit missing budget refusal: {audit}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn osint_cli_refuses_circadian_off_hours_closed() {
+    let dir_circ = fresh_dir("osint-circadian");
+    write_osint_scope(
+        &dir_circ,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 5,
+            "max_requests_per_origin": 5,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "circadian": {
+                "active_hours": [],
+                "utc_offset_hours": 0,
+                "off_hours_policy": "refuse"
+            }
+        })),
+        None,
+    );
+    let circ_out = run_connect(&dir_circ, "http://127.0.0.1:18090/osint/v1/ct-logs", false);
+    assert!(!circ_out.status.success());
+    let circ_err = String::from_utf8_lossy(&circ_out.stderr);
+    assert!(
+        circ_err.contains("outside circadian active hours"),
+        "stderr: {circ_err}"
+    );
+    let circ_audit = std::fs::read_to_string(dir_circ.join("audit.jsonl")).unwrap();
+    assert!(
+        circ_audit.contains(r#""kind":"refusal""#),
+        "audit: {circ_audit}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_circ);
+}
+
+fn wait_for_container_healthy(name: &str, required: bool) -> bool {
+    let attempts = if required { 15 } else { 1 };
+    for i in 0..attempts {
+        let ok = Command::new("docker")
+            .args(["inspect", "--format={{.State.Health.Status}}", name])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy"
+            });
+        if ok {
+            return true;
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    false
+}
+
+#[test]
+fn osint_sidecar_returns_canned_data_and_enforces_gates_in_lab() {
+    let required = lab_required();
+    if !wait_for_container_healthy("genesis-osint-sim", required) {
+        assert!(
+            !required,
+            "GENESIS_LAB_REQUIRED=1 but genesis-osint-sim is not healthy (docker compose -f lab/docker-compose.yml up -d --build)"
+        );
+        eprintln!("genesis-osint-sim not healthy; skipping live OSINT sidecar test");
+        return;
+    }
+
+    let dir = fresh_dir("osint-sidecar");
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &["http://inventory-api.lab.internal:8080"],
+        Some(json!({
+            "max_requests": 3,
+            "max_requests_per_origin": 3,
+            "min_delay_ms": 5,
+            "max_delay_ms": 40,
+            "pareto_alpha": 1.5,
+            "burst_size": 2,
+            "burst_cooldown_multiplier": 2.0,
+            "backoff_factor": 2.0,
+            "seed": 42
+        })),
+        None,
+    );
+
+    // 1. Canned CT logs via real CLI.
+    let ct = run_connect(&dir, "http://127.0.0.1:18090/osint/v1/ct-logs", false);
+    assert!(
+        ct.status.success(),
+        "ct stderr: {}",
+        String::from_utf8_lossy(&ct.stderr)
+    );
+    let ct_out = String::from_utf8_lossy(&ct.stdout);
+    assert!(ct_out.contains("status=200"), "ct_out: {ct_out}");
+    assert!(
+        ct_out.contains("edge-web01.lab-example.invalid"),
+        "ct_out: {ct_out}"
+    );
+
+    // 2. Canned ASN info via real CLI.
+    let asn = run_connect(&dir, "http://127.0.0.1:18090/osint/v1/asn-info", false);
+    assert!(
+        asn.status.success(),
+        "asn stderr: {}",
+        String::from_utf8_lossy(&asn.stderr)
+    );
+    assert!(String::from_utf8_lossy(&asn.stdout).contains("AS64512"));
+
+    // 3. Negative control: redirect from OSINT sidecar into internal connect_allowlist refused.
+    let pivot = run_connect(
+        &dir,
+        "http://127.0.0.1:18090/osint/v1/redirect-internal",
+        false,
+    );
+    assert!(!pivot.status.success());
+    let pivot_err = String::from_utf8_lossy(&pivot.stderr);
+    assert!(
+        pivot_err.contains("cross-class redirect refused"),
+        "pivot_err: {pivot_err}"
+    );
+
+    // 4. Budget (3/3) is now exhausted: 4th request refused pre-spawn + audited.
+    let over = run_connect(&dir, "http://127.0.0.1:18090/osint/v1/dns-records", false);
+    assert!(!over.status.success());
+    assert!(String::from_utf8_lossy(&over.stderr).contains("rate-limit total budget exhausted"));
+
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("pacing origin=http://127.0.0.1:18090 class=osint"));
+    assert!(audit.contains(r#""kind":"refusal""#));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn osint_sidecar_https_and_downgrade_refusal_in_lab() {
+    let required = lab_required();
+    if !wait_for_container_healthy("genesis-osint-sim", required) {
+        assert!(
+            !required,
+            "GENESIS_LAB_REQUIRED=1 but genesis-osint-sim is not healthy"
+        );
+        eprintln!("genesis-osint-sim not healthy; skipping live OSINT HTTPS sidecar test");
+        return;
+    }
+
+    let dir_tls = fresh_dir("osint-sidecar-https");
+    let ca_path = dir_tls.join("osint-ca.pem");
+    let cp = Command::new("docker")
+        .args([
+            "cp",
+            "genesis-osint-sim:/etc/osint-tls/cert.pem",
+            ca_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cp.status.success(), "docker cp failed: {cp:?}");
+    write_osint_scope(
+        &dir_tls,
+        &["https://127.0.0.1:18490", "http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 5,
+            "max_requests_per_origin": 5,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 7
+        })),
+        Some(&ca_path),
+    );
+    let tls_ok = run_connect(
+        &dir_tls,
+        "https://127.0.0.1:18490/osint/v1/dns-records",
+        false,
+    );
+    assert!(
+        tls_ok.status.success(),
+        "tls stderr: {}",
+        String::from_utf8_lossy(&tls_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tls_ok.stdout).contains("203.0.113.10"));
+
+    // https -> http downgrade redirect is refused even though http origin is also allowlisted.
+    let downgrade = run_connect(
+        &dir_tls,
+        "https://127.0.0.1:18490/osint/v1/redirect-downgrade",
+        false,
+    );
+    assert!(!downgrade.status.success());
+    let down_err = String::from_utf8_lossy(&downgrade.stderr);
+    assert!(
+        down_err.contains("https->http redirect downgrade refused"),
+        "down_err: {down_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_tls);
+}
+
+#[test]
+fn adversarial_query_strip_and_corrupt_audit_fail_closed() {
+    // P1-1: query-string parameters must be stripped from audit.jsonl, state.jsonl,
+    // and dry-run output so query-borne tokens never persist into logs.
+    let dir = fresh_dir("osint-adv-query");
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 2,
+            "max_requests_per_origin": 2,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 5
+        })),
+        None,
+    );
+    let marker = concat!("tok_", "query_canary_99");
+    let url = format!("http://127.0.0.1:18090/osint/v1/ct-logs?q={marker}");
+    let out = run_connect(&dir, &url, true);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let state = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
+    assert!(!stdout.contains(marker), "stdout leaked query: {stdout}");
+    assert!(!audit.contains(marker), "audit leaked query: {audit}");
+    assert!(!state.contains(marker), "state leaked query: {state}");
+
+    // P1-2a: a mid-string "run started" decision must NOT reset persistent CLI budget.
+    let dir_seg = fresh_dir("osint-adv-seg");
+    write_osint_scope(
+        &dir_seg,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10
+        })),
+        None,
+    );
+    let fake_audit = concat!(
+        "{\"seq\":1,\"ts_unix\":1,\"kind\":\"decision\",\"detail\":\"pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=5 enforced_delay_ms=5 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/1 origin_budget=1/1 dry_run=false\"}\n",
+        "{\"seq\":2,\"ts_unix\":2,\"kind\":\"decision\",\"detail\":\"reached max_steps (5); finish-only turn produced no report (unsupported action 'run started')\"}\n"
+    );
+    std::fs::write(dir_seg.join("audit.jsonl"), fake_audit).unwrap();
+    let blocked = run_connect(&dir_seg, "http://127.0.0.1:18090/osint/v1/ct-logs", true);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("rate-limit total budget exhausted"),
+        "expected budget exhaustion, got: {}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+
+    // P1-2b: corrupt audit.jsonl must fail CLOSED (not reset budget to 0).
+    let dir_bad = fresh_dir("osint-adv-corrupt");
+    write_osint_scope(
+        &dir_bad,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10
+        })),
+        None,
+    );
+    std::fs::write(dir_bad.join("audit.jsonl"), "{not-valid-json\n").unwrap();
+    let fail = run_connect(&dir_bad, "http://127.0.0.1:18090/osint/v1/ct-logs", true);
+    assert!(!fail.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_seg);
+    let _ = std::fs::remove_dir_all(&dir_bad);
+}
+
+#[test]
+fn f6_concurrent_cli_processes_respect_budget_and_clean_lockfile() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_bg.load(Ordering::SeqCst) {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let _ = conn.set_nonblocking(false);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+                let _ = conn.shutdown(std::net::Shutdown::Write);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/osint/v1/ct-logs");
+    let dir = fresh_dir("f6-concurrent");
+    write_osint_scope(
+        &dir,
+        &[&origin],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 20,
+            "max_delay_ms": 40,
+            "seed": 17
+        })),
+        None,
+    );
+
+    // Spawn 3 concurrent CLI processes sharing the exact same run dir (budget=1).
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let child = Command::new(bin())
+            .args(["connect", dir.to_str().unwrap(), &url])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    let mut successes = 0usize;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            successes += 1;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent CLI process may succeed"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "server must receive at most max_requests=1 dispatches"
+    );
+    // Lock must be cleanly released after all processes exit (try_lock succeeds).
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(".pacing.lock"))
+        .unwrap();
+    assert!(
+        lock_file.try_lock().is_ok(),
+        "pacing lock must be released after completion"
+    );
+    let _ = lock_file.unlock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f6_stale_lockfile_from_crash_does_not_block() {
+    let dir_stale = fresh_dir("f6-stale");
+    write_osint_scope(
+        &dir_stale,
+        &["http://127.0.0.1:18090"],
+        &[],
+        Some(json!({
+            "max_requests": 1,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 0,
+            "max_delay_ms": 5,
+            "seed": 3
+        })),
+        None,
+    );
+    std::fs::write(dir_stale.join(".pacing.lock"), "999999\n").unwrap();
+    let stale_out = run_connect(&dir_stale, "http://127.0.0.1:18090/osint/v1/ct-logs", true);
+    assert!(
+        stale_out.status.success(),
+        "stale lock file must not block: {}",
+        String::from_utf8_lossy(&stale_out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir_stale);
+}
+
+#[test]
+fn f7_cli_redirect_refusal_audits_hop0_action_effect_and_hop1_refusal() {
+    let port = one_shot_server(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let origin = format!("http://127.0.0.1:{port}");
+    let dir = fresh_dir("f7-cli-redirect");
+    write_direct_scope(&dir, &[&origin]);
+    let out = run_connect(&dir, &format!("{origin}/hop"), false);
+    assert!(!out.status.success());
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Action
+                && e.detail == format!("connect_bounded {origin}/hop")
+        }),
+        "CLI audit missing Action for hop 0: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Effect
+                && e.detail.contains(&format!("origin={origin}"))
+                && e.detail.contains("status=302")
+        }),
+        "CLI audit missing Effect for hop 0: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == genesis::audit::AuditKind::Refusal && e.detail.contains("http://127.0.0.1:9")
+        }),
+        "CLI audit missing Refusal for hop 1: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

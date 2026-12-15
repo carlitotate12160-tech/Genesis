@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pacing::PacingRecord;
 use crate::redact::redact_secrets;
 use crate::report::{FactClaim, FinishReport};
 
@@ -187,6 +188,21 @@ impl AuditLog {
     /// Returns an error if the event cannot be serialized or written.
     pub fn append_error(&mut self, detail: &str) -> Result<AuditEvent, AuditError> {
         self.append_full(AuditKind::Error, detail, EventExtras::default())
+    }
+
+    /// Append a metadata-only pacing `decision` event recording the actual
+    /// executor delay, circadian multiplier, burst position, and request budget
+    /// consumption (ADR-014). Carries canonical origin and numerical metadata
+    /// only (never paths, bodies, or credentials), and passes through redaction.
+    ///
+    /// # Errors
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn append_pacing(&mut self, record: &PacingRecord) -> Result<AuditEvent, AuditError> {
+        self.append_full(
+            AuditKind::Decision,
+            &record.format_audit_detail(),
+            EventExtras::default(),
+        )
     }
 
     fn append_full(
@@ -393,6 +409,41 @@ mod tests {
         assert!(ev.detail.contains("[redacted x1]"));
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains(secret));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_pacing_records_actual_delay_metadata_only() {
+        let path = temp_log("pacing");
+        let _ = std::fs::remove_file(&path);
+        let mut log = AuditLog::open(&path).unwrap();
+        let rec = PacingRecord {
+            origin: "http://127.0.0.1:18090".to_string(),
+            origin_class: crate::pacing::OriginClass::Osint,
+            actual_delay_ms: 75,
+            enforced_delay_ms: 50,
+            proposed_delay_ms: Some(75),
+            circadian_mult: 1.0,
+            burst_pos: 2,
+            backoff_level: 0,
+            budget_used: 2,
+            budget_max: 5,
+            origin_used: 2,
+            origin_max: 5,
+            dry_run: false,
+        };
+        let ev = log.append_pacing(&rec).unwrap();
+        assert_eq!(ev.kind, AuditKind::Decision);
+        assert!(ev.detail.contains("actual_delay_ms=75"));
+        assert!(ev.detail.contains("enforced_delay_ms=50"));
+        assert!(ev.detail.contains("proposed_delay_ms=75"));
+        assert!(ev.detail.contains("class=osint"));
+        assert_eq!(
+            crate::pacing::parse_pacing_audit_line(&ev.detail),
+            Some(("http://127.0.0.1:18090".to_string(), false))
+        );
+        let events = read_all(&path).unwrap();
+        assert_eq!(events.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 }

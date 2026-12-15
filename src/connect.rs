@@ -15,11 +15,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::audit::{AuditError, AuditKind, AuditLog};
+use crate::effect::connect_effect_summary;
 use crate::exec::direct_tcpip_command;
 use crate::http::{
     HttpError, build_request, header_value, is_redirect, parse_response, resolve_location,
 };
+use crate::pacing::{OffHoursPolicy, OriginClass, Pacer, PacingError, PacingRecord, PacingRequest};
 use crate::scope::{Scope, TransportConfig};
+use crate::state::{Provenance, State};
 
 // The wire protocol (URL parsing, request building, response parsing) lives in
 // `src/http.rs`; re-exported here so the public `genesis::connect::*` API is
@@ -35,10 +39,28 @@ pub enum ConnectError {
     Timeout(u64),
     #[error("tls error for {0}: {1}")]
     Tls(String, String),
-    #[error("origin not in scope connect_allowlist: {0}")]
+    #[error("origin not in scope connect_allowlist or osint_allowlist: {0}")]
     OriginNotAllowlisted(String),
     #[error("authorization window refused connect (ADR-009/011): {0}")]
     WindowRefused(String),
+    #[error("invalid scope configuration (F9): {0}")]
+    ScopeInvalid(String),
+    #[error("pacing/rate-limit refused connect (ADR-014): {0}")]
+    PacingRefused(#[from] PacingError),
+    #[error("audit error before dispatch (F4): {0}")]
+    Audit(#[from] AuditError),
+    #[error("https->http redirect downgrade refused: {from} -> {to}")]
+    SchemeDowngrade { from: String, to: String },
+    #[error("cross-class redirect refused ({from_class} -> {to_class}): {to}")]
+    CrossClassRedirect {
+        from_class: &'static str,
+        to_class: &'static str,
+        to: String,
+    },
+    #[error("redirect limit exceeded ({max}) at {origin}")]
+    TooManyRedirects { max: usize, origin: String },
+    #[error("invalid redirect location at {origin}: {reason}")]
+    InvalidRedirect { origin: String, reason: String },
     #[error("transport does not support direct-tcpip streams: {0}")]
     TransportUnsupported(String),
     #[error("direct tcp connect failed: {0}")]
@@ -63,6 +85,131 @@ pub struct ConnectOutcome {
     pub dry_run: bool,
 }
 
+/// Strip `?query` and `#fragment` from a URL or path before logging so
+/// query-string tokens/credentials never enter `audit.jsonl`, `state.jsonl`,
+/// dry-run previews, or error messages (ADR-011/014, P1-1 adversarial fix).
+#[must_use]
+pub fn strip_url_query(url: &str) -> &str {
+    match url.find(['?', '#']) {
+        Some(i) => &url[..i],
+        None => url,
+    }
+}
+
+/// Sanitize an `HttpError` so model-supplied URL paths/queries and raw
+/// response fragments never leak into `audit.jsonl` effects (ADR-011) or
+/// refusal logs (P1-1, F1).
+#[must_use]
+pub fn sanitize_http_error(err: HttpError, fallback_origin: Option<&str>) -> HttpError {
+    match err {
+        HttpError::BadResponse(raw, msg) => {
+            let safe_origin =
+                fallback_origin.map_or_else(|| strip_url_query(&raw).to_string(), str::to_string);
+            // F1 defense-in-depth: strip any query tokens embedded in `msg` too.
+            let safe_msg = strip_query_tokens(&msg);
+            HttpError::BadResponse(safe_origin, safe_msg)
+        }
+        HttpError::InvalidUrl(msg) => {
+            let safe = strip_query_tokens(&msg);
+            HttpError::InvalidUrl(safe)
+        }
+    }
+}
+
+fn strip_query_tokens(msg: &str) -> String {
+    msg.split(' ')
+        .map(|tok| {
+            let trimmed = if tok.contains("://") || tok.contains('?') || tok.contains('#') {
+                strip_url_query(tok)
+            } else {
+                tok
+            };
+            // Defense-in-depth (P1-2): strip userinfo@ inside URL tokens too.
+            if let Some(scheme_end) = trimmed.find("://") {
+                let after = &trimmed[scheme_end + 3..];
+                let host_end = after.find('/').unwrap_or(after.len());
+                if let Some(at) = after[..host_end].rfind('@') {
+                    return format!(
+                        "{}://[redacted]@{}",
+                        &trimmed[..scheme_end],
+                        &after[at + 1..]
+                    );
+                }
+            }
+            trimmed.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Fallible audit sink invoked synchronously before wire dispatch (F4) and
+/// after each completed intermediate redirect hop (F7).
+pub trait ConnectAuditSink {
+    /// Persist one applied pacing record BEFORE opening a socket (F4).
+    ///
+    /// # Errors
+    /// Returning `AuditError` aborts the request before any network I/O.
+    fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError>;
+
+    /// Persist `Action` + `Effect` for an intermediate redirect hop that
+    /// actually completed on the wire before the next hop is validated or
+    /// refused (F7).
+    ///
+    /// # Errors
+    /// Returning `AuditError` aborts before following the redirect.
+    fn on_hop(&mut self, _hop: &ConnectOutcome) -> Result<(), AuditError> {
+        Ok(())
+    }
+}
+
+/// No-op audit sink for direct library callers of [`connect_bounded`].
+pub struct NoopAuditSink;
+
+impl ConnectAuditSink for NoopAuditSink {
+    fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
+        Ok(())
+    }
+}
+
+/// Shared audit sink used by both the CLI (`src/main.rs`) and the reasoner
+/// loop (`src/reasoner.rs`) so F4 and F7 audit semantics never diverge.
+pub struct RunAuditSink<'a> {
+    pub audit: &'a mut AuditLog,
+    pub state: &'a mut State,
+    pub max_output_bytes: usize,
+}
+
+impl ConnectAuditSink for RunAuditSink<'_> {
+    fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
+        self.audit.append_pacing(record).map(|_| ())
+    }
+
+    fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
+        let safe_url = strip_url_query(&hop.url);
+        let effect = connect_effect_summary(hop, self.max_output_bytes);
+        self.audit
+            .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+        let entry = self
+            .state
+            .add(
+                Provenance::Observed,
+                &format!("connect_bounded {safe_url} {effect}"),
+            )
+            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
+        self.audit.append_effect(&effect, Some(&entry.id))?;
+        Ok(())
+    }
+}
+
+/// Optional pacing and audit context for one `connect_bounded` call (ADR-014, F4, F7).
+pub struct ConnectPacing<'a> {
+    pub pacer: Option<&'a mut Pacer>,
+    pub proposed_delay_ms: Option<u64>,
+    pub origin_class: Option<OriginClass>,
+    pub window_end_unix: Option<u64>,
+    pub audit: &'a mut dyn ConnectAuditSink,
+}
+
 /// Connect runner abstraction: the real impl goes over the scope transport, fakes in tests.
 pub trait ConnectRunner {
     /// Perform one bounded GET of `url`.
@@ -70,6 +217,60 @@ pub trait ConnectRunner {
     /// # Errors
     /// Returns `ConnectError` on invalid URL, refused origin, transport, or timeout.
     fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError>;
+
+    /// Perform one bounded GET with deterministic pacing and fallible audit
+    /// callbacks (ADR-014, F4).
+    ///
+    /// Default implementation enforces hop-0 pacing against `pacing.pacer` when
+    /// provided, propagates `pacing.audit.on_pacing` errors BEFORE invoking
+    /// [`ConnectRunner::connect`], and delegates transport I/O to `connect`.
+    ///
+    /// # Errors
+    /// Returns `ConnectError` on audit failure, pacing refusal, invalid URL,
+    /// refused origin, transport, or timeout.
+    fn connect_with_pacer(
+        &self,
+        url: &str,
+        dry_run: bool,
+        pacing: ConnectPacing<'_>,
+    ) -> Result<ConnectOutcome, ConnectError> {
+        let ConnectPacing {
+            mut pacer,
+            proposed_delay_ms,
+            origin_class,
+            window_end_unix,
+            audit,
+        } = pacing;
+        if let Some(p) = pacer.as_deref_mut() {
+            let parsed = parse_http_url(url).map_err(|e| sanitize_http_error(e, None))?;
+            let rec = p.plan_request(&PacingRequest {
+                origin: &parsed.origin,
+                origin_class: origin_class.unwrap_or(OriginClass::Connect),
+                proposed_delay_ms,
+                now_unix: crate::scope::now_unix(),
+                dry_run,
+                window_end_unix,
+            })?;
+            if !dry_run && rec.actual_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(rec.actual_delay_ms));
+            }
+            // F4: audit error aborts BEFORE any dispatch to `self.connect`.
+            audit.on_pacing(&rec)?;
+            if !dry_run && let Some(end_unix) = window_end_unix {
+                let now = crate::scope::now_unix();
+                if now > end_unix {
+                    return Err(ConnectError::WindowRefused(format!(
+                        "outside owner authorization window after sleep: now={now} end={end_unix}"
+                    )));
+                }
+            }
+        }
+        let outcome = self.connect(url, dry_run)?;
+        if let Some(p) = pacer {
+            p.record_response_status(outcome.status);
+        }
+        Ok(outcome)
+    }
 }
 
 /// Real connect runner bound to a scope.
@@ -81,67 +282,153 @@ impl ConnectRunner for ScopeConnector<'_> {
     fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
         connect_bounded(self.scope, url, dry_run)
     }
+
+    fn connect_with_pacer(
+        &self,
+        url: &str,
+        dry_run: bool,
+        pacing: ConnectPacing<'_>,
+    ) -> Result<ConnectOutcome, ConnectError> {
+        connect_bounded_paced(self.scope, url, dry_run, pacing)
+    }
 }
 
 /// Perform one bounded GET of `raw_url` from the scoped target's network position.
 ///
-/// The origin must be in `scope.connect_allowlist`; redirects are followed at
-/// most `MAX_REDIRECTS` hops and every redirect origin must itself be allowlisted.
-/// `dry_run` returns the request that would be sent without spawning anything.
+/// The origin must be in `scope.connect_allowlist` or `scope.osint_allowlist`;
+/// redirects are followed at most `MAX_REDIRECTS` hops, every redirect origin
+/// must itself be allowlisted in the same class, and `https->http` downgrades
+/// are refused. `dry_run` returns the request that would be sent without
+/// spawning anything.
 ///
 /// # Errors
-/// Returns `ConnectError` on invalid URL, refused origin/scheme, unsupported
-/// transport, timeout, or malformed response.
+/// Returns `ConnectError` on invalid URL, refused origin/scheme/pacing,
+/// unsupported transport, timeout, or malformed response.
 pub fn connect_bounded(
     scope: &Scope,
     raw_url: &str,
     dry_run: bool,
 ) -> Result<ConnectOutcome, ConnectError> {
-    // Defense in depth (ADR-011): the reasoner gates every step, but the
-    // window invariant must not depend on any single caller. In live mode a
-    // valid, unexpired authorization window is required even for read-only
-    // connects.
+    let mut noop = NoopAuditSink;
+    connect_bounded_paced(
+        scope,
+        raw_url,
+        dry_run,
+        ConnectPacing {
+            pacer: None,
+            proposed_delay_ms: None,
+            origin_class: None,
+            window_end_unix: scope.window.map(|w| w.end_unix),
+            audit: &mut noop,
+        },
+    )
+}
+
+/// Paced variant of [`connect_bounded`] used by the CLI and reasoner loop (ADR-014).
+///
+/// Enforces authoritative `scope.pacing` config (F3), fallible pre-dispatch
+/// pacing audit (F4), per-hop authorization window re-checks (F5), and
+/// intermediate redirect hop auditing (F7).
+///
+/// # Errors
+/// Returns `ConnectError` on scope/audit/window/allowlist/pacing/downgrade
+/// refusal, invalid URL, unsupported transport, timeout, or malformed response.
+pub fn connect_bounded_paced(
+    scope: &Scope,
+    raw_url: &str,
+    dry_run: bool,
+    mut pacing: ConnectPacing<'_>,
+) -> Result<ConnectOutcome, ConnectError> {
+    // F9: reject malformed allowlists or pacing config even for library callers.
+    scope
+        .validate()
+        .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
+    // Defense in depth (ADR-011): check owner window before any URL/origin work.
     scope
         .check_window(crate::scope::now_unix())
         .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
-    let first = parse_http_url(raw_url)?;
-    check_origin(scope, &first.origin)?;
-    if dry_run {
-        return Ok(ConnectOutcome {
-            url: first.raw.clone(),
-            final_url: first.raw.clone(),
-            origin: first.origin.clone(),
-            hops: Vec::new(),
-            status: 0,
-            status_line: "dry-run: request not sent".to_string(),
-            headers: String::new(),
-            body: build_request(&first),
-            truncated: false,
-            dry_run: true,
-        });
+    let first = parse_http_url(raw_url).map_err(|e| sanitize_http_error(e, None))?;
+    let first_class = check_origin(scope, &first.origin)?;
+    if first_class == OriginClass::Osint && scope.pacing.is_none() {
+        return Err(ConnectError::PacingRefused(
+            PacingError::PacingRequiredForOsint,
+        ));
     }
+
+    // F3: `scope.pacing` is always authoritative; a caller-supplied pacer can
+    // never weaken scope bounds (rebuild from scope config + caller counts).
+    let mut local_pacer = reconcile_scope_pacer(scope, pacing.pacer.as_deref_mut())?;
+    let mut active_pacer: Option<&mut Pacer> = pacing.pacer.or(local_pacer.as_mut());
+
+    apply_pacing_step(
+        scope,
+        active_pacer.as_deref_mut(),
+        &PacingStepInput {
+            origin: &first.origin,
+            origin_class: first_class,
+            proposed_delay_ms: pacing.proposed_delay_ms,
+            dry_run,
+        },
+        pacing.audit,
+    )?;
+
+    if dry_run {
+        return Ok(build_dry_run_outcome(&first));
+    }
+
     let mut current = first.clone();
     let mut hops: Vec<String> = Vec::new();
     let (status, status_line, headers, body, truncated) = loop {
+        // F5: re-check owner authorization window immediately before EVERY
+        // wire dispatch (hop 0 and every redirect hop), regardless of pacer/delay.
+        scope
+            .check_window(crate::scope::now_unix())
+            .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
         let request = build_request(&current);
-        let (raw, clean_eof) = http_get(scope, &current, &request)?;
-        let parsed = parse_response(&current, &raw, scope.max_output_bytes, clean_eof)?;
+        let (raw, clean_eof) = http_get(scope, &current, &request).map_err(|e| match e {
+            ConnectError::Http(he) => {
+                ConnectError::Http(sanitize_http_error(he, Some(&current.origin)))
+            }
+            other => other,
+        })?;
+        let parsed = parse_response(&current, &raw, scope.max_output_bytes, clean_eof)
+            .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
+        if let Some(p) = active_pacer.as_deref_mut() {
+            p.record_response_status(parsed.0);
+        }
         if !is_redirect(parsed.0) {
             break parsed;
         }
-        if hops.len() >= MAX_REDIRECTS {
-            return Err(HttpError::InvalidUrl(format!(
-                "redirect limit exceeded ({MAX_REDIRECTS}) at {}",
-                current.raw
-            ))
-            .into());
-        }
+        // Nit 1: a headerless 3xx terminates here regardless of hop count.
         let Some(location) = header_value(&parsed.2, "location") else {
             break parsed;
         };
-        let next_raw = resolve_location(&current, &location)?;
-        let next = parse_http_url(&next_raw)?;
-        check_origin(scope, &next.origin)?;
+        // F7: record this completed wire GET before validating/refusing the
+        // next hop so redirect refusals never erase a GET that already ran.
+        let hop_outcome = build_hop_outcome(&current, &hops, &parsed);
+        pacing.audit.on_hop(&hop_outcome)?;
+        if hops.len() >= MAX_REDIRECTS {
+            return Err(ConnectError::TooManyRedirects {
+                max: MAX_REDIRECTS,
+                origin: current.origin,
+            });
+        }
+        let next = validate_redirect_hop(scope, &current, first_class, &location)?;
+        // P2-1: re-check owner window before debiting pacing budget for the redirect hop.
+        scope
+            .check_window(crate::scope::now_unix())
+            .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
+        apply_pacing_step(
+            scope,
+            active_pacer.as_deref_mut(),
+            &PacingStepInput {
+                origin: &next.origin,
+                origin_class: first_class,
+                proposed_delay_ms: None,
+                dry_run: false,
+            },
+            pacing.audit,
+        )?;
         hops.push(current.raw.clone());
         current = next;
     };
@@ -159,9 +446,143 @@ pub fn connect_bounded(
     })
 }
 
-fn check_origin(scope: &Scope, origin: &str) -> Result<(), ConnectError> {
+fn reconcile_scope_pacer(
+    scope: &Scope,
+    caller: Option<&mut Pacer>,
+) -> Result<Option<Pacer>, ConnectError> {
+    let Some(scope_cfg) = &scope.pacing else {
+        return Ok(None);
+    };
+    scope_cfg.validate()?;
+    match caller {
+        Some(c) => {
+            if c.config() != scope_cfg {
+                *c = Pacer::from_counts(scope_cfg, c.snapshot_counts());
+            }
+            Ok(None)
+        }
+        None => Ok(Some(Pacer::new(scope_cfg))),
+    }
+}
+
+fn build_dry_run_outcome(first: &HttpUrl) -> ConnectOutcome {
+    let mut preview_url = first.clone();
+    preview_url.path = strip_url_query(&first.path).to_string();
+    ConnectOutcome {
+        url: strip_url_query(&first.raw).to_string(),
+        final_url: strip_url_query(&first.raw).to_string(),
+        origin: first.origin.clone(),
+        hops: Vec::new(),
+        status: 0,
+        status_line: "dry-run: request not sent".to_string(),
+        headers: String::new(),
+        body: build_request(&preview_url),
+        truncated: false,
+        dry_run: true,
+    }
+}
+
+fn build_hop_outcome(
+    current: &HttpUrl,
+    hops: &[String],
+    parsed: &(u16, String, String, String, bool),
+) -> ConnectOutcome {
+    let safe = strip_url_query(&current.raw).to_string();
+    ConnectOutcome {
+        url: safe.clone(),
+        final_url: safe,
+        origin: current.origin.clone(),
+        hops: hops.to_vec(),
+        status: parsed.0,
+        status_line: parsed.1.clone(),
+        headers: parsed.2.clone(),
+        body: parsed.3.clone(),
+        truncated: parsed.4,
+        dry_run: false,
+    }
+}
+
+struct PacingStepInput<'a> {
+    origin: &'a str,
+    origin_class: OriginClass,
+    proposed_delay_ms: Option<u64>,
+    dry_run: bool,
+}
+
+fn apply_pacing_step(
+    scope: &Scope,
+    pacer: Option<&mut Pacer>,
+    input: &PacingStepInput<'_>,
+    audit: &mut dyn ConnectAuditSink,
+) -> Result<(), ConnectError> {
+    let Some(p) = pacer else {
+        return Ok(());
+    };
+    let rec = p.plan_request(&PacingRequest {
+        origin: input.origin,
+        origin_class: input.origin_class,
+        proposed_delay_ms: input.proposed_delay_ms,
+        now_unix: crate::scope::now_unix(),
+        dry_run: input.dry_run,
+        window_end_unix: scope.window.map(|w| w.end_unix),
+    })?;
+    if !input.dry_run && rec.actual_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(rec.actual_delay_ms));
+    }
+    // F4: persist pacing record BEFORE post-sleep checks and BEFORE wire
+    // dispatch; an audit failure immediately aborts with zero network I/O.
+    audit.on_pacing(&rec)?;
+    if !input.dry_run && rec.actual_delay_ms > 0 {
+        let now = crate::scope::now_unix();
+        // Re-check owner window and circadian Refuse policy after sleep.
+        scope
+            .check_window(now)
+            .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
+        if let Some(pacing_cfg) = &scope.pacing
+            && let Some(cal) = &pacing_cfg.circadian
+            && cal.off_hours_policy == OffHoursPolicy::Refuse
+        {
+            let _ = cal.evaluate(now)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_redirect_hop(
+    scope: &Scope,
+    current: &HttpUrl,
+    first_class: OriginClass,
+    location: &str,
+) -> Result<HttpUrl, ConnectError> {
+    let next_raw =
+        resolve_location(current, location).map_err(|e| ConnectError::InvalidRedirect {
+            origin: current.origin.clone(),
+            reason: sanitize_http_error(e, Some(&current.origin)).to_string(),
+        })?;
+    let next = parse_http_url(&next_raw).map_err(|e| ConnectError::InvalidRedirect {
+        origin: current.origin.clone(),
+        reason: sanitize_http_error(e, None).to_string(),
+    })?;
+    if current.scheme == "https" && next.scheme == "http" {
+        return Err(ConnectError::SchemeDowngrade {
+            from: current.origin.clone(),
+            to: next.origin,
+        });
+    }
+    let next_class = check_origin(scope, &next.origin)?;
+    if next_class != first_class {
+        return Err(ConnectError::CrossClassRedirect {
+            from_class: first_class.as_str(),
+            to_class: next_class.as_str(),
+            to: next.origin,
+        });
+    }
+    Ok(next)
+}
+
+fn check_origin(scope: &Scope, origin: &str) -> Result<OriginClass, ConnectError> {
     scope
-        .check_connect_origin(origin)
+        .classify_connect_origin(origin)
         .map_err(|_| ConnectError::OriginNotAllowlisted(origin.to_string()))
 }
 
@@ -876,5 +1297,402 @@ Connection: close\r\n\r\nedge-web01 ok",
         let err = connect_bounded(&scope, "http://h.internal/x", false).unwrap_err();
         assert!(matches!(err, ConnectError::TransportUnsupported(_)));
         assert!(err.to_string().contains("direct-tcpip"));
+    }
+
+    #[test]
+    fn osint_origin_requires_pacing_and_enforces_budget_and_cross_class_redirect() {
+        use crate::pacing::PacingConfig;
+
+        struct VecSink(Vec<PacingRecord>);
+        impl ConnectAuditSink for VecSink {
+            fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
+                self.0.push(record.clone());
+                Ok(())
+            }
+        }
+
+        let port = one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nosint-data",
+        );
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.osint_allowlist = vec![format!("http://127.0.0.1:{port}")];
+
+        // Without pacing config, OSINT origin refuses closed.
+        let err =
+            connect_bounded(&scope, &format!("http://127.0.0.1:{port}/ct"), false).unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::PacingRefused(PacingError::PacingRequiredForOsint)
+        ));
+
+        // With explicit pacing (budget=1), first fetch succeeds and records delay; second refused.
+        let pacing_cfg = PacingConfig {
+            max_requests: 1,
+            max_requests_per_origin: 1,
+            min_delay_ms: 1,
+            max_delay_ms: 10,
+            pareto_alpha: 1.5,
+            burst_size: 2,
+            burst_cooldown_multiplier: 2.0,
+            backoff_factor: 2.0,
+            seed: Some(7),
+            circadian: None,
+        };
+        scope.pacing = Some(pacing_cfg.clone());
+        let mut pacer = Pacer::new(&pacing_cfg);
+        let mut sink = VecSink(Vec::new());
+        let out = connect_bounded_paced(
+            &scope,
+            &format!("http://127.0.0.1:{port}/ct"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut pacer),
+                proposed_delay_ms: Some(0),
+                origin_class: Some(OriginClass::Osint),
+                window_end_unix: None,
+                audit: &mut sink,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert!(out.body.contains("osint-data"));
+        assert_eq!(sink.0.len(), 1);
+        assert!(sink.0[0].actual_delay_ms >= 1);
+
+        // Second call hits budget exhaustion pre-spawn.
+        let mut noop = NoopAuditSink;
+        let err2 = connect_bounded_paced(
+            &scope,
+            &format!("http://127.0.0.1:{port}/ct"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut pacer),
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Osint),
+                window_end_unix: None,
+                audit: &mut noop,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err2,
+            ConnectError::PacingRefused(PacingError::BudgetExhausted { used: 1, max: 1 })
+        ));
+    }
+
+    #[test]
+    fn https_to_http_redirect_downgrade_and_cross_class_redirect_refused() {
+        use crate::pacing::PacingConfig;
+
+        // Even if BOTH https and http origins are allowlisted, https -> http downgrade is refused.
+        let (tls_port, ca_pem) = tls_one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:80/downgraded\r\nConnection: close\r\n\r\n",
+        );
+        let ca_file = write_temp_ca("downgrade", tls_port, &ca_pem);
+        let mut scope = https_scope(tls_port, Some(ca_file.clone()));
+        scope
+            .connect_allowlist
+            .push("http://localhost:80".to_string());
+        let err = connect_bounded(
+            &scope,
+            &format!("https://localhost:{tls_port}/start"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::SchemeDowngrade { .. }),
+            "expected SchemeDowngrade, got {err:?}"
+        );
+        let _ = std::fs::remove_file(ca_file);
+
+        // OSINT origin redirecting into an allowlisted internal connect origin is refused.
+        let osint_port = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:18080/api/v1/status\r\nConnection: close\r\n\r\n",
+        );
+        let mut scope2 = Scope::default_lab();
+        scope2.transport = TransportConfig::Direct;
+        scope2.osint_allowlist = vec![format!("http://127.0.0.1:{osint_port}")];
+        scope2.connect_allowlist = vec!["http://127.0.0.1:18080".to_string()];
+        scope2.pacing = Some(PacingConfig {
+            max_requests: 5,
+            max_requests_per_origin: 5,
+            min_delay_ms: 0,
+            max_delay_ms: 5,
+            ..PacingConfig::default()
+        });
+        let err2 = connect_bounded(
+            &scope2,
+            &format!("http://127.0.0.1:{osint_port}/pivot"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, ConnectError::CrossClassRedirect { .. }),
+            "expected CrossClassRedirect, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn f1_sanitize_http_error_strips_query_tokens_from_bad_response_msg() {
+        let canary = concat!("qval_", "canary_f1_msg");
+        let raw = HttpError::BadResponse(
+            format!("https://host.invalid:443/p?q={canary}"),
+            format!("unexpected redirect https://user:{canary}@other.invalid/a#frag={canary}"),
+        );
+        let safe = sanitize_http_error(raw, Some("https://host.invalid:443"));
+        let text = safe.to_string();
+        assert!(
+            !text.contains(canary),
+            "leaked query/fragment/userinfo: {text}"
+        );
+
+        // Hostile 302 Location with fragment in port must yield InvalidRedirect without leaking canary.
+        let port = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://host.invalid:80#frag=canary_loc_99\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let scope = direct_scope(port);
+        let err =
+            connect_bounded(&scope, &format!("http://127.0.0.1:{port}/r"), false).unwrap_err();
+        assert!(
+            matches!(err, ConnectError::InvalidRedirect { .. }),
+            "got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("canary_loc_99"),
+            "redirect error leaked fragment: {err}"
+        );
+    }
+
+    #[test]
+    fn f3_scope_pacing_overrides_permissive_caller_pacer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::pacing::PacingConfig;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let _bg = thread::spawn(move || {
+            for _ in 0..20 {
+                if listener.accept().is_ok() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.osint_allowlist = vec![format!("http://127.0.0.1:{port}")];
+        // Scope refuses closed (max_requests = 0).
+        scope.pacing = Some(PacingConfig {
+            max_requests: 0,
+            max_requests_per_origin: 0,
+            ..PacingConfig::default()
+        });
+        // Caller tries to pass a permissive pacer with budget = 10.
+        let mut permissive = Pacer::new(&PacingConfig {
+            max_requests: 10,
+            max_requests_per_origin: 10,
+            min_delay_ms: 0,
+            max_delay_ms: 5,
+            ..PacingConfig::default()
+        });
+        let mut noop = NoopAuditSink;
+        let err = connect_bounded_paced(
+            &scope,
+            &format!("http://127.0.0.1:{port}/ct"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut permissive),
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Osint),
+                window_end_unix: None,
+                audit: &mut noop,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::PacingRefused(PacingError::BudgetExhausted { used: 0, max: 0 })
+            ),
+            "expected scope-enforced BudgetExhausted(0/0), got {err:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn f4_failing_audit_sink_aborts_before_any_http_dispatch() {
+        use std::cell::Cell;
+
+        use crate::pacing::PacingConfig;
+
+        struct FailingSink;
+        impl ConnectAuditSink for FailingSink {
+            fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
+                Err(AuditError::Io(std::io::Error::other("disk full")))
+            }
+        }
+
+        struct CountingRunner(Cell<usize>);
+        impl ConnectRunner for CountingRunner {
+            fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+                self.0.set(self.0.get() + 1);
+                Ok(ConnectOutcome {
+                    url: url.to_string(),
+                    final_url: url.to_string(),
+                    origin: "http://127.0.0.1:18090".to_string(),
+                    hops: Vec::new(),
+                    status: 200,
+                    status_line: "HTTP/1.1 200 OK".to_string(),
+                    headers: String::new(),
+                    body: "ok".to_string(),
+                    truncated: false,
+                    dry_run,
+                })
+            }
+        }
+
+        let cfg = PacingConfig {
+            max_requests: 5,
+            max_requests_per_origin: 5,
+            min_delay_ms: 0,
+            max_delay_ms: 5,
+            ..PacingConfig::default()
+        };
+        let mut pacer = Pacer::new(&cfg);
+        let runner = CountingRunner(Cell::new(0));
+        let mut sink = FailingSink;
+        let err = runner
+            .connect_with_pacer(
+                "http://127.0.0.1:18090/osint/v1/ct-logs",
+                false,
+                ConnectPacing {
+                    pacer: Some(&mut pacer),
+                    proposed_delay_ms: None,
+                    origin_class: Some(OriginClass::Osint),
+                    window_end_unix: None,
+                    audit: &mut sink,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::Audit(_)), "got {err:?}");
+        assert_eq!(
+            runner.0.get(),
+            0,
+            "HTTP dispatch must not run after audit error"
+        );
+
+        // Also test real `connect_bounded_paced` path against a live listener.
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let _bg = thread::spawn(move || {
+            for _ in 0..10 {
+                if listener.accept().is_ok() {
+                    hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.osint_allowlist = vec![format!("http://127.0.0.1:{port}")];
+        scope.pacing = Some(cfg);
+        let mut sink2 = FailingSink;
+        let err2 = connect_bounded_paced(
+            &scope,
+            &format!("http://127.0.0.1:{port}/ct"),
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Osint),
+                window_end_unix: None,
+                audit: &mut sink2,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, ConnectError::Audit(_)), "got {err2:?}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "wire connect must not occur when on_pacing fails"
+        );
+    }
+
+    #[test]
+    fn f5_window_expiry_mid_redirect_chain_blocks_next_hop_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::scope::Window;
+
+        // Hop 1 target listener: must NEVER receive a connection after window expires.
+        let hop1_hits = Arc::new(AtomicUsize::new(0));
+        let hop1_hits_bg = Arc::clone(&hop1_hits);
+        let hop1_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop1_port = hop1_listener.local_addr().unwrap().port();
+        hop1_listener.set_nonblocking(true).unwrap();
+        let _bg1 = thread::spawn(move || {
+            for _ in 0..30 {
+                if hop1_listener.accept().is_ok() {
+                    hop1_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        // Hop 0 listener: waits 2.2s (guaranteed past end_unix = now + 1)
+        // before replying 302 to hop1 and shutting down write cleanly (FIN).
+        let hop0_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop0_port = hop0_listener.local_addr().unwrap().port();
+        let _bg0 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop0_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                thread::sleep(Duration::from_millis(2200));
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop1_port}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+                let _ = conn.shutdown(std::net::Shutdown::Write);
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let now = crate::scope::now_unix();
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![
+            format!("http://127.0.0.1:{hop0_port}"),
+            format!("http://127.0.0.1:{hop1_port}"),
+        ];
+        // Window is valid for hop 0 now, but expires during hop 0's response wait.
+        scope.window = Some(Window {
+            start_unix: now.saturating_sub(5),
+            end_unix: now.saturating_add(1),
+        });
+        let err = connect_bounded(
+            &scope,
+            &format!("http://127.0.0.1:{hop0_port}/start"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::WindowRefused(_)),
+            "expected WindowRefused before hop 1 dispatch, got {err:?}"
+        );
+        assert_eq!(
+            hop1_hits.load(Ordering::SeqCst),
+            0,
+            "hop 1 must never be dispatched after window expired"
+        );
     }
 }

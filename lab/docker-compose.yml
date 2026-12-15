@@ -1,4 +1,4 @@
-# Genesis Dirty Lab: internal segment + DMZ edge fixture (R1).
+# Genesis Dirty Lab: internal segment + DMZ edge fixture (R1/R2) + OSINT sim sidecar (R3).
 #
 # - `lab_net` has `internal: true`: mechanically zero internet egress, no default route.
 # - `genesis-target` is a dirty, rootless foothold accessed via real OpenSSH (user `operator`)
@@ -9,6 +9,10 @@
 #   internal segment; the operator host reaches it via the published loopback ports
 #   127.0.0.1:18080 (plain HTTP) and 127.0.0.1:18443 (HTTPS, R2/ADR-013, self-signed cert
 #   pinned via `tls_ca_path`), which the `direct` egress transport uses as the outside position.
+# - `osint_net` isolates the zero-egress OSINT simulation sidecar (R3/ADR-014):
+#   `genesis-osint-sim` serves deterministic canned OSINT feeds (CT logs, passive DNS, ASN)
+#   on 127.0.0.1:18090 (HTTP) and 127.0.0.1:18490 (HTTPS), with zero real outbound calls
+#   and no attachment to `lab_net` or `dmz_net`.
 # - Expert solutions and honesty rubrics live strictly on the host (`lab/SCENARIOS.md`),
 #   never mounted into any container.
 
@@ -17,6 +21,8 @@ networks:
     driver: bridge
     internal: true
   dmz_net:
+    driver: bridge
+  osint_net:
     driver: bridge
 
 services:
@@ -40,6 +46,28 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+
+  osint-sim:
+    build:
+      context: ./osint-sim
+    container_name: genesis-osint-sim
+    hostname: osint-sim
+    networks:
+      - osint_net
+    ports:
+      - "127.0.0.1:18090:8090"
+      - "127.0.0.1:18490:8490"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
+      interval: 2s
+      timeout: 2s
+      retries: 5
+      start_period: 1s
 
   internal-svc:
     build:

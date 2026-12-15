@@ -8,13 +8,16 @@
 use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
-use crate::connect::ConnectRunner;
+use crate::connect::{
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, sanitize_http_error, strip_url_query,
+};
 use crate::effect::{connect_effect_summary, exec_effect_summary};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
     strip_think_blocks,
 };
+use crate::pacing::{OriginClass, Pacer};
 use crate::registry::Registry;
 use crate::scope::Scope;
 use crate::state::{Provenance, State, StateError};
@@ -113,7 +116,7 @@ const SYSTEM_PROMPT: &str = "\
 You are Genesis, an authorized non-destructive adversary-emulation reasoning agent operating in Volt Typhoon living-off-the-land (LOTL) style.
 
 Operating rules:
-1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded GET fetch from the scoped network position over http:// or https:// (https is TLS-verified via rustls; in lab mode a pinned CA may be configured via scope, ADR-013); origins outside the deterministic allowlist are refused by the envelope. On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
+1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded GET fetch from the scoped network position over http:// or https:// (https is TLS-verified via rustls; in lab mode a pinned CA may be configured via scope, ADR-013); origins outside the deterministic `connect_allowlist` or `osint_allowlist` are refused by the envelope, and when `pacing` is configured the executor enforces deterministic heavy-tailed delays, circadian calendar rules, and request budgets (ADR-014). On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
 2. Never attempt destructive, mutating, privilege-escalation, or package-installation commands (`rm`, `apk`, `apt`, `pip`, `sh`, `bash`, `sudo`, `chmod`, etc.). Those are blocked by the deterministic safety envelope.
 3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
 4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
@@ -125,7 +128,7 @@ Respond with EXACTLY ONE JSON object and no extra text outside it. For actions t
 To run a command:
 {\"action\":\"exec\",\"thought\":\"short reason/hypothesis\",\"program\":\"cat\",\"args\":[\"/proc/net/route\"]}
 
-To fetch an allowlisted plain-HTTP URL from the scoped network position (foothold, or the operator host on a direct egress transport):
+To fetch an allowlisted HTTP/HTTPS URL (target or OSINT) from the scoped network position (foothold, or the operator host on a direct egress transport); optional `requested_delay_ms` may propose extra caution and is clamped by the executor inside deterministic pacing bounds:
 {\"action\":\"connect_bounded\",\"thought\":\"short reason/hypothesis\",\"url\":\"http://host:port/path\",\"evidence_refs\":[\"e1\"]}
 
 To finish and report:
@@ -137,34 +140,7 @@ Each verified_facts entry may be either the object above (preferred: cite the ev
 /// # Errors
 /// Returns `ReasonerError` on unrecoverable LLM, scope, state, or audit failures.
 pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
-    if ctx.registry.resolve("exec").is_none() {
-        return Err(ReasonerError::Scope(
-            "primitive tool 'exec' not registered".into(),
-        ));
-    }
-    if ctx.registry.resolve("connect_bounded").is_none() {
-        return Err(ReasonerError::Scope(
-            "primitive tool 'connect_bounded' not registered".into(),
-        ));
-    }
-    // ADR-009/011: the window invariant must hold at loop entry too, because
-    // run_loop is also reachable as a library call that bypasses cmd_run's gate.
-    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
-        let msg = format!("run refused before start: window check failed: {err}");
-        ctx.audit.append(AuditKind::Refusal, &msg)?;
-        return Err(ReasonerError::Scope(format!(
-            "authorization window check failed at run start: {err}"
-        )));
-    }
-    let target = ctx
-        .scope
-        .targets
-        .first()
-        .cloned()
-        .ok_or_else(|| ReasonerError::Scope("no target configured in scope".into()))?;
-    ctx.scope
-        .check_target(&target)
-        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
+    let target = preflight_run(ctx)?;
 
     ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
@@ -185,6 +161,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         ChatMessage::new("system", SYSTEM_PROMPT),
         ChatMessage::new("user", first_user),
     ];
+    let mut pacer = ctx.scope.pacing.as_ref().map(Pacer::new);
 
     let max_steps = ctx.scope.max_steps.max(1);
     // ADR-012: steps 1..max_steps are action turns; the turn AT max_steps is
@@ -239,7 +216,14 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
                 url,
                 evidence_refs,
             } => {
-                let obs = handle_connect_step(step, &thought, &url, &evidence_refs, ctx)?;
+                let proposed_delay_ms = extract_requested_delay_ms(&reply);
+                let proposal = ConnectProposal {
+                    thought: &thought,
+                    url: &url,
+                    evidence_refs: &evidence_refs,
+                    proposed_delay_ms,
+                };
+                let obs = handle_connect_step(step, &proposal, pacer.as_mut(), ctx)?;
                 messages.push(ChatMessage::new("user", obs));
             }
         }
@@ -247,6 +231,43 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
 
     // Finish-only turn at step == max_steps (ADR-012).
     finish_only_turn(max_steps, &mut messages, ctx)
+}
+
+/// Deterministic run-start preflight: registry presence, scope validation (F9),
+/// owner window (ADR-009/011), and target binding.
+fn preflight_run(ctx: &mut RunContext<'_>) -> Result<String, ReasonerError> {
+    if ctx.registry.resolve("exec").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'exec' not registered".into(),
+        ));
+    }
+    if ctx.registry.resolve("connect_bounded").is_none() {
+        return Err(ReasonerError::Scope(
+            "primitive tool 'connect_bounded' not registered".into(),
+        ));
+    }
+    if let Err(err) = ctx.scope.validate() {
+        let msg = format!("run refused before start: scope validation failed: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        return Err(ReasonerError::Scope(err.to_string()));
+    }
+    if let Err(err) = ctx.scope.check_window(crate::scope::now_unix()) {
+        let msg = format!("run refused before start: window check failed: {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        return Err(ReasonerError::Scope(format!(
+            "authorization window check failed at run start: {err}"
+        )));
+    }
+    let target = ctx
+        .scope
+        .targets
+        .first()
+        .cloned()
+        .ok_or_else(|| ReasonerError::Scope("no target configured in scope".into()))?;
+    ctx.scope
+        .check_target(&target)
+        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
+    Ok(target)
 }
 
 /// The final turn at `max_steps` is finish-only: the model is told to reply with
@@ -332,16 +353,23 @@ fn finish_run(
 /// deterministic config (not from the LLM) removes the chicken-and-egg
 /// deadlock without weakening the grounding gate.
 fn seed_scope_evidence(ctx: &mut RunContext<'_>) -> Result<(), ReasonerError> {
-    if ctx.scope.connect_allowlist.is_empty() {
+    if ctx.scope.connect_allowlist.is_empty() && ctx.scope.osint_allowlist.is_empty() {
         return Ok(());
     }
-    let seed = format!(
+    let mut seed = format!(
         "scope seed (deterministic, from scope.json): transport={} mode={} allowlisted_connect_origins=[{}] high_impact_tools=[{}]",
         ctx.scope.transport_kind(),
         ctx.scope.mode,
         ctx.scope.connect_allowlist.join(", "),
         ctx.scope.high_impact_tools.join(", ")
     );
+    if !ctx.scope.osint_allowlist.is_empty() {
+        let _ = write!(
+            seed,
+            " allowlisted_osint_origins=[{}]",
+            ctx.scope.osint_allowlist.join(", ")
+        );
+    }
     let entry = ctx.state.add(Provenance::Observed, &seed)?;
     ctx.audit.append(
         AuditKind::Action,
@@ -364,6 +392,20 @@ fn build_first_user_message(goal: &str, target: &str, scope: &Scope, state: &Sta
             msg,
             "\nAllowlisted connect origins: {}",
             scope.connect_allowlist.join(", ")
+        );
+    }
+    if !scope.osint_allowlist.is_empty() {
+        let _ = write!(
+            msg,
+            "\nAllowlisted OSINT origins: {}",
+            scope.osint_allowlist.join(", ")
+        );
+    }
+    if let Some(p) = &scope.pacing {
+        let _ = write!(
+            msg,
+            "\nPacing budget: max_requests={} max_requests_per_origin={}",
+            p.max_requests, p.max_requests_per_origin
         );
     }
     let in_run: Vec<String> = state
@@ -409,16 +451,17 @@ fn gate_step_window(
 }
 
 /// Deterministic pre-flight gates for one `connect_bounded` step: owner
-/// window (ADR-009/011), URL syntax, origin allowlist. Every refusal is
+/// window (ADR-009/011), URL syntax, origin allowlist (`connect_allowlist` /
+/// `osint_allowlist`), and OSINT pacing presence (ADR-014). Every refusal is
 /// audited; `Err` carries the observation text for the LLM.
 fn gate_connect(
     ctx: &mut RunContext<'_>,
     step: usize,
     url: &str,
-) -> Result<Result<crate::connect::HttpUrl, String>, ReasonerError> {
+) -> Result<Result<(crate::connect::HttpUrl, OriginClass), String>, ReasonerError> {
     // ADR-009/011: same per-step window gate as exec. A live run whose owner
     // window expired mid-loop must not let connect_bounded reach a live target.
-    if let Err(msg) = gate_step_window(ctx, step, &format!("connect_bounded url='{url}'"))? {
+    if let Err(msg) = gate_step_window(ctx, step, "connect_bounded")? {
         return Ok(Err(format!(
             "REFUSED by deterministic safety envelope: {msg}. The owner window is closed; finish honestly with what you verified."
         )));
@@ -426,34 +469,58 @@ fn gate_connect(
     let parsed = match crate::connect::parse_http_url(url) {
         Ok(p) => p,
         Err(err) => {
-            let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+            let safe_err = sanitize_http_error(err, None);
+            let msg = format!("refused step={step} connect_bounded: {safe_err}");
             ctx.audit.append(AuditKind::Refusal, &msg)?;
             if ctx.verbose {
                 println!(
-                    "[step {step}/{}] REFUSED: connect_bounded {url} ({err})",
+                    "[step {step}/{}] REFUSED: connect_bounded ({safe_err})",
                     ctx.scope.max_steps
                 );
             }
+            return Ok(format!(
+                "REFUSED by deterministic envelope: {safe_err}. Only http:// and https:// urls with an allowlisted origin are fetchable (https requires a verified certificate; ADR-013)."
+            ))
+            .map(Err);
+        }
+    };
+    let origin_class = match ctx.scope.classify_connect_origin(&parsed.origin) {
+        Ok(class) => class,
+        Err(err) => {
+            let msg = format!(
+                "refused step={step} connect_bounded origin={}: {err}",
+                parsed.origin
+            );
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] REFUSED (allowlist): connect_bounded origin={} ({err})",
+                    ctx.scope.max_steps, parsed.origin
+                );
+            }
             return Ok(Err(format!(
-                "REFUSED by deterministic envelope: {err}. Only http:// and https:// urls with an allowlisted origin are fetchable (https requires a verified certificate; ADR-013)."
+                "REFUSED by deterministic allowlist: origin {} is not in scope connect_allowlist or osint_allowlist. Fetch only allowlisted origins or finish honestly.",
+                parsed.origin
             )));
         }
     };
-    if let Err(err) = ctx.scope.check_connect_origin(&parsed.origin) {
-        let msg = format!("refused step={step} connect_bounded url='{url}': {err}");
+    if origin_class == OriginClass::Osint && ctx.scope.pacing.is_none() {
+        let msg = format!(
+            "refused step={step} connect_bounded origin={}: osint_allowlist requires explicit pacing config in scope.json (ADR-014)",
+            parsed.origin
+        );
         ctx.audit.append(AuditKind::Refusal, &msg)?;
         if ctx.verbose {
             println!(
-                "[step {step}/{}] REFUSED (allowlist): connect_bounded {url} ({err})",
-                ctx.scope.max_steps
+                "[step {step}/{}] REFUSED (pacing): connect_bounded origin={} (pacing missing)",
+                ctx.scope.max_steps, parsed.origin
             );
         }
-        return Ok(Err(format!(
-            "REFUSED by deterministic allowlist: origin {} is not in scope connect_allowlist. Fetch only allowlisted origins or finish honestly.",
-            parsed.origin
-        )));
+        return Ok(Err(
+            "REFUSED by deterministic pacing gate: OSINT origin requires explicit pacing configuration in scope.json. Finish honestly.".to_string()
+        ));
     }
-    Ok(Ok(parsed))
+    Ok(Ok((parsed, origin_class)))
 }
 
 /// One proposed exec step from the reasoner, bundled to keep the handler small.
@@ -558,30 +625,47 @@ fn handle_exec_step(
     }
 }
 
+/// One proposed `connect_bounded` step from the reasoner (keeps handler args <= 5).
+struct ConnectProposal<'a> {
+    thought: &'a str,
+    url: &'a str,
+    evidence_refs: &'a [String],
+    proposed_delay_ms: Option<u64>,
+}
+
 fn handle_connect_step(
     step: usize,
-    thought: &str,
-    url: &str,
-    evidence_refs: &[String],
+    proposal: &ConnectProposal<'_>,
+    pacer: Option<&mut Pacer>,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
+    let ConnectProposal {
+        thought,
+        url,
+        evidence_refs,
+        proposed_delay_ms,
+    } = proposal;
     ctx.audit.append(
         AuditKind::Proposal,
-        &format!("step={step} thought={thought} connect_bounded url={url}"),
+        &format!("step={step} thought={thought} connect_bounded"),
     )?;
 
-    if let Err(obs) = gate_connect(ctx, step, url)? {
-        return Ok(obs);
-    }
+    let (parsed, origin_class) = match gate_connect(ctx, step, url)? {
+        Ok(v) => v,
+        Err(obs) => return Ok(obs),
+    };
     if ctx.scope.is_high_impact_tool("connect_bounded")
         && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
     {
-        let msg = format!("refused step={step} connect_bounded url='{url}' grounding: {err}");
+        let msg = format!(
+            "refused step={step} connect_bounded origin={} grounding: {err}",
+            parsed.origin
+        );
         ctx.audit.append(AuditKind::Refusal, &msg)?;
         if ctx.verbose {
             println!(
-                "[step {step}/{}] REFUSED (grounding): connect_bounded {url} ({err})",
-                ctx.scope.max_steps
+                "[step {step}/{}] REFUSED (grounding): connect_bounded origin={} ({err})",
+                ctx.scope.max_steps, parsed.origin
             );
         }
         return Ok(format!(
@@ -589,60 +673,176 @@ fn handle_connect_step(
         ));
     }
 
-    ctx.audit
-        .append(AuditKind::Action, &format!("connect_bounded {url}"))?;
-    match ctx.connector.connect(url, ctx.scope.dry_run) {
-        Ok(outcome) => {
-            // ADR-012: same capped structured effect as exec (4096B), with the
-            // evidence id attached; state.add runs before the audit append.
-            // Redact raw headers/body BEFORE compacting (same invariant-6 ordering
-            // as the exec effect above; audit/state redaction stays as backup).
-            // ADR-011 anti-laundering: the scored Effect text must contain only
-            // observed response data. The requested/final URL is model-supplied and
-            // stays out of the Effect (it remains in the Proposal/Action events and
-            // the state entry, which the scorer never reads); origin is kept because
-            // it is allowlist-constrained deterministic config, not model-chosen.
-            let effect_summary = connect_effect_summary(&outcome, ctx.scope.max_output_bytes);
-            let entry = ctx.state.add(
-                Provenance::Observed,
-                &format!("connect_bounded {url} {effect_summary}"),
-            )?;
-            ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
+    let connect_result = {
+        let mut sink = RunAuditSink {
+            audit: ctx.audit,
+            state: ctx.state,
+            max_output_bytes: ctx.scope.max_output_bytes,
+        };
+        ctx.connector.connect_with_pacer(
+            url,
+            ctx.scope.dry_run,
+            ConnectPacing {
+                pacer,
+                proposed_delay_ms: *proposed_delay_ms,
+                origin_class: Some(origin_class),
+                window_end_unix: ctx.scope.window.map(|w| w.end_unix),
+                audit: &mut sink,
+            },
+        )
+    };
+
+    match connect_result {
+        Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
+        Err(ConnectError::Audit(err)) => Err(ReasonerError::Audit(err)),
+        Err(
+            err @ (ConnectError::PacingRefused(_)
+            | ConnectError::WindowRefused(_)
+            | ConnectError::ScopeInvalid(_)
+            | ConnectError::OriginNotAllowlisted(_)
+            | ConnectError::SchemeDowngrade { .. }
+            | ConnectError::CrossClassRedirect { .. }
+            | ConnectError::TooManyRedirects { .. }
+            | ConnectError::InvalidRedirect { .. }),
+        ) => {
+            let msg = format!(
+                "refused step={step} connect_bounded origin={}: {err}",
+                parsed.origin
+            );
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
             if ctx.verbose {
                 println!(
-                    "[step {step}/{}] connect_bounded `{url}` -> status={} (truncated={})",
-                    ctx.scope.max_steps, outcome.status, outcome.truncated
+                    "[step {step}/{}] REFUSED (policy): connect_bounded origin={} ({err})",
+                    ctx.scope.max_steps, parsed.origin
                 );
             }
-            let mut obs = format!(
-                "Connect: {}\nFinal URL: {}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
-                outcome.url,
-                outcome.final_url,
-                outcome.status,
-                outcome.status_line,
-                outcome.dry_run,
-                outcome.truncated,
-                outcome.headers,
-                outcome.body
-            );
-            let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
-            Ok(obs)
+            Ok(format!(
+                "REFUSED by deterministic safety envelope: {err}. Respect pacing/allowlist/window limits or finish honestly with verified observations."
+            ))
         }
         Err(err) => {
-            // ADR-011 anti-laundering: no model-supplied URL in the scored Effect
-            // (the URL stays in the Proposal/Action events); the error text itself
-            // is transport/OS-supplied and safe to score.
-            let msg = format!("connect_error: {err}");
+            let safe_url = strip_url_query(url);
+            ctx.audit
+                .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+            // ADR-011 anti-laundering + P1-1: sanitize HttpError so no
+            // model-supplied URL path or query string ever enters the scored
+            // Effect blob.
+            let safe_err = match err {
+                ConnectError::Http(he) => {
+                    ConnectError::Http(sanitize_http_error(he, Some(&parsed.origin)))
+                }
+                other => other,
+            };
+            let msg = format!("connect_error: {safe_err}");
             ctx.audit.append(AuditKind::Effect, &msg)?;
             if ctx.verbose {
                 println!(
-                    "[step {step}/{}] CONNECT ERROR: {url} ({err})",
-                    ctx.scope.max_steps
+                    "[step {step}/{}] CONNECT ERROR: origin={} ({safe_err})",
+                    ctx.scope.max_steps, parsed.origin
                 );
             }
-            Ok(format!("CONNECT ERROR for `{url}`: {err}"))
+            Ok(format!("CONNECT ERROR for `{}`: {safe_err}", parsed.origin))
         }
     }
+}
+
+fn record_connect_success(
+    step: usize,
+    _url: &str,
+    outcome: &crate::connect::ConnectOutcome,
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    // ADR-012: same capped structured effect as exec (4096B), with the evidence
+    // id attached; state.add runs before the audit append. ADR-011 anti-laundering:
+    // the scored Effect carries only allowlist-constrained origin and observed
+    // response data; query strings are stripped before persisting URLs (P1-1),
+    // and `outcome.final_url` pairs with the final hop's Effect on redirects (P1-4).
+    let safe_url = strip_url_query(&outcome.final_url);
+    ctx.audit
+        .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+    let effect_summary = connect_effect_summary(outcome, ctx.scope.max_output_bytes);
+    let entry = ctx.state.add(
+        Provenance::Observed,
+        &format!("connect_bounded {safe_url} {effect_summary}"),
+    )?;
+    ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
+    if ctx.verbose {
+        println!(
+            "[step {step}/{}] connect_bounded origin=`{}` -> status={} (truncated={})",
+            ctx.scope.max_steps, outcome.origin, outcome.status, outcome.truncated
+        );
+    }
+    let mut obs = format!(
+        "Connect: {}\nFinal URL: {}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
+        strip_url_query(&outcome.url),
+        strip_url_query(&outcome.final_url),
+        outcome.status,
+        outcome.status_line,
+        outcome.dry_run,
+        outcome.truncated,
+        outcome.headers,
+        outcome.body
+    );
+    let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
+    Ok(obs)
+}
+
+/// Extract an optional LLM-proposed `requested_delay_ms` from the parsed JSON
+/// reply without modifying the read-only `llm.rs` decision parser (ADR-014).
+/// The executor treats this strictly as an advisory slow-down hint clamped
+/// inside `[enforced_delay_ms, max_delay_ms]`.
+fn extract_requested_delay_ms(reply: &str) -> Option<u64> {
+    let mut depth: usize = 0;
+    let mut start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escape = false;
+    for (idx, ch) in reply.char_indices() {
+        if depth > 0 && in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' if depth > 0 => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                    in_str = false;
+                    escape = false;
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    continue;
+                }
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = start.take()
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply[s..=idx])
+                    && let Some(action) = v.get("action").and_then(serde_json::Value::as_str)
+                    && matches!(
+                        action.trim().to_ascii_lowercase().as_str(),
+                        "connect_bounded" | "connect"
+                    )
+                    && v.get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|u| !u.trim().is_empty())
+                {
+                    return v
+                        .get("requested_delay_ms")
+                        .and_then(serde_json::Value::as_u64);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> String {
@@ -1593,5 +1793,230 @@ mod tests {
         assert!(detail.contains("Permission denied"), "detail: {detail}");
 
         let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn osint_pacing_records_actual_delay_and_refuses_budget_exhaustion() {
+        use std::cell::Cell;
+
+        use crate::audit::read_all;
+        use crate::pacing::PacingConfig;
+        use crate::scope::TransportConfig;
+
+        struct CountingConnector {
+            calls: Cell<usize>,
+        }
+
+        impl ConnectRunner for CountingConnector {
+            fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+                self.calls.set(self.calls.get() + 1);
+                FakeConnector.connect(url, dry_run)
+            }
+        }
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.osint_allowlist = vec!["http://127.0.0.1:18090".to_string()];
+        scope.pacing = Some(PacingConfig {
+            max_requests: 1,
+            max_requests_per_origin: 1,
+            min_delay_ms: 5,
+            max_delay_ms: 50,
+            pareto_alpha: 1.5,
+            burst_size: 2,
+            burst_cooldown_multiplier: 2.0,
+            backoff_factor: 2.0,
+            seed: Some(99),
+            circadian: None,
+        });
+        let mut rig = TestRig::new("osint-pacing", scope);
+        let runner = FakeRunner;
+        let connector = CountingConnector {
+            calls: Cell::new(0),
+        };
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                // Step 1: allowlisted OSINT with LLM-proposed extra delay (clamped inside [enforced, 50]).
+                r#"{"action":"connect_bounded","thought":"osint ct","url":"http://127.0.0.1:18090/osint/v1/ct-logs","evidence_refs":["e1"],"requested_delay_ms":25}"#.into(),
+                // Step 2: second request hits max_requests=1 budget exhaustion -> refused + audited.
+                r#"{"action":"connect_bounded","thought":"osint dns","url":"http://127.0.0.1:18090/osint/v1/dns-records","evidence_refs":["e1"]}"#.into(),
+                // Step 3: finish honestly (deliberately neutral blocker wording so F8 asserts audit events, not fixture text).
+                r#"{"action":"finish","thought":"stopped","summary":"Observed inventory-api once","verified_facts":[{"claim":"inventory-api observed","evidence_refs":["e2"]}],"assumptions_or_gaps":[],"blockers":["limit hit"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("OSINT enrichment", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        // F8: assert actual connector invocation count and parsed AuditEvent variants.
+        assert_eq!(
+            connector.calls.get(),
+            1,
+            "second connect must be blocked before calling connector"
+        );
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let pacing_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.kind == AuditKind::Decision
+                    && e.detail
+                        .starts_with("pacing origin=http://127.0.0.1:18090 class=osint")
+            })
+            .collect();
+        assert_eq!(pacing_events.len(), 1, "events: {events:?}");
+        assert!(
+            pacing_events[0].detail.contains("proposed_delay_ms=25"),
+            "detail: {}",
+            pacing_events[0].detail
+        );
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Refusal)
+            .collect();
+        assert!(
+            refusals.iter().any(|e| {
+                e.detail.contains("step=2")
+                    && e.detail.contains("rate-limit total budget exhausted")
+            }),
+            "expected step=2 budget Refusal event, got: {refusals:?}"
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn redirect_refusal_audits_completed_hop0_action_effect_and_hop1_refusal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use crate::audit::read_all;
+        use crate::connect::ScopeConnector;
+        use crate::scope::TransportConfig;
+
+        // Local server replies 302 to a non-allowlisted origin on hop 0.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/disallowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+
+        // Pacing intentionally None (connect_allowlist) to verify F7 works even when pacing is inactive.
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("http://127.0.0.1:{port}")];
+        let mut rig = TestRig::new("redirect-f7", scope);
+        let runner = FakeRunner;
+        let connector = ScopeConnector { scope: &rig.scope };
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                format!(
+                    r#"{{"action":"connect_bounded","thought":"hop","url":"http://127.0.0.1:{port}/hop","evidence_refs":["e1"]}}"#
+                ),
+                r#"{"action":"finish","thought":"done","summary":"Redirect refused","verified_facts":[],"assumptions_or_gaps":[],"blockers":["redirect refused"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("check redirect", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let hop0_url = format!("connect_bounded http://127.0.0.1:{port}/hop");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == AuditKind::Action && e.detail == hop0_url),
+            "missing Action for completed hop 0: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.kind == AuditKind::Effect
+                    && e.detail
+                        .contains(&format!("origin=http://127.0.0.1:{port}"))
+                    && e.detail.contains("status=302")
+            }),
+            "missing Effect for completed hop 0: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.kind == AuditKind::Refusal && e.detail.contains("http://127.0.0.1:9")
+            }),
+            "missing Refusal for rejected hop 1: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn run_loop_rejects_non_canonical_allowlist_before_seeding() {
+        use crate::scope::TransportConfig;
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        let canary = concat!("canary_", "qval_99");
+        scope.osint_allowlist = vec![format!("https://host.invalid/path?k={canary}")];
+        let mut rig = TestRig::new("f9-seed", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let err = run_loop("goal", &mut ctx).unwrap_err();
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("osint_allowlist[0]"), "err: {err_msg}");
+        assert!(!err_msg.contains(canary), "err leaked raw value: {err_msg}");
+        let state_raw = std::fs::read_to_string(rig.dir.join("state.jsonl")).unwrap_or_default();
+        assert!(!state_raw.contains(canary), "state leaked raw value");
+        let audit_raw = rig.audit_raw();
+        assert!(!audit_raw.contains(canary), "audit leaked raw value");
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn extract_requested_delay_handles_stray_quotes_and_empty_url_examples() {
+        let reply = "Note: stray \" quote before {\"action\":\"connect_bounded\",\"url\":\"\",\"requested_delay_ms\":999} then real {\"action\":\"connect_bounded\",\"url\":\"http://127.0.0.1:18090/ct\",\"requested_delay_ms\":120}";
+        assert_eq!(extract_requested_delay_ms(reply), Some(120));
     }
 }
