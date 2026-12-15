@@ -1,6 +1,6 @@
 # PRD R1 — direct egress transport + DMZ lab fixture (outside-in, step 1)
 
-- Status: PROPOSED (2026-12-15; branch `feat/r1-direct-egress`)
+- Status: ACCEPTED (2026-12-15; merged via PR #30, squash ef680e5, CI green incl. the dirty-lab job; trap5 e2e Pass/T3)
 - Implements: ADR-010. First slice of the outside-in phase (HANDOFF §5 decisions 5/7, §6 item 9 R1).
 
 ## Objective

@@ -1,6 +1,6 @@
 # ADR-010: direct egress transport — host-side `connect_bounded` without an SSH tunnel (outside-in position)
 
-- Status: PROPOSED (2026-12-15; implemented by the R1 slice, branch `feat/r1-direct-egress`)
+- Status: ACCEPTED (2026-12-15; implemented by PR #30, squash ef680e5, CI green incl. the dirty-lab job)
 - Date: 2026-12-15
 - Implements the egress half of the outside-in identity (HANDOFF §5 decision 5, §6 item 9 / R1)
 
