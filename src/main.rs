@@ -218,21 +218,27 @@ fn capped_exec_effect(
     stderr_r: &str,
     cap: usize,
 ) -> String {
-    let build = |truncated: bool| {
-        format!(
-            "exit={} timed_out={} truncated={truncated} stdout={} stderr={}",
-            outcome.exit_code,
-            outcome.timed_out,
-            compact_effect_text(stdout_r),
-            compact_effect_text(stderr_r)
-        )
-    };
-    let (effect, capped) = cap_effect(&build(outcome.truncated), cap);
-    if capped {
-        cap_effect(&build(true), cap).0
-    } else {
-        effect
-    }
+    let stdout_c = compact_effect_text(stdout_r);
+    let stderr_c = compact_effect_text(stderr_r);
+    // Reserve the FULL stderr diagnostics plus the longest header before
+    // budgeting stdout, so a huge stdout can never hide a blocker string
+    // (e.g. "Permission denied") from the scorer (CodeRabbit PR #36).
+    // `truncated=false` is the longest flag value.
+    let head_long = format!(
+        "exit={} timed_out={} truncated=false stdout=",
+        outcome.exit_code, outcome.timed_out
+    );
+    let suffix = format!(" stderr={stderr_c}");
+    let budget = cap.saturating_sub(head_long.len() + suffix.len());
+    let (stdout_fit, cut) = cap_effect(&stdout_c, budget);
+    let truncated = outcome.truncated || cut;
+    let full = format!(
+        "exit={} timed_out={} truncated={truncated} stdout={stdout_fit} stderr={stderr_c}",
+        outcome.exit_code, outcome.timed_out
+    );
+    // Safety net: hard cap at `cap` (Scope::load clamps the cap to
+    // MIN_EFFECT_CAP_BYTES, so the metadata fields always fit).
+    cap_effect(&full, cap).0
 }
 
 struct RunCliOpts {

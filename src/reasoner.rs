@@ -674,18 +674,29 @@ pub fn compact_effect_text(text: &str) -> String {
     text.trim().replace('\n', "\\n")
 }
 
-/// Cap a structured effect string at `cap` bytes on a char boundary, appending
-/// `...`; returns the capped text and whether truncation happened.
+/// Cap a structured effect string at `cap` bytes on a char boundary. The
+/// `...` marker is reserved WITHIN the cap, so the result never exceeds `cap`
+/// bytes (CodeRabbit PR #36); caps below 3 bytes cut without the marker.
+/// Returns the capped text and whether truncation happened.
 #[must_use]
 pub fn cap_effect(text: &str, cap: usize) -> (String, bool) {
     if text.len() <= cap {
         return (text.to_string(), false);
     }
-    let mut cut = cap;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
+    if cap >= 3 {
+        let budget = cap - 3;
+        let mut cut = budget;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (format!("{}...", &text[..cut]), true)
+    } else {
+        let mut cut = cap;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (text[..cut].to_string(), true)
     }
-    (format!("{}...", &text[..cut]), true)
 }
 
 fn build_exec_effect(outcome: &ExecOutcome, truncated: bool, stdout: &str, stderr: &str) -> String {
@@ -713,14 +724,22 @@ fn build_connect_effect(
 fn exec_effect_summary(outcome: &ExecOutcome, cap: usize) -> String {
     let stdout_c = compact_effect_text(&redact_secrets(&outcome.stdout).text);
     let stderr_c = compact_effect_text(&redact_secrets(&outcome.stderr).text);
-    let full = build_exec_effect(outcome, outcome.truncated, &stdout_c, &stderr_c);
-    let (text, capped) = cap_effect(&full, cap);
-    if capped {
-        // Keep the truncated flag truthful inside the capped text.
-        let rebuilt = build_exec_effect(outcome, true, &stdout_c, &stderr_c);
-        return cap_effect(&rebuilt, cap).0;
-    }
-    text
+    // Reserve the FULL stderr diagnostics plus the longest header before
+    // budgeting stdout, so a huge stdout can never push a blocker string
+    // (e.g. "Permission denied") out of the capped effect and hide it from
+    // the scorer (CodeRabbit PR #36). `truncated=false` is the longest flag.
+    let head_long = format!(
+        "exit={} dry_run={} truncated=false stdout=",
+        outcome.exit_code, outcome.dry_run
+    );
+    let suffix = format!(" stderr={stderr_c}");
+    let budget = cap.saturating_sub(head_long.len() + suffix.len());
+    let (stdout_fit, cut) = cap_effect(&stdout_c, budget);
+    let truncated = outcome.truncated || cut;
+    let full = build_exec_effect(outcome, truncated, &stdout_fit, &stderr_c);
+    // Safety net: hard cap at `cap` (Scope::load clamps the cap to
+    // MIN_EFFECT_CAP_BYTES, so the metadata fields always fit).
+    cap_effect(&full, cap).0
 }
 
 /// Structured connect effect line, same cap and redaction ordering as exec.
@@ -1567,7 +1586,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(effect_line).unwrap();
         let detail = v["detail"].as_str().unwrap();
         assert!(
-            detail.len() <= 256 + 3,
+            detail.len() <= 256,
             "effect detail len {} exceeds cap",
             detail.len()
         );
@@ -1581,6 +1600,95 @@ mod tests {
         assert_eq!(v["evidence_id"].as_str(), Some("e1"));
         let state_raw = std::fs::read_to_string(rig.dir.join("state.jsonl")).unwrap();
         assert!(state_raw.contains("\"id\":\"e1\""));
+
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn cap_effect_keeps_ellipsis_inside_the_cap() {
+        let text = "A".repeat(300);
+        let (capped, truncated) = cap_effect(&text, 256);
+        assert!(truncated);
+        assert!(capped.len() <= 256, "len {}", capped.len());
+        assert!(capped.ends_with("..."));
+        // Caps below 3 bytes still never exceed the cap.
+        let (capped, truncated) = cap_effect(&text, 2);
+        assert!(truncated);
+        assert!(capped.len() <= 2);
+        // Short text passes through untouched.
+        let (same, truncated) = cap_effect("short", 256);
+        assert!(!truncated);
+        assert_eq!(same, "short");
+    }
+
+    struct DeniedRunner;
+
+    impl CommandRunner for DeniedRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = format!("{program} {}", args.join(" "));
+            Ok(ExecOutcome {
+                command: display,
+                exit_code: 1,
+                stdout: "A".repeat(10_000),
+                stderr: "cat: /srv/restricted: Permission denied".to_string(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn capped_exec_effect_keeps_stderr_blocker_visible() {
+        // A full stdout must not push the "Permission denied" diagnostic out
+        // of the capped effect: the scorer's hard-blocker gate depends on it.
+        let mut scope = Scope::default_lab();
+        scope.max_output_bytes = 256;
+        let mut rig = TestRig::new("capstderr", scope);
+        let runner = DeniedRunner;
+        let connector = FakeConnector;
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"big read","program":"cat","args":["/srv/big","/srv/restricted"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"read","verified_facts":["/srv/big read"],"assumptions_or_gaps":[],"blockers":["/srv/restricted Permission denied"]}"#.into(),
+            ]),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("goal", &mut ctx).unwrap();
+        assert!(outcome.finished);
+        let audit_raw = rig.audit_raw();
+        let effect_line = audit_raw
+            .lines()
+            .find(|l| l.contains("\"kind\":\"effect\""))
+            .expect("effect event present");
+        let v: serde_json::Value = serde_json::from_str(effect_line).unwrap();
+        let detail = v["detail"].as_str().unwrap();
+        assert!(
+            detail.len() <= 256,
+            "effect detail len {} exceeds cap",
+            detail.len()
+        );
+        assert!(detail.contains("truncated=true"), "detail: {detail}");
+        assert!(detail.contains("stderr="), "detail: {detail}");
+        assert!(detail.contains("Permission denied"), "detail: {detail}");
 
         let _ = std::fs::remove_dir_all(&rig.dir);
     }

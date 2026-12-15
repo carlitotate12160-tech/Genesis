@@ -256,7 +256,13 @@ fn redact_report(report: &FinishReport) -> FinishReport {
             FactClaim::Text(t) => FactClaim::Text(redact_secrets(t).text),
             FactClaim::Refs(r) => FactClaim::Refs(crate::report::RefFact {
                 claim: redact_secrets(&r.claim).text,
-                evidence_refs: r.evidence_refs.clone(),
+                // Invariant 6 covers refs too: a finish reply can stuff a
+                // secret-shaped string into evidence_refs (CodeRabbit PR #36).
+                evidence_refs: r
+                    .evidence_refs
+                    .iter()
+                    .map(|rf| redact_secrets(rf).text)
+                    .collect(),
             }),
         }
     };

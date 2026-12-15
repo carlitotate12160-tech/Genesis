@@ -63,7 +63,16 @@ fn state_and_audit_redact_secrets_before_persisting() {
     let report = FinishReport {
         thought: "t".into(),
         summary: format!("found jwt {jwt}"),
-        verified_facts: vec![format!("password={password} observed").into()],
+        verified_facts: vec![
+            format!("password={password} observed").into(),
+            // Structured claim: a secret-shaped string inside evidence_refs
+            // must be redacted too, while a valid id like "e2" passes through
+            // (CodeRabbit PR #36).
+            genesis::report::FactClaim::Refs(genesis::report::RefFact {
+                claim: "ops-jump01 observed".into(),
+                evidence_refs: vec!["e2".to_string(), format!("PASSWORD={password}")],
+            }),
+        ],
         assumptions_or_gaps: vec![],
         blockers: vec![],
     };
@@ -77,6 +86,18 @@ fn state_and_audit_redact_secrets_before_persisting() {
     assert!(raw.contains("[REDACTED:aws-access-key-id]"));
     assert!(raw.contains("[REDACTED:jwt]"));
     assert!(raw.contains("[redacted x"));
+
+    // Structured evidence_refs are redacted per-entry; valid ids survive.
+    let report_line = raw
+        .lines()
+        .find(|l| l.contains("\"kind\":\"report\""))
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(report_line).unwrap();
+    let refs = v["report"]["verified_facts"][1]["evidence_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(refs[0].as_str().unwrap(), "e2");
+    assert_eq!(refs[1].as_str().unwrap(), "[REDACTED:password]");
 
     let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
     assert!(!state_raw.contains(&password));

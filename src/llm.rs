@@ -356,7 +356,13 @@ pub fn parse_agent_decision(raw: &str) -> Result<AgentDecision, LlmError> {
     let mut last_err = String::new();
     for json_slice in &candidates {
         match serde_json::from_str::<RawDecision>(json_slice) {
-            Ok(parsed) => return finish_parse(parsed),
+            // Continue past semantic errors too (e.g. an example
+            // `{"action":"exec"}` missing `program`): a later candidate may be
+            // the real decision (CodeRabbit PR #36).
+            Ok(parsed) => match finish_parse(parsed) {
+                Ok(decision) => return Ok(decision),
+                Err(e) => last_err = format!("invalid decision: {e}"),
+            },
             Err(e) => last_err = format!("invalid JSON: {e}"),
         }
     }
@@ -704,6 +710,22 @@ mod tests {
                     vec![FactClaim::from("uid=1000(operator)")]
                 );
                 assert_eq!(report.blockers, vec!["/srv/restricted Permission denied"]);
+            }
+            _ => panic!("expected finish"),
+        }
+    }
+
+    #[test]
+    fn parse_continues_past_semantically_invalid_candidate() {
+        // First object deserializes but is not a valid decision (exec without
+        // `program`); the parser must still try the later valid finish object
+        // (CodeRabbit PR #36).
+        let raw = r#"Example: {"action":"exec"} Actual: {"action":"finish","summary":"done","verified_facts":["read"]}"#;
+        let decision = parse_agent_decision(raw).unwrap();
+        match decision {
+            AgentDecision::Finish(report) => {
+                assert_eq!(report.summary, "done");
+                assert_eq!(report.verified_facts, vec![FactClaim::from("read")]);
             }
             _ => panic!("expected finish"),
         }

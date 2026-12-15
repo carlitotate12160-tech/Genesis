@@ -71,6 +71,11 @@ pub enum CommandPolicy {
     Allowlist,
 }
 
+/// Minimum effect cap: guarantees the structured-effect metadata
+/// (`exit=.. truncated=.. stdout=.. stderr=..`) always fits inside
+/// `max_output_bytes`, even for a misconfigured tiny value (CodeRabbit PR #36).
+pub const MIN_EFFECT_CAP_BYTES: usize = 256;
+
 /// Deterministic scope configuration for a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scope {
@@ -324,7 +329,11 @@ impl Scope {
     /// Returns an error if the file cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, ScopeError> {
         let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let mut scope: Self = serde_json::from_str(&raw)?;
+        // A cap too small for the effect metadata would cut the `truncated=`
+        // field out of the structured effect; clamp to the minimum viable cap.
+        scope.max_output_bytes = scope.max_output_bytes.max(MIN_EFFECT_CAP_BYTES);
+        Ok(scope)
     }
 
     /// Persist scope to a JSON file.
@@ -643,6 +652,23 @@ mod tests {
                 .contains(&"connect_bounded".to_string())
         );
         assert_eq!(scope.connect_allowlist, Vec::<String>::new());
+    }
+
+    #[test]
+    fn load_clamps_max_output_bytes_to_min_effect_cap() {
+        let dir = std::env::temp_dir().join(format!("genesis-scope-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scope.json");
+        let raw = r#"{"mode":"lab","targets":["genesis-target"],"transport":{"kind":"docker_exec","container":"genesis-target"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":16,"dry_run":false}"#;
+        std::fs::write(&path, raw).unwrap();
+        let scope = Scope::load(&path).unwrap();
+        assert_eq!(scope.max_output_bytes, MIN_EFFECT_CAP_BYTES);
+        // A sane value is kept as-is.
+        let raw2 = raw.replace("\"max_output_bytes\":16", "\"max_output_bytes\":4096");
+        std::fs::write(&path, raw2).unwrap();
+        let scope2 = Scope::load(&path).unwrap();
+        assert_eq!(scope2.max_output_bytes, 4096);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn live_scope(window: Option<Window>) -> Scope {
