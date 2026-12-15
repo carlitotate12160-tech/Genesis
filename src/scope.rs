@@ -73,7 +73,7 @@ pub enum CommandPolicy {
 
 /// Minimum effect cap: guarantees the structured-effect metadata
 /// (`exit=.. truncated=.. stdout=.. stderr=..`) always fits inside
-/// `max_output_bytes`, even for a misconfigured tiny value (CodeRabbit PR #36).
+/// `max_output_bytes`, even for a misconfigured tiny value (PR #36 review).
 pub const MIN_EFFECT_CAP_BYTES: usize = 256;
 
 /// Deterministic scope configuration for a run.

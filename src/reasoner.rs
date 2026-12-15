@@ -676,7 +676,7 @@ pub fn compact_effect_text(text: &str) -> String {
 
 /// Cap a structured effect string at `cap` bytes on a char boundary. The
 /// `...` marker is reserved WITHIN the cap, so the result never exceeds `cap`
-/// bytes (CodeRabbit PR #36); caps below 3 bytes cut without the marker.
+/// bytes (PR #36 review); caps below 3 bytes cut without the marker.
 /// Returns the capped text and whether truncation happened.
 #[must_use]
 pub fn cap_effect(text: &str, cap: usize) -> (String, bool) {
@@ -1590,7 +1590,10 @@ mod tests {
             "effect detail len {} exceeds cap",
             detail.len()
         );
-        assert!(detail.ends_with("..."), "detail: {detail}");
+        // stdout is cut with the ellipsis inside the cap; the reserved stderr
+        // tail stays intact at the end of the line.
+        assert!(detail.contains("..."), "detail: {detail}");
+        assert!(detail.ends_with("stderr="), "detail: {detail}");
         assert!(detail.contains("truncated=true"), "detail: {detail}");
         assert!(
             detail.starts_with("exit=0 dry_run=false"),
