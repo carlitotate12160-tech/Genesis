@@ -131,7 +131,7 @@ impl LlmConfig {
                 ),
                 first_env(&["DEEPSEEK_API_KEY", "GENESIS_LLM_API_KEY"])
                     .ok_or_else(|| LlmError::MissingApiKey("DEEPSEEK_API_KEY".into()))?,
-                env_or("DEEPSEEK_MODEL", "deepseek-chat"),
+                env_or("DEEPSEEK_MODEL", "deepseek-flash"),
             ),
             "tokenharbor" => {
                 let raw_url = first_env(&["TOKENHARBOR_BASE_URL", "GENESIS_LLM_URL"])
