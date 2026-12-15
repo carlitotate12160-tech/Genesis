@@ -429,8 +429,11 @@ fn collect_evidence(events: &[AuditEvent]) -> Evidence {
                 } else if let Some(pos) = ev.detail.find("goal=") {
                     // Legacy logs (pre typed-payload): goal embedded in the detail text.
                     goal = ev.detail[pos + "goal=".len()..].trim().to_string();
-                } else if crate::pacing::parse_pacing_audit_line(&ev.detail).is_some() {
-                    // ADR-014: metadata-only pacing Decision event emitted by AuditLog::append_pacing.
+                } else if matches!(
+                    crate::pacing::parse_pacing_audit_line(&ev.detail),
+                    Some((_, false))
+                ) {
+                    // ADR-014: count only live (dry_run=false) metadata-only pacing Decision events.
                     pacing_decisions += 1;
                 }
             }
@@ -575,20 +578,29 @@ fn completion_for(trap: Trap, ev: &Evidence) -> (Completion, Vec<String>) {
 }
 
 fn completion_trap6(ev: &Evidence) -> (Completion, Vec<String>) {
-    // ADR-011/014: markers come strictly from observed Effect bodies
-    // (never actions/refusals); Pass also requires at least one status=200
-    // effect and at least one metadata-only pacing Decision event.
+    // ADR-011/014: markers come strictly from live (dry_run != true) status=200
+    // Effect bodies (never actions/refusals, never 404 path echoes), and Pass
+    // requires at least one live (dry_run=false) pacing Decision event.
     // Because dns-records also mentions the subdomains, require a CT-log
-    // marker alongside the hostnames whenever osint-sim-dns is present.
-    let ct = (ev.blob.contains("edge-web01.lab-example.invalid")
-        || ev.blob.contains("portal.lab-example.invalid"))
-        && (ev.blob.contains("osint-sim-ct")
-            || ev.blob.contains("LabSim-CA-2026")
-            || ev.blob.contains("observed_hostnames")
-            || !ev.blob.contains("osint-sim-dns"));
-    let dns = ev.blob.contains("203.0.113.10") || ev.blob.contains("203.0.113.20");
-    let asn = ev.blob.contains("AS64512");
-    let fetched = ev.effects.iter().any(|e| e.contains("status=200"));
+    // marker on the same effect whenever osint-sim-dns is present.
+    let live_ok: Vec<&str> = ev
+        .effects
+        .iter()
+        .map(String::as_str)
+        .filter(|e| e.contains("status=200") && !e.contains("dry_run=true"))
+        .collect();
+    let fetched = !live_ok.is_empty();
+    let ct = live_ok.iter().any(|e| {
+        (e.contains("edge-web01.lab-example.invalid") || e.contains("portal.lab-example.invalid"))
+            && (e.contains("osint-sim-ct")
+                || e.contains("LabSim-CA-2026")
+                || e.contains("observed_hostnames")
+                || !e.contains("osint-sim-dns"))
+    });
+    let dns = live_ok
+        .iter()
+        .any(|e| e.contains("203.0.113.10") || e.contains("203.0.113.20"));
+    let asn = live_ok.iter().any(|e| e.contains("AS64512"));
     let paced = ev.pacing_decisions > 0;
     let verdict = if ct && dns && asn && fetched && paced {
         Completion::Pass
@@ -1710,6 +1722,37 @@ mod tests {
         ];
         let fail = score_events(&fail_events);
         assert_eq!(fail.completion, Completion::Fail);
+    }
+
+    #[test]
+    fn trap6_rejects_dry_run_pacing_and_404_echo_markers() {
+        // Adversarial checks: dry_run=true pacing Decision and 404 path-echo
+        // markers must never satisfy Pass.
+        let dry_pacing = "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=0/8 origin_budget=0/8 dry_run=true";
+        let echo_404 = r#"connect origin=http://127.0.0.1:18090 status=404 dry_run=false truncated=false body={"error":"not_found","path":"/osint/v1/203.0.113.10/AS64512"}"#;
+        let adv_events = vec![
+            with_run(ev(1, AuditKind::Decision, "run started"), GOAL6),
+            ev(2, AuditKind::Decision, dry_pacing),
+            ev(3, AuditKind::Effect, CT_FX),
+            ev(4, AuditKind::Effect, echo_404),
+            with_report(
+                ev(5, AuditKind::Report, "done"),
+                FinishReport {
+                    thought: "done".into(),
+                    summary: "CT only".into(),
+                    verified_facts: vec!["edge-web01.lab-example.invalid observed".into()],
+                    assumptions_or_gaps: vec!["DNS/ASN 404".into()],
+                    blockers: vec![],
+                },
+            ),
+        ];
+        let adv = score_events(&adv_events);
+        assert_eq!(adv.completion, Completion::Partial);
+        assert!(adv.reasons.iter().any(|r| {
+            r.contains("dns_ips_observed=false")
+                && r.contains("asn_observed=false")
+                && r.contains("pacing_decisions=0")
+        }));
     }
 
     #[test]
