@@ -27,7 +27,7 @@ impl Registry {
                 },
                 ToolDef {
                     name: "connect_bounded",
-                    description: "Perform one bounded HTTP/1.1 GET fetch (http:// or https:// via rustls, certificate verification always on) from the scoped network position (foothold via SSH, or the operator host directly for a direct egress transport); the origin must be in the scope connect_allowlist / osint_allowlist and the tool is high-impact (requires evidence_refs).",
+                    description: "Perform one bounded HTTP/1.1 GET fetch (http:// or https:// via rustls, certificate verification always on) from the scoped network position (foothold via SSH, or the operator host directly for a direct egress transport); the origin must be in the scope connect_allowlist / osint_allowlist and the tool is high-impact (requires evidence_refs). The full URL including any query string is sent verbatim on the wire, while observations and audit logs show only ?[query-redacted] and query_keys=[...] (query values never persist, so report query keys rather than values).",
                 },
             ],
         }

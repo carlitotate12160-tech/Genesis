@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use genesis::audit::{AuditError, AuditKind, AuditLog, read_all as read_audit_all};
 use genesis::connect::{
-    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, ScopeConnector, strip_url_query,
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, ScopeConnector, has_url_query,
+    query_keys,
 };
-use genesis::effect::{capped_connect_effect, capped_exec_effect};
+use genesis::effect::{
+    capped_connect_effect, capped_exec_effect, connect_action_line, connect_state_prefix,
+};
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
 use genesis::pacing::{Pacer, PriorPacingCounts, parse_pacing_audit_line};
@@ -478,31 +481,7 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
         )
     };
     match result {
-        Ok(outcome) => {
-            // Invariant 6: redact the raw headers/body BEFORE embedding them
-            // under the `headers=`/`body=` prefixes; the final pass stays as
-            // defense in depth.
-            let headers_r = redact_secrets(&outcome.headers).text;
-            let body_r = redact_secrets(&outcome.body).text;
-            // ADR-011 anti-laundering: the scored Effect must not carry the
-            // caller-supplied URL (only the allowlist-constrained origin and the
-            // observed response); the query-stripped final hop URL stays in Action
-            // below (P1-4). ADR-012: one structured line, newline-compacted and
-            // capped at scope.max_output_bytes, carrying the evidence id of the
-            // state entry added before the audit append.
-            let safe_final_url = strip_url_query(&outcome.final_url);
-            let effect =
-                capped_connect_effect(&outcome, &headers_r, &body_r, scope.max_output_bytes);
-            let effect = redact_secrets(&effect).text;
-            audit.append(
-                AuditKind::Action,
-                &format!("connect_bounded {safe_final_url}"),
-            )?;
-            let entry = state.add(Provenance::Observed, &effect)?;
-            audit.append_effect(&effect, Some(&entry.id))?;
-            println!("{effect}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(outcome) => record_cmd_connect_outcome(&scope, &mut audit, &mut state, url, &outcome),
         Err(ConnectError::Audit(err)) => Err(err.into()),
         Err(err) => {
             let safe_err = redact_secrets(&err.to_string()).text;
@@ -513,6 +492,44 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
             Err(anyhow::anyhow!("refused: {safe_err}"))
         }
     }
+}
+
+fn record_cmd_connect_outcome(
+    scope: &Scope,
+    audit: &mut AuditLog,
+    state: &mut State,
+    raw_url: &str,
+    outcome: &genesis::connect::ConnectOutcome,
+) -> anyhow::Result<ExitCode> {
+    // Invariant 6: redact the raw headers/body BEFORE embedding them under the
+    // `headers=`/`body=` prefixes; the final pass stays as defense in depth.
+    let headers_r = redact_secrets(&outcome.headers).text;
+    let body_r = redact_secrets(&outcome.body).text;
+    // ADR-011 anti-laundering: the scored Effect carries only the allowlist-
+    // constrained origin and observed response; query keys + marker live in
+    // Action/State/dry-run preview (S16 / C1).
+    let audit_url = if outcome.dry_run {
+        raw_url
+    } else {
+        outcome.final_url.as_str()
+    };
+    let effect = capped_connect_effect(outcome, &headers_r, &body_r, scope.max_output_bytes);
+    let effect = redact_secrets(&effect).text;
+    audit.append(AuditKind::Action, &connect_action_line(audit_url))?;
+    let state_content = if has_url_query(audit_url) {
+        format!("{} {effect}", connect_state_prefix(audit_url))
+    } else {
+        effect.clone()
+    };
+    let entry = state.add(Provenance::Observed, &state_content)?;
+    audit.append_effect(&effect, Some(&entry.id))?;
+    if outcome.dry_run && has_url_query(audit_url) {
+        let keys = query_keys(audit_url);
+        println!("{effect} query_keys=[{}]", keys.join(","));
+    } else {
+        println!("{effect}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Exclusive OS-managed RAII file lock guard for concurrent CLI pacing
@@ -591,26 +608,42 @@ fn reconstruct_prior_pacing(audit_path: &Path) -> Result<PriorPacingCounts, Audi
             let count = prior.per_origin.entry(origin).or_insert(0);
             *count = count.saturating_add(1);
         } else if ev.kind == AuditKind::Effect
-            && let Some(status) = parse_connect_effect_status(&ev.detail)
+            && let Some((origin, status)) = parse_connect_effect_origin_status(&ev.detail)
         {
             if status == 429 || (500..600).contains(&status) {
-                prior.consecutive_backoffs = prior.consecutive_backoffs.saturating_add(1);
+                let count = prior.consecutive_backoffs.entry(origin).or_insert(0);
+                *count = count.saturating_add(1);
             } else if status > 0 {
-                prior.consecutive_backoffs = 0;
+                prior.consecutive_backoffs.remove(&origin);
             }
         }
     }
     Ok(prior)
 }
 
-fn parse_connect_effect_status(detail: &str) -> Option<u16> {
-    if !detail.starts_with("connect ") {
+fn parse_connect_effect_origin_status(detail: &str) -> Option<(String, u16)> {
+    let rest = detail.strip_prefix("connect ")?;
+    if rest.starts_with("headers=") || rest.starts_with("body=") {
         return None;
     }
-    detail
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("status="))
-        .and_then(|s| s.parse::<u16>().ok())
+    let before_headers = rest.split(" headers=").next().unwrap_or(rest);
+    let meta = before_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(before_headers);
+    let mut origin: Option<String> = None;
+    let mut status: Option<u16> = None;
+    for tok in meta.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("origin=") {
+            origin = genesis::connect::parse_http_url(v)
+                .ok()
+                .map(|u| u.origin)
+                .or_else(|| Some(v.to_string()));
+        } else if let Some(v) = tok.strip_prefix("status=") {
+            status = v.parse::<u16>().ok();
+        }
+    }
+    Some((origin?, status?))
 }
 
 fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {
@@ -667,4 +700,47 @@ fn usage() {
     eprintln!("  genesis show <run-dir>");
     eprintln!("  genesis connect <run-dir> [--dry-run] <url>");
     eprintln!("  genesis score <run-dir | runs-parent>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconstruct_prior_pacing_tracks_per_origin_backoff_and_ignores_spoofed_body() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-reconstruct-pacing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("audit.jsonl");
+
+        let audit_lines = [
+            // Older run segment before `run started`: must be ignored.
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://a.invalid:80 class=osint actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/5 origin_budget=1/5 dry_run=false"}"#,
+            r#"{"seq":2,"ts_unix":10,"kind":"effect","detail":"connect origin=http://a.invalid:80 status=429 dry_run=false truncated=false headers= body=ok"}"#,
+            // Current run segment.
+            r#"{"seq":3,"ts_unix":20,"kind":"decision","detail":"run started","run":{"target":"x","max_steps":5,"goal":"g","provider":"p","model":"m"}}"#,
+            r#"{"seq":4,"ts_unix":21,"kind":"decision","detail":"pacing origin=http://a.invalid:80 class=osint actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/5 origin_budget=1/5 dry_run=false"}"#,
+            r#"{"seq":5,"ts_unix":21,"kind":"effect","detail":"connect origin=http://a.invalid:80 status=429 dry_run=false truncated=false headers= body=ok"}"#,
+            r#"{"seq":6,"ts_unix":22,"kind":"decision","detail":"pacing origin=http://b.invalid:80 class=osint actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/5 origin_budget=1/5 dry_run=false"}"#,
+            r#"{"seq":7,"ts_unix":22,"kind":"effect","detail":"connect origin=http://b.invalid:80 status=200 dry_run=false truncated=false headers= body=origin=http://b.invalid:80 status=429"}"#,
+            // Dry-run decision must not increment counts.
+            r#"{"seq":8,"ts_unix":23,"kind":"decision","detail":"pacing origin=http://b.invalid:80 class=osint actual_delay_ms=0 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=2/5 origin_budget=1/5 dry_run=true"}"#,
+        ];
+        std::fs::write(&audit_path, audit_lines.join("\n") + "\n").unwrap();
+
+        let prior = reconstruct_prior_pacing(&audit_path).unwrap();
+        assert_eq!(prior.total, 2);
+        assert_eq!(prior.per_origin.get("http://a.invalid:80"), Some(&1));
+        assert_eq!(prior.per_origin.get("http://b.invalid:80"), Some(&1));
+        assert_eq!(
+            prior.consecutive_backoffs.get("http://a.invalid:80"),
+            Some(&1)
+        );
+        assert_eq!(prior.consecutive_backoffs.get("http://b.invalid:80"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

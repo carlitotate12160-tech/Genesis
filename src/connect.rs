@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::audit::{AuditError, AuditKind, AuditLog};
-use crate::effect::connect_effect_summary;
+use crate::effect::{connect_action_line, connect_effect_summary, connect_state_prefix};
 use crate::http::{
     HttpError, build_request, is_redirect, parse_response_for_connect, resolve_location,
 };
@@ -33,7 +33,9 @@ pub enum ConnectError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("connect timed out after {0}s and was killed")]
-    Timeout(u64),
+    ConnectTimeout(u64),
+    #[error("response timed out after {0}s waiting for HTTP bytes and was killed")]
+    ResponseTimeout(u64),
     #[error("tls error for {0}: {1}")]
     Tls(String, String),
     #[error("origin not in scope connect_allowlist or osint_allowlist: {0}")]
@@ -90,6 +92,64 @@ pub fn strip_url_query(url: &str) -> &str {
     match url.find(['?', '#']) {
         Some(i) => &url[..i],
         None => url,
+    }
+}
+
+/// Return `true` when `url` contains a non-empty `?query` component before any `#fragment`.
+#[must_use]
+pub fn has_url_query(url: &str) -> bool {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    without_frag
+        .split_once('?')
+        .is_some_and(|(_, q)| !q.is_empty())
+}
+
+/// Extract sanitized query parameter *keys* from `url` without persisting
+/// query values (S16 / ADR-018).
+///
+/// Strips `#fragment`, inspects `&`-separated segments after the first `?`
+/// only when they contain `=` (`split_once('=')`; bare `?value` segments without
+/// `=` are skipped so raw tokens can never be logged as keys), maps any
+/// non-empty key containing characters outside ASCII `[A-Za-z0-9_-]` to
+/// `"_redacted"`, and returns a sorted, deduplicated list.
+#[must_use]
+pub fn query_keys(url: &str) -> Vec<String> {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = without_frag.split_once('?') else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = query
+        .split('&')
+        .filter_map(|seg| {
+            let (raw_key, _) = seg.split_once('=')?;
+            if raw_key.is_empty() {
+                return None;
+            }
+            if raw_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                Some(raw_key.to_string())
+            } else {
+                Some("_redacted".to_string())
+            }
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Return the query-stripped URL with `?[query-redacted]` appended when a
+/// non-empty query was present, for observations, state entries, and dry-run
+/// previews (never query values).
+#[must_use]
+pub fn redacted_url_display(url: &str) -> String {
+    let base = strip_url_query(url);
+    if has_url_query(url) {
+        format!("{base}?[query-redacted]")
+    } else {
+        base.to_string()
     }
 }
 
@@ -182,16 +242,13 @@ impl ConnectAuditSink for RunAuditSink<'_> {
     }
 
     fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
-        let safe_url = strip_url_query(&hop.url);
+        let action_line = connect_action_line(&hop.url);
         let effect = connect_effect_summary(hop, self.max_output_bytes);
-        self.audit
-            .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+        let state_line = format!("{} {effect}", connect_state_prefix(&hop.url));
+        self.audit.append(AuditKind::Action, &action_line)?;
         let entry = self
             .state
-            .add(
-                Provenance::Observed,
-                &format!("connect_bounded {safe_url} {effect}"),
-            )
+            .add(Provenance::Observed, &state_line)
             .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
         self.audit.append_effect(&effect, Some(&entry.id))?;
         Ok(())
@@ -264,7 +321,7 @@ pub trait ConnectRunner {
         }
         let outcome = self.connect(url, dry_run)?;
         if let Some(p) = pacer {
-            p.record_response_status(outcome.status);
+            p.record_response_status(&outcome.origin, outcome.status);
         }
         Ok(outcome)
     }
@@ -392,7 +449,7 @@ pub fn connect_bounded_paced(
             parse_response_for_connect(&current, &raw, scope.max_output_bytes, eof)
                 .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
         if let Some(p) = active_pacer.as_deref_mut() {
-            p.record_response_status(parsed.0);
+            p.record_response_status(&current.origin, parsed.0);
         }
         if !is_redirect(parsed.0) {
             break parsed;
@@ -465,10 +522,11 @@ fn reconcile_scope_pacer(
 
 fn build_dry_run_outcome(first: &HttpUrl) -> ConnectOutcome {
     let mut preview_url = first.clone();
-    preview_url.path = strip_url_query(&first.path).to_string();
+    preview_url.path = redacted_url_display(&first.path);
+    let redacted = redacted_url_display(&first.raw);
     ConnectOutcome {
-        url: strip_url_query(&first.raw).to_string(),
-        final_url: strip_url_query(&first.raw).to_string(),
+        url: redacted.clone(),
+        final_url: redacted,
         origin: first.origin.clone(),
         hops: Vec::new(),
         status: 0,
@@ -485,10 +543,9 @@ fn build_hop_outcome(
     hops: &[String],
     parsed: &(u16, String, String, String, bool),
 ) -> ConnectOutcome {
-    let safe = strip_url_query(&current.raw).to_string();
     ConnectOutcome {
-        url: safe.clone(),
-        final_url: safe,
+        url: current.raw.clone(),
+        final_url: current.raw.clone(),
         origin: current.origin.clone(),
         hops: hops.to_vec(),
         status: parsed.0,
@@ -1144,5 +1201,64 @@ mod tests {
             saw_full_path.load(Ordering::SeqCst),
             "redirect must follow the complete untruncated Location path"
         );
+    }
+
+    #[test]
+    fn query_keys_sanitizes_skips_bare_segments_and_sorts_dedups() {
+        assert_eq!(query_keys("http://h.internal/p"), Vec::<String>::new());
+        assert_eq!(query_keys("http://h.internal/p?"), Vec::<String>::new());
+        // Bare ?secret segment without '=' is skipped (never stored as key).
+        assert_eq!(
+            query_keys("http://h.internal/p?secret"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            query_keys("http://h.internal/p?secret&q=tok"),
+            vec!["q".to_string()]
+        );
+        // Empty key before '=' is skipped.
+        assert_eq!(query_keys("http://h.internal/p?=tok"), Vec::<String>::new());
+        // SourcePath laundering ('/') and percent/colon/dot keys map to _redacted.
+        assert_eq!(
+            query_keys("http://h.internal/p?/etc/shadow=1"),
+            vec!["_redacted".to_string()]
+        );
+        assert_eq!(
+            query_keys("http://h.internal/p?a%20b=1&x.y=2&k:1=3"),
+            vec!["_redacted".to_string()]
+        );
+        // Fragment stripped before parsing, sort + dedup applied.
+        assert_eq!(
+            query_keys("http://h.internal/p?z=1&a_1-2=2&z=3#frag=secret"),
+            vec!["a_1-2".to_string(), "z".to_string()]
+        );
+        assert_eq!(
+            query_keys("http://h.internal/p#?frag_k=1"),
+            Vec::<String>::new()
+        );
+        assert!(has_url_query("http://h.internal/p?secret"));
+        assert!(!has_url_query("http://h.internal/p#frag=1"));
+        assert_eq!(
+            redacted_url_display("http://h.internal/p?q=tok#frag"),
+            "http://h.internal/p?[query-redacted]"
+        );
+        assert_eq!(
+            redacted_url_display("http://h.internal/p#frag"),
+            "http://h.internal/p"
+        );
+    }
+
+    #[test]
+    fn dry_run_query_preview_redacts_value_and_keeps_marker() {
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://h.internal:80".to_string()];
+        let canary = concat!("secret_", "canary_val_42");
+        let out =
+            connect_bounded(&scope, &format!("http://h.internal/p?q={canary}"), true).unwrap();
+        assert!(out.dry_run);
+        assert!(out.body.contains("GET /p?[query-redacted] HTTP/1.1"));
+        assert!(!out.body.contains(canary));
+        assert_eq!(out.url, "http://h.internal/p?[query-redacted]");
+        assert_eq!(out.final_url, "http://h.internal/p?[query-redacted]");
     }
 }

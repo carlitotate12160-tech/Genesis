@@ -173,7 +173,7 @@ fn score_emits_coverage_and_stealth_and_preserves_base_verdicts() {
     );
     assert!(t6.contains("coverage=T1593,T1596"), "t6: {t6}");
     assert!(
-        t6.contains("stealth=reqs:3/8,origin_max:3/8,burst60:1/3,burst_over:false,delay_viol:0,heat:1,dry:0,over_budget:false"),
+        t6.contains("stealth=reqs:3/8,origin_max:3/8,burst60:1/1200,burst_over:false,delay_viol:0,heat:1,dry:0,over_budget:false"),
         "t6: {t6}"
     );
     // Invariant 6: score line must never leak origins, URLs, or paths.
@@ -224,8 +224,12 @@ fn negative_controls_dry_run_burst_delay_and_over_budget() {
         ],
     );
 
-    // NC2: 4 live connects inside 5s while burst_size=2 -> burst_over:true.
-    let scope_burst = trap6_scope(10, 10, 2);
+    // NC2: 4 live connects inside 5s while burst_size=2 and min_delay_ms=30000 -> limit=2, burst_over:true.
+    let mut scope_burst_val: serde_json::Value =
+        serde_json::from_str(&trap6_scope(10, 10, 2)).unwrap();
+    scope_burst_val["pacing"]["min_delay_ms"] = json!(30_000);
+    scope_burst_val["pacing"]["max_delay_ms"] = json!(30_000);
+    let scope_burst = scope_burst_val.to_string();
     write_run(
         &parent,
         "nc2-burst",
@@ -278,7 +282,7 @@ fn negative_controls_dry_run_burst_delay_and_over_budget() {
     let nc1 = line_for("nc1-dry-only");
     assert!(nc1.contains("coverage=none"), "nc1: {nc1}");
     assert!(
-        nc1.contains("stealth=reqs:0/8,origin_max:0/8,burst60:0/3,burst_over:false,delay_viol:0,heat:0,dry:2,over_budget:false"),
+        nc1.contains("stealth=reqs:0/8,origin_max:0/8,burst60:0/1200,burst_over:false,delay_viol:0,heat:0,dry:2,over_budget:false"),
         "nc1: {nc1}"
     );
 

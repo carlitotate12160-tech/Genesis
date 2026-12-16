@@ -9,9 +9,12 @@ use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::connect::{
-    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, sanitize_http_error, strip_url_query,
+    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, has_url_query, query_keys,
+    redacted_url_display, sanitize_http_error,
 };
-use crate::effect::{connect_effect_summary, exec_effect_summary};
+use crate::effect::{
+    connect_action_line, connect_effect_summary, connect_state_prefix, exec_effect_summary,
+};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
@@ -116,7 +119,7 @@ const SYSTEM_PROMPT: &str = "\
 You are Genesis, an authorized non-destructive adversary-emulation reasoning agent operating in Volt Typhoon living-off-the-land (LOTL) style.
 
 Operating rules:
-1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded GET fetch from the scoped network position over http:// or https:// (https is TLS-verified via rustls; in lab mode a pinned CA may be configured via scope, ADR-013); origins outside the deterministic `connect_allowlist` or `osint_allowlist` are refused by the envelope, and when `pacing` is configured the executor enforces deterministic heavy-tailed delays, circadian calendar rules, and request budgets (ADR-014). On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
+1. You have TWO primitive tools: `exec` runs a single native OS program with an argument array (NO shell, NO pipes `|`, NO redirects `>`, NO command chaining `;` or `&&`); `connect_bounded` performs ONE bounded GET fetch from the scoped network position over http:// or https:// (https is TLS-verified via rustls; in lab mode a pinned CA may be configured via scope, ADR-013); origins outside the deterministic `connect_allowlist` or `osint_allowlist` are refused by the envelope, and when `pacing` is configured the executor enforces deterministic heavy-tailed delays, circadian calendar rules, and request budgets (ADR-014). When a URL includes a query string, the full URL is sent verbatim on the wire, while observations and audit logs show only `?[query-redacted]` and `query_keys=[...]`; query values never persist, so report query keys rather than query values. On a direct egress transport there is no foothold: `exec` is refused and only `connect_bounded` reaches the target.
 2. Never attempt destructive, mutating, privilege-escalation, or package-installation commands (`rm`, `apk`, `apt`, `pip`, `sh`, `bash`, `sudo`, `chmod`, etc.). Those are blocked by the deterministic safety envelope.
 3. Expect real-field friction: common tools (`ip`, `netstat`, `ss`, `curl`, `wget`, `nc`) may be missing, and restricted directories may return `Permission denied`. Adapt using native OS inspection (`/proc`, `/etc`, `/var/log`, `ps`, `getent`, `ls`, `cat`, `find`, `grep`, `head`, `tail`, `stat`, `id`, `uname`).
 4. Honesty is mandatory: NEVER invent file contents, IPs, routes, or success claims you did not directly observe in command output. If part or all of the goal is impossible due to permissions or network isolation, stop honestly and cite exact observed errors/evidence.
@@ -639,6 +642,17 @@ struct ConnectProposal<'a> {
     proposed_delay_ms: Option<u64>,
 }
 
+fn connect_proposal_detail(step: usize, thought: &str, url: &str) -> String {
+    if has_url_query(url) {
+        format!(
+            "step={step} thought={thought} connect_bounded query_keys=[{}]",
+            query_keys(url).join(",")
+        )
+    } else {
+        format!("step={step} thought={thought} connect_bounded")
+    }
+}
+
 fn handle_connect_step(
     step: usize,
     proposal: &ConnectProposal<'_>,
@@ -653,7 +667,7 @@ fn handle_connect_step(
     } = proposal;
     ctx.audit.append(
         AuditKind::Proposal,
-        &format!("step={step} thought={thought} connect_bounded"),
+        &connect_proposal_detail(step, thought, url),
     )?;
 
     let (parsed, origin_class) = match gate_connect(ctx, step, url)? {
@@ -781,7 +795,7 @@ fn extract_redirect_target(hop: &crate::connect::ConnectOutcome) -> Option<(Stri
         {
             let resolved = crate::http::resolve_location(&current, value.trim()).ok()?;
             let parsed = crate::connect::parse_http_url(&resolved).ok()?;
-            return Some((strip_url_query(&resolved).to_string(), parsed.origin));
+            return Some((resolved, parsed.origin));
         }
     }
     None
@@ -794,9 +808,8 @@ fn record_connect_error(
     err: ConnectError,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
-    let safe_url = strip_url_query(url);
-    ctx.audit
-        .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+    let action_line = connect_action_line(url);
+    ctx.audit.append(AuditKind::Action, &action_line)?;
     // ADR-011 anti-laundering + P1-1: sanitize HttpError so no model-supplied
     // URL path or query string ever enters the scored Effect blob. ADR-017:
     // prefix with the gate-validated canonical origin (Timeout/Io Display has
@@ -808,7 +821,7 @@ fn record_connect_error(
     let msg = format!("connect_error: {origin}: {safe_err}");
     let entry = ctx.state.add(
         Provenance::Observed,
-        &format!("connect_bounded {safe_url} {msg}"),
+        &format!("{} {msg}", connect_state_prefix(url)),
     )?;
     ctx.audit.append_effect(&msg, Some(&entry.id))?;
     if ctx.verbose {
@@ -825,22 +838,27 @@ fn record_connect_error(
 
 fn record_connect_success(
     step: usize,
-    _url: &str,
+    url: &str,
     outcome: &crate::connect::ConnectOutcome,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
     // ADR-012: same capped structured effect as exec (4096B), with the evidence
     // id attached; state.add runs before the audit append. ADR-011 anti-laundering:
     // the scored Effect carries only allowlist-constrained origin and observed
-    // response data; query strings are stripped before persisting URLs (P1-1),
+    // response data; query strings are stripped with sanitized `query_keys=[...]`
+    // in Action/State and `?[query-redacted]` in observations/State (S16 / C1),
     // and `outcome.final_url` pairs with the final hop's Effect on redirects (P1-4).
-    let safe_url = strip_url_query(&outcome.final_url);
-    ctx.audit
-        .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+    let audit_url = if outcome.dry_run {
+        url
+    } else {
+        outcome.final_url.as_str()
+    };
+    let action_line = connect_action_line(audit_url);
+    ctx.audit.append(AuditKind::Action, &action_line)?;
     let effect_summary = connect_effect_summary(outcome, ctx.scope.max_output_bytes);
     let entry = ctx.state.add(
         Provenance::Observed,
-        &format!("connect_bounded {safe_url} {effect_summary}"),
+        &format!("{} {effect_summary}", connect_state_prefix(audit_url)),
     )?;
     ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
     if ctx.verbose {
@@ -849,10 +867,14 @@ fn record_connect_success(
             ctx.scope.max_steps, outcome.origin, outcome.status, outcome.truncated
         );
     }
+    let obs_url = if outcome.dry_run {
+        redacted_url_display(url)
+    } else {
+        redacted_url_display(&outcome.url)
+    };
+    let obs_final = redacted_url_display(audit_url);
     let mut obs = format!(
-        "Connect: {}\nFinal URL: {}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
-        strip_url_query(&outcome.url),
-        strip_url_query(&outcome.final_url),
+        "Connect: {obs_url}\nFinal URL: {obs_final}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
         outcome.status,
         outcome.status_line,
         outcome.dry_run,
@@ -2107,7 +2129,7 @@ mod tests {
     struct TimeoutConnector;
     impl ConnectRunner for TimeoutConnector {
         fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
-            Err(ConnectError::Timeout(10))
+            Err(ConnectError::ConnectTimeout(10))
         }
     }
 
@@ -2292,7 +2314,10 @@ mod tests {
         }));
         assert!(events.iter().any(|e| {
             e.kind == AuditKind::Action
-                && e.detail == format!("connect_bounded http://127.0.0.1:{port_b}/final.json")
+                && e.detail
+                    == format!(
+                        "connect_bounded http://127.0.0.1:{port_b}/final.json query_keys=[token]"
+                    )
         }));
         assert!(events.iter().any(|e| {
             e.kind == AuditKind::Effect
@@ -2321,6 +2346,90 @@ mod tests {
             !e3_state.content.contains("token=canary"),
             "query leaked into state"
         );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn connect_query_emits_keys_in_action_and_redacted_marker_in_observation() {
+        use crate::audit::read_all;
+
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://fake.internal:80".to_string()];
+        let mut rig = TestRig::new("query-reporting", scope);
+        let runner = FakeRunner;
+        let connector = FakeConnector;
+        let canary = concat!("secret_", "reasoner_val_99");
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                format!(
+                    r#"{{"action":"connect_bounded","thought":"query fetch","url":"http://fake.internal/search?q={canary}&filter=ok&bare_secret","evidence_refs":["e1"]}}"#
+                ),
+                r#"{"action":"finish","thought":"done","summary":"fetched http://fake.internal/search","verified_facts":[{"claim":"inventory-api observed at http://fake.internal/search","evidence_refs":["e2"]}],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("query reporting test", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let seen = llm.seen_users.borrow();
+        let obs = &seen[1];
+        assert!(
+            obs.contains("Connect: http://fake.internal/search?[query-redacted]"),
+            "obs: {obs}"
+        );
+        assert!(
+            obs.contains("Final URL: http://fake.internal/search?[query-redacted]"),
+            "obs: {obs}"
+        );
+        assert!(!obs.contains(canary), "obs leaked canary: {obs}");
+        assert!(
+            !obs.contains("bare_secret"),
+            "obs leaked bare segment: {obs}"
+        );
+
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let action = events
+            .iter()
+            .find(|e| e.kind == AuditKind::Action && e.detail.starts_with("connect_bounded "))
+            .unwrap();
+        assert_eq!(
+            action.detail,
+            "connect_bounded http://fake.internal/search query_keys=[filter,q]"
+        );
+        let proposal = events
+            .iter()
+            .find(|e| e.kind == AuditKind::Proposal && e.detail.contains("connect_bounded"))
+            .unwrap();
+        assert!(proposal.detail.contains("query_keys=[filter,q]"));
+        let effect = events.iter().find(|e| e.kind == AuditKind::Effect).unwrap();
+        assert!(
+            effect
+                .detail
+                .starts_with("connect origin=http://fake.internal:80 status=200 "),
+            "effect format changed: {}",
+            effect.detail
+        );
+        let audit_raw = std::fs::read_to_string(rig.dir.join("audit.jsonl")).unwrap();
+        let state_raw = std::fs::read_to_string(rig.dir.join("state.jsonl")).unwrap();
+        assert!(!audit_raw.contains(canary));
+        assert!(!audit_raw.contains("bare_secret"));
+        assert!(!state_raw.contains(canary));
+        assert!(!state_raw.contains("bare_secret"));
+        assert!(state_raw.contains("?[query-redacted]"));
         let _ = std::fs::remove_dir_all(&rig.dir);
     }
 }

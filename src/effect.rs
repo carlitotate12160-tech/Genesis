@@ -8,9 +8,41 @@
 //! huge stdout can never cap away a blocker string like "Permission denied"
 //! (PR #36 review). Redaction always happens BEFORE compaction (invariant 6).
 
-use crate::connect::ConnectOutcome;
+use crate::connect::{
+    ConnectOutcome, has_url_query, query_keys, redacted_url_display, strip_url_query,
+};
 use crate::exec::ExecOutcome;
 use crate::redact::redact_secrets;
+
+/// Format the shared audit `Action` line for one `connect_bounded` dispatch.
+///
+/// Strips `?query` and `#fragment` from the URL and appends sanitized
+/// `query_keys=[k1,k2]` whenever a non-empty query was present (never query
+/// values; S16 / ADR-018).
+#[must_use]
+pub fn connect_action_line(url: &str) -> String {
+    let base = strip_url_query(url);
+    if has_url_query(url) {
+        let keys = query_keys(url);
+        format!("connect_bounded {base} query_keys=[{}]", keys.join(","))
+    } else {
+        format!("connect_bounded {base}")
+    }
+}
+
+/// Format the leading prefix of a `state.jsonl` connect observation using the
+/// `?[query-redacted]` URL marker and sanitized `query_keys=[...]` when a
+/// non-empty query was present (never query values; S16 / ADR-018).
+#[must_use]
+pub fn connect_state_prefix(url: &str) -> String {
+    let display = redacted_url_display(url);
+    if has_url_query(url) {
+        let keys = query_keys(url);
+        format!("connect_bounded {display} query_keys=[{}]", keys.join(","))
+    } else {
+        format!("connect_bounded {display}")
+    }
+}
 
 /// Compact one output stream for the single-line structured effect: newlines
 /// become a literal `\n` so the effect stays one line in audit.jsonl.
