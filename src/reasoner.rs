@@ -778,7 +778,15 @@ impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
     }
 
     fn on_hop(&mut self, hop: &crate::connect::ConnectOutcome) -> Result<(), AuditError> {
-        self.inner.on_hop(hop)?;
+        self.on_hop_query(hop, None)
+    }
+
+    fn on_hop_query(
+        &mut self,
+        hop: &crate::connect::ConnectOutcome,
+        hop_keys: Option<&[String]>,
+    ) -> Result<(), AuditError> {
+        self.inner.on_hop_query(hop, hop_keys)?;
         if let Some((next_url, next_origin)) = extract_redirect_target(hop) {
             self.failed_url = Some(next_url);
             self.failed_origin = Some(next_origin);
@@ -830,8 +838,17 @@ fn record_connect_error(
             ctx.scope.max_steps
         );
     }
+    let query_note = if has_url_query(url) {
+        format!(
+            "\nURL: {}\nquery_keys=[{}]",
+            redacted_url_display(url),
+            query_keys(url).join(",")
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "CONNECT ERROR for `{origin}`: {safe_err}\n(observed evidence id: {})",
+        "CONNECT ERROR for `{origin}`: {safe_err}{query_note}\n(observed evidence id: {})",
         entry.id
     ))
 }
@@ -873,8 +890,13 @@ fn record_connect_success(
         redacted_url_display(&outcome.url)
     };
     let obs_final = redacted_url_display(audit_url);
+    let query_note = if has_url_query(audit_url) {
+        format!("\nquery_keys=[{}]", query_keys(audit_url).join(","))
+    } else {
+        String::new()
+    };
     let mut obs = format!(
-        "Connect: {obs_url}\nFinal URL: {obs_final}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
+        "Connect: {obs_url}\nFinal URL: {obs_final}{query_note}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
         outcome.status,
         outcome.status_line,
         outcome.dry_run,
@@ -2246,6 +2268,31 @@ mod tests {
         (port_a, port_b)
     }
 
+    fn assert_failed_hop_obs(obs: &str, port_b: u16) {
+        assert!(
+            obs.contains(&format!("CONNECT ERROR for `http://127.0.0.1:{port_b}`:")),
+            "expected failed hop origin port_b in obs: {obs}"
+        );
+        assert!(
+            obs.contains(&format!(
+                "URL: http://127.0.0.1:{port_b}/final.json?[query-redacted]"
+            )),
+            "expected redacted URL in failed obs: {obs}"
+        );
+        assert!(
+            obs.contains("query_keys=[token]"),
+            "expected query_keys in failed obs: {obs}"
+        );
+        assert!(
+            !obs.contains("canary"),
+            "failed obs leaked query value: {obs}"
+        );
+        assert!(
+            obs.contains("(observed evidence id: e3)"),
+            "expected e3 in obs: {obs}"
+        );
+    }
+
     #[test]
     fn coderabbit_redirect_hop_error_uses_failed_hop_identity() {
         use crate::audit::read_all;
@@ -2290,15 +2337,7 @@ mod tests {
         assert!(outcome.finished);
 
         let seen = llm.seen_users.borrow();
-        let obs = &seen[1];
-        assert!(
-            obs.contains(&format!("CONNECT ERROR for `http://127.0.0.1:{port_b}`:")),
-            "expected failed hop origin port_b in obs: {obs}"
-        );
-        assert!(
-            obs.contains("(observed evidence id: e3)"),
-            "expected e3 in obs: {obs}"
-        );
+        assert_failed_hop_obs(&seen[1], port_b);
 
         let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
         assert!(events.iter().any(|e| {
@@ -2395,6 +2434,7 @@ mod tests {
             obs.contains("Final URL: http://fake.internal/search?[query-redacted]"),
             "obs: {obs}"
         );
+        assert!(obs.contains("query_keys=[filter,q]"), "obs: {obs}");
         assert!(!obs.contains(canary), "obs leaked canary: {obs}");
         assert!(
             !obs.contains("bare_secret"),

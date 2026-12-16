@@ -14,6 +14,16 @@ use crate::connect::{
 use crate::exec::ExecOutcome;
 use crate::redact::redact_secrets;
 
+/// Format the shared audit `Action` line for one `connect_bounded` dispatch
+/// using an already-stripped URL and optional pre-sanitized query keys.
+#[must_use]
+pub fn connect_action_line_with_keys(base_url: &str, keys: Option<&[String]>) -> String {
+    match keys {
+        Some(k) => format!("connect_bounded {base_url} query_keys=[{}]", k.join(",")),
+        None => format!("connect_bounded {base_url}"),
+    }
+}
+
 /// Format the shared audit `Action` line for one `connect_bounded` dispatch.
 ///
 /// Strips `?query` and `#fragment` from the URL and appends sanitized
@@ -22,11 +32,17 @@ use crate::redact::redact_secrets;
 #[must_use]
 pub fn connect_action_line(url: &str) -> String {
     let base = strip_url_query(url);
-    if has_url_query(url) {
-        let keys = query_keys(url);
-        format!("connect_bounded {base} query_keys=[{}]", keys.join(","))
-    } else {
-        format!("connect_bounded {base}")
+    let keys = has_url_query(url).then(|| query_keys(url));
+    connect_action_line_with_keys(base, keys.as_deref())
+}
+
+/// Format the leading prefix of a `state.jsonl` connect observation using an
+/// already-redacted display URL and optional pre-sanitized query keys.
+#[must_use]
+pub fn connect_state_prefix_with_keys(display_url: &str, keys: Option<&[String]>) -> String {
+    match keys {
+        Some(k) => format!("connect_bounded {display_url} query_keys=[{}]", k.join(",")),
+        None => format!("connect_bounded {display_url}"),
     }
 }
 
@@ -36,12 +52,8 @@ pub fn connect_action_line(url: &str) -> String {
 #[must_use]
 pub fn connect_state_prefix(url: &str) -> String {
     let display = redacted_url_display(url);
-    if has_url_query(url) {
-        let keys = query_keys(url);
-        format!("connect_bounded {display} query_keys=[{}]", keys.join(","))
-    } else {
-        format!("connect_bounded {display}")
-    }
+    let keys = has_url_query(url).then(|| query_keys(url));
+    connect_state_prefix_with_keys(&display, keys.as_deref())
 }
 
 /// Compact one output stream for the single-line structured effect: newlines

@@ -12,7 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::audit::{AuditError, AuditKind, AuditLog};
-use crate::effect::{connect_action_line, connect_effect_summary, connect_state_prefix};
+use crate::effect::{
+    connect_action_line_with_keys, connect_effect_summary, connect_state_prefix_with_keys,
+};
 use crate::http::{
     HttpError, build_request, is_redirect, parse_response_for_connect, resolve_location,
 };
@@ -210,12 +212,26 @@ pub trait ConnectAuditSink {
 
     /// Persist `Action` + `Effect` for an intermediate redirect hop that
     /// actually completed on the wire before the next hop is validated or
-    /// refused (F7).
+    /// refused (F7). `hop.url` and `hop.final_url` have query values redacted.
     ///
     /// # Errors
     /// Returning `AuditError` aborts before following the redirect.
     fn on_hop(&mut self, _hop: &ConnectOutcome) -> Result<(), AuditError> {
         Ok(())
+    }
+
+    /// Variant of [`ConnectAuditSink::on_hop`] receiving pre-sanitized query
+    /// parameter keys (`Some(&[...])` when the hop URL carried a non-empty
+    /// query, `None` otherwise) without ever exposing raw query values.
+    ///
+    /// # Errors
+    /// Returning `AuditError` aborts before following the redirect.
+    fn on_hop_query(
+        &mut self,
+        hop: &ConnectOutcome,
+        _query_keys: Option<&[String]>,
+    ) -> Result<(), AuditError> {
+        self.on_hop(hop)
     }
 }
 
@@ -242,9 +258,23 @@ impl ConnectAuditSink for RunAuditSink<'_> {
     }
 
     fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
-        let action_line = connect_action_line(&hop.url);
+        self.on_hop_query(hop, None)
+    }
+
+    fn on_hop_query(
+        &mut self,
+        hop: &ConnectOutcome,
+        hop_keys: Option<&[String]>,
+    ) -> Result<(), AuditError> {
+        let keys = hop_keys
+            .map(<[String]>::to_vec)
+            .or_else(|| has_url_query(&hop.url).then(|| query_keys(&hop.url)));
+        let action_line = connect_action_line_with_keys(strip_url_query(&hop.url), keys.as_deref());
         let effect = connect_effect_summary(hop, self.max_output_bytes);
-        let state_line = format!("{} {effect}", connect_state_prefix(&hop.url));
+        let state_line = format!(
+            "{} {effect}",
+            connect_state_prefix_with_keys(&redacted_url_display(&hop.url), keys.as_deref())
+        );
         self.audit.append(AuditKind::Action, &action_line)?;
         let entry = self
             .state
@@ -461,7 +491,10 @@ pub fn connect_bounded_paced(
         // F7: record this completed wire GET before validating/refusing the
         // next hop so redirect refusals never erase a GET that already ran.
         let hop_outcome = build_hop_outcome(&current, &hops, &parsed);
-        pacing.audit.on_hop(&hop_outcome)?;
+        let hop_keys = has_url_query(&current.raw).then(|| query_keys(&current.raw));
+        pacing
+            .audit
+            .on_hop_query(&hop_outcome, hop_keys.as_deref())?;
         if hops.len() >= MAX_REDIRECTS {
             return Err(ConnectError::TooManyRedirects {
                 max: MAX_REDIRECTS,
@@ -543,9 +576,10 @@ fn build_hop_outcome(
     hops: &[String],
     parsed: &(u16, String, String, String, bool),
 ) -> ConnectOutcome {
+    let redacted = redacted_url_display(&current.raw);
     ConnectOutcome {
-        url: current.raw.clone(),
-        final_url: current.raw.clone(),
+        url: redacted.clone(),
+        final_url: redacted,
         origin: current.origin.clone(),
         hops: hops.to_vec(),
         status: parsed.0,
@@ -1260,5 +1294,93 @@ mod tests {
         assert!(!out.body.contains(canary));
         assert_eq!(out.url, "http://h.internal/p?[query-redacted]");
         assert_eq!(out.final_url, "http://h.internal/p?[query-redacted]");
+    }
+
+    #[test]
+    fn intermediate_redirect_on_hop_callback_never_exposes_raw_query_values() {
+        struct CaptureSink {
+            hop_urls: Vec<String>,
+            hop_keys: Vec<Option<Vec<String>>>,
+        }
+        impl ConnectAuditSink for CaptureSink {
+            fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
+                Ok(())
+            }
+            fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
+                self.hop_urls.push(hop.url.clone());
+                self.hop_urls.push(hop.final_url.clone());
+                Ok(())
+            }
+            fn on_hop_query(
+                &mut self,
+                hop: &ConnectOutcome,
+                keys: Option<&[String]>,
+            ) -> Result<(), AuditError> {
+                self.hop_keys.push(keys.map(<[String]>::to_vec));
+                self.on_hop(hop)
+            }
+        }
+
+        let hop1_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop1_port = hop1_listener.local_addr().unwrap().port();
+        let hop0_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop0_port = hop0_listener.local_addr().unwrap().port();
+        let canary = concat!("hop_", "secret_query_val");
+
+        let _bg0 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop0_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop1_port}/end?filter=priv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+        let _bg1 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop1_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = conn.flush();
+            }
+        });
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![
+            format!("http://127.0.0.1:{hop0_port}"),
+            format!("http://127.0.0.1:{hop1_port}"),
+        ];
+        let mut sink = CaptureSink {
+            hop_urls: Vec::new(),
+            hop_keys: Vec::new(),
+        };
+        let out = connect_bounded_paced(
+            &scope,
+            &format!("http://127.0.0.1:{hop0_port}/start?tok={canary}"),
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Connect),
+                window_end_unix: None,
+                audit: &mut sink,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(
+            sink.hop_urls,
+            vec![
+                format!("http://127.0.0.1:{hop0_port}/start?[query-redacted]"),
+                format!("http://127.0.0.1:{hop0_port}/start?[query-redacted]"),
+            ]
+        );
+        assert_eq!(sink.hop_keys, vec![Some(vec!["tok".to_string()])]);
+        assert!(sink.hop_urls.iter().all(|u| !u.contains(canary)));
     }
 }
