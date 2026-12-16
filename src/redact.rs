@@ -112,17 +112,293 @@ pub fn redact_secrets(input: &str) -> Redaction {
     }
 }
 
-/// Mask an `Authorization:` / `Proxy-Authorization:` header line value.
+/// Masked HTTP auth/session headers: `(lowercase_prefix_with_colon, placeholder)`.
+const MASKED_HEADERS: &[(&str, &str)] = &[
+    ("authorization:", "[REDACTED:auth-header]"),
+    ("proxy-authorization:", "[REDACTED:auth-header]"),
+    ("x-api-key:", "[REDACTED:auth-header]"),
+    ("x-auth-token:", "[REDACTED:auth-header]"),
+    ("x-session-token:", "[REDACTED:auth-header]"),
+    ("x-access-token:", "[REDACTED:auth-header]"),
+    ("x-csrf-token:", "[REDACTED:auth-header]"),
+    ("cookie:", "[REDACTED:cookie]"),
+    ("set-cookie:", "[REDACTED:cookie]"),
+    ("set-cookie2:", "[REDACTED:cookie]"),
+];
+
+/// Structured-effect field prefixes that may immediately precede a compacted header.
+const HEADER_FIELD_PREFIXES: &[&str] = &["headers=", "body=", "stdout=", "stderr=", "out="];
+
+/// Mask auth, cookie, and session-token HTTP header values at line start and
+/// after single-line effect boundaries (`\n`, `\r\n`, `headers=`, `body=`,
+/// `stdout=`, `stderr=`, `out=`).
+///
+/// Standalone raw headers at column 0 mask through end-of-line so a hostile
+/// server cannot cut off redaction with literal `\n` or ` body=` inside a raw
+/// header value. Compacted headers (`candidate > 0`) stop before the next
+/// case-sensitive literal `\r\n` / `\n` separator, or before the structured
+/// ` body=` / ` stderr=` field delimiter on actual effect lines. Stays
+/// idempotent (`0` new hits) when the value is already the redaction placeholder.
 fn mask_auth_header(line: &str) -> (String, usize) {
-    let trimmed = line.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in ["authorization:", "proxy-authorization:"] {
-        if lower.starts_with(prefix) {
-            let colon = trimmed.find(':').unwrap_or(trimmed.len());
-            return (format!("{}: [REDACTED:auth-header]", &trimmed[..colon]), 1);
+    // Every header name and boundary delimiter matched below is pure ASCII, and
+    // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1, so all slice
+    // indices land on valid UTF-8 char boundaries even on non-ASCII lines.
+    let lower = line.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut cursor = BoundaryCursor::new(line);
+
+    let mut pos = try_mask_header_at(line, &lower, 0, &mut spans).unwrap_or(0);
+    while pos < line.len() {
+        let Some(candidate) = cursor.next_after(line, pos) else {
+            break;
+        };
+        pos = try_mask_header_at(line, &lower, candidate, &mut spans).unwrap_or(candidate);
+    }
+
+    apply_spans(line, &mut spans)
+}
+
+/// If a masked header begins at `candidate` (after optional Unicode whitespace),
+/// record its value span (unless already redacted) and return `Some(val_end)`.
+fn try_mask_header_at(
+    line: &str,
+    lower: &str,
+    candidate: usize,
+    spans: &mut Vec<(usize, usize, String)>,
+) -> Option<usize> {
+    let header_start = skip_leading_whitespace(line, candidate);
+    let (prefix_len, placeholder) = match_header_prefix(&lower[header_start..])?;
+    let val_start = header_start + prefix_len;
+    if candidate > 0
+        && let Some(end) = already_redacted_end(line, val_start, placeholder)
+    {
+        return Some(end);
+    }
+    let val_end = if candidate == 0 {
+        line.len()
+    } else {
+        compacted_header_value_end(line, header_start, val_start)
+    };
+    if line[val_start..val_end].trim() != placeholder {
+        spans.push((val_start, val_end, format!(" {placeholder}")));
+    }
+    Some(val_end)
+}
+
+/// Recognize an already-redacted placeholder immediately followed by a valid
+/// compacted boundary (`\r\n`, `\n`, EOF, or ` body=`/` stderr=` on matching
+/// effect lines) so re-redaction is idempotent and can never swallow a trailing
+/// `body=`/`stderr=` even when earlier content mentioned those tokens.
+fn already_redacted_end(line: &str, val_start: usize, placeholder: &str) -> Option<usize> {
+    let p_start = skip_leading_whitespace(line, val_start);
+    let after_p = line.get(p_start..)?.strip_prefix(placeholder)?;
+    let p_end = p_start + placeholder.len();
+    let after_ws = skip_leading_whitespace(line, p_end);
+    let tail = line.get(after_ws..)?;
+    if tail.is_empty() || tail.starts_with("\\r\\n") || tail.starts_with("\\n") {
+        Some(after_ws)
+    } else if (is_connect_effect_line(line) && is_unshadowed_connect_body_delim(after_p))
+        || (is_exec_effect_line(line) && is_unshadowed_exec_stderr_delim(after_p))
+    {
+        Some(p_end)
+    } else {
+        None
+    }
+}
+
+fn is_unshadowed_connect_body_delim(after_p: &str) -> bool {
+    let Some(after_delim) = after_p.strip_prefix(" body=") else {
+        return false;
+    };
+    !after_delim
+        .find("\\n")
+        .is_some_and(|nl| tail_has_header_before_body(&after_delim[nl + 2..]))
+}
+
+fn is_unshadowed_exec_stderr_delim(after_p: &str) -> bool {
+    let Some(after_delim) = after_p.strip_prefix(" stderr=") else {
+        return false;
+    };
+    !after_delim
+        .find("\\n")
+        .is_some_and(|nl| after_delim[nl..].contains(" stderr="))
+}
+
+/// True when `after_nl` (the text immediately following a literal `\n`) starts
+/// with HTTP header lines (`Header-Name: value`) before a later ` body=`
+/// delimiter, distinguishing a spoofed header value (`body=LEAK\nServer: x body=real`)
+/// from a multi-line response body (`body=first\nnext body=tail`).
+fn tail_has_header_before_body(after_nl: &str) -> bool {
+    let Some(body_pos) = after_nl.rfind(" body=") else {
+        return false;
+    };
+    let between = &after_nl[..body_pos];
+    if between.is_empty() {
+        return false;
+    }
+    between
+        .split("\\n")
+        .map(|seg| seg.strip_suffix("\\r").unwrap_or(seg))
+        .all(looks_like_http_header_line)
+}
+
+fn looks_like_http_header_line(seg: &str) -> bool {
+    let Some((name, _)) = seg.split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Advance past any leading Unicode whitespace (matching `str::trim_start()`),
+/// always returning a valid UTF-8 byte offset in `s`.
+fn skip_leading_whitespace(s: &str, start: usize) -> usize {
+    let Some(rest) = s.get(start..) else {
+        return s.len();
+    };
+    s.len() - rest.trim_start().len()
+}
+
+fn match_header_prefix(lower_rest: &str) -> Option<(usize, &'static str)> {
+    for &(prefix, placeholder) in MASKED_HEADERS {
+        if lower_rest.starts_with(prefix) {
+            return Some((prefix.len(), placeholder));
         }
     }
-    (line.to_string(), 0)
+    None
+}
+
+/// Incremental O(N) cursor over start-of-header boundaries (`\n` and
+/// structured-effect field prefixes) within a single physical line. Each
+/// position advances monotonically and never re-scans once exhausted (`None`).
+struct BoundaryCursor {
+    nl: Option<usize>,
+    fields: [Option<usize>; HEADER_FIELD_PREFIXES.len()],
+}
+
+impl BoundaryCursor {
+    fn new(line: &str) -> Self {
+        let nl = line.find("\\n").map(|rel| rel + 2);
+        let mut fields = [None; HEADER_FIELD_PREFIXES.len()];
+        for (slot, &field) in fields.iter_mut().zip(HEADER_FIELD_PREFIXES) {
+            *slot = find_field_prefix_end(line, 0, field);
+        }
+        Self { nl, fields }
+    }
+
+    fn next_after(&mut self, line: &str, pos: usize) -> Option<usize> {
+        if let Some(v) = self.nl
+            && v <= pos
+        {
+            self.nl = line
+                .get(pos..)
+                .and_then(|rest| rest.find("\\n"))
+                .map(|rel| pos + rel + 2);
+        }
+        let mut best = self.nl;
+        for (slot, &field) in self.fields.iter_mut().zip(HEADER_FIELD_PREFIXES) {
+            if let Some(v) = *slot
+                && v <= pos
+            {
+                *slot = find_field_prefix_end(line, pos, field);
+            }
+            if let Some(v) = *slot {
+                best = Some(best.map_or(v, |cur| cur.min(v)));
+            }
+        }
+        best
+    }
+}
+
+/// Locate the first case-sensitive occurrence of `field` at or after `from`
+/// that begins at line start or immediately after horizontal whitespace,
+/// returning the index right after `field`.
+fn find_field_prefix_end(line: &str, from: usize, field: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut search = from;
+    while let Some(rel) = line.get(search..)?.find(field) {
+        let at = search + rel;
+        if at == 0 || matches!(bytes[at - 1], b' ' | b'\t') {
+            return Some(at + field.len());
+        }
+        search = at + 1;
+    }
+    None
+}
+
+fn is_connect_effect_line(line: &str) -> bool {
+    line.starts_with("connect origin=")
+        || (line.starts_with("connect_bounded ") && line.contains(" connect origin="))
+}
+
+fn is_exec_effect_line(line: &str) -> bool {
+    line.starts_with("exit=") || (line.starts_with("cmd='") && line.contains("' exit="))
+}
+
+/// Exclusive end of a compacted header value starting at `val_start`: stops
+/// before the next case-sensitive literal `\r\n` or `\n`, or before the
+/// structured ` body=` / ` stderr=` field delimiter when `line` is an actual
+/// effect line and the delimiter is not injected before a later header line.
+fn compacted_header_value_end(line: &str, header_start: usize, val_start: usize) -> usize {
+    let rest = &line[val_start..];
+    let mut nl_end = line.len();
+    if let Some(rel) = rest.find("\\r\\n") {
+        nl_end = nl_end.min(val_start + rel);
+    }
+    if let Some(rel) = rest.find("\\n") {
+        nl_end = nl_end.min(val_start + rel);
+    }
+
+    let before = &line[..header_start];
+    if is_connect_effect_line(line)
+        && in_effect_field(before, "headers=", " body=")
+        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " body=", true)
+    {
+        return delim;
+    }
+    if is_exec_effect_line(line)
+        && in_effect_field(before, "stdout=", " stderr=")
+        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " stderr=", false)
+    {
+        return delim;
+    }
+    nl_end
+}
+
+/// Return the closing field delimiter offset when it precedes `nl_end` AND no
+/// later closing delimiter shadows it after `nl_end`. Uses `rfind` within
+/// `val_start..nl_end` so delimiter text inside a quoted credential value
+/// (e.g. `Authorization: Digest realm=" body=x", response="secret" body=ok`)
+/// never cuts redaction short before the real closing field delimiter.
+fn closing_effect_delim_end(
+    line: &str,
+    val_start: usize,
+    nl_end: usize,
+    closing_delim: &str,
+    connect_header_check: bool,
+) -> Option<usize> {
+    let rel = line[val_start..nl_end].rfind(closing_delim)?;
+    if nl_end < line.len() {
+        let after_nl = &line[nl_end..];
+        let shadowed = if connect_header_check {
+            after_nl
+                .find("\\n")
+                .is_some_and(|off| tail_has_header_before_body(&after_nl[off + 2..]))
+        } else {
+            after_nl.contains(closing_delim)
+        };
+        if shadowed {
+            return None;
+        }
+    }
+    Some(val_start + rel)
+}
+
+fn in_effect_field(before: &str, field_prefix: &str, closing_delim: &str) -> bool {
+    find_field_prefix_end(before, 0, field_prefix)
+        .is_some_and(|after_prefix| !before[after_prefix..].contains(closing_delim))
 }
 
 /// Mask secret `key=value`, `key: value`, and `"key": "value"` pairs in one line.
@@ -481,5 +757,346 @@ mod tests {
         assert!(!r.text.contains(alpha), "text={}", r.text);
         assert!(!r.text.contains(&password), "text={}", r.text);
         assert!(r.text.contains("[REDACTED:token]"), "text={}", r.text);
+    }
+
+    fn fake_cookie_val() -> String {
+        concat!("0123456789abcdef", "0123456789abcdef").to_string()
+    }
+
+    #[test]
+    fn masks_set_cookie_and_cookie_headers_at_line_start_and_mid_line() {
+        let cookie = fake_cookie_val();
+        // (1) Set-Cookie at real line start, including attributes and comma continuation.
+        let line_start = format!("Set-Cookie: PHPSESSID={cookie}; Path=/; HttpOnly, alt=val");
+        let r1 = redact_secrets(&line_start);
+        assert_eq!(r1.count, 1);
+        assert_eq!(r1.text, "Set-Cookie: [REDACTED:cookie]");
+        assert!(!r1.text.contains(&cookie));
+
+        // (2) Single-line connect effect with literal \n header separators.
+        let effect = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: Wed, 16 Dec 2026 04:19:37 GMT\\nSet-Cookie: PHPSESSID={cookie}; path=/; secure\\nServer: edge body=hello"
+        );
+        let r2 = redact_secrets(&effect);
+        assert_eq!(r2.count, 1, "text={}", r2.text);
+        assert!(!r2.text.contains(&cookie), "text={}", r2.text);
+        assert!(
+            r2.text
+                .contains("Date: Wed, 16 Dec 2026 04:19:37 GMT\\nSet-Cookie: [REDACTED:cookie]\\nServer: edge body=hello"),
+            "text={}",
+            r2.text
+        );
+
+        // (3) Cookie request header + Set-Cookie2 + session-token headers.
+        let req_headers = format!(
+            "Cookie: sid={cookie}; theme=dark\nSet-Cookie2: s={cookie}\nX-API-Key: {cookie}\nX-Auth-Token: {cookie}\nX-Session-Token: {cookie}\nX-Access-Token: {cookie}\nX-CSRF-Token: {cookie}"
+        );
+        let r3 = redact_secrets(&req_headers);
+        assert_eq!(r3.count, 7, "text={}", r3.text);
+        assert!(!r3.text.contains(&cookie), "text={}", r3.text);
+        assert!(r3.text.contains("Cookie: [REDACTED:cookie]"));
+        assert!(r3.text.contains("Set-Cookie2: [REDACTED:cookie]"));
+        assert!(r3.text.contains("X-API-Key: [REDACTED:auth-header]"));
+        assert!(r3.text.contains("X-Auth-Token: [REDACTED:auth-header]"));
+        assert!(r3.text.contains("X-Session-Token: [REDACTED:auth-header]"));
+        assert!(r3.text.contains("X-Access-Token: [REDACTED:auth-header]"));
+        assert!(r3.text.contains("X-CSRF-Token: [REDACTED:auth-header]"));
+    }
+
+    #[test]
+    fn masks_auth_headers_mid_line_and_preserves_effect_field_delimiters() {
+        let cookie = fake_cookie_val();
+        let bearer = concat!("abcdef", "987654");
+
+        // Mid-line Authorization and Proxy-Authorization after literal \n.
+        let mid_auth = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: x\\nAuthorization: Bearer {bearer}\\nProxy-Authorization: Basic {bearer}\\nServer: y body=ok"
+        );
+        let ra = redact_secrets(&mid_auth);
+        assert_eq!(ra.count, 2, "text={}", ra.text);
+        assert!(!ra.text.contains(bearer), "text={}", ra.text);
+        assert!(
+            ra.text
+                .contains("Authorization: [REDACTED:auth-header]\\nProxy-Authorization: [REDACTED:auth-header]\\nServer: y body=ok"),
+            "text={}",
+            ra.text
+        );
+
+        // Set-Cookie as FIRST header right after headers= AND as LAST header right before ` body=`.
+        let first_and_last = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: first={cookie}; Path=/\\nServer: edge\\nSet-Cookie: last={cookie}; HttpOnly body=public_body_preserved"
+        );
+        let rfl = redact_secrets(&first_and_last);
+        assert_eq!(rfl.count, 2, "text={}", rfl.text);
+        assert!(!rfl.text.contains(&cookie), "text={}", rfl.text);
+        assert!(
+            rfl.text
+                .ends_with("Set-Cookie: [REDACTED:cookie] body=public_body_preserved"),
+            "body must survive when Set-Cookie is last header: {}",
+            rfl.text
+        );
+        assert!(
+            rfl.text
+                .contains("headers=Set-Cookie: [REDACTED:cookie]\\nServer: edge\\n"),
+            "first header right after headers= must be masked: {}",
+            rfl.text
+        );
+
+        // Second pass (re-redaction in State::add / AuditLog::append_full) is idempotent and preserves body.
+        let second = redact_secrets(&rfl.text);
+        assert_eq!(
+            second.count, 0,
+            "re-redaction must be idempotent: {}",
+            second.text
+        );
+        assert_eq!(second.text, rfl.text);
+
+        // Exec single-line effect: header at stdout= stops before ` stderr=`.
+        let exec_line = format!(
+            "exit=0 dry_run=false timed_out=false truncated=false stdout=Authorization: Bearer {bearer} stderr=err_preserved"
+        );
+        let re = redact_secrets(&exec_line);
+        assert_eq!(re.count, 1, "text={}", re.text);
+        assert!(!re.text.contains(bearer));
+        assert!(
+            re.text
+                .ends_with("stdout=Authorization: [REDACTED:auth-header] stderr=err_preserved"),
+            "text={}",
+            re.text
+        );
+    }
+
+    #[test]
+    fn non_boundary_cookie_words_and_clean_effects_are_untouched() {
+        let prose = "This site uses cookie: policy and set-cookie: docs; about=Cookie: yum";
+        let rp = redact_secrets(prose);
+        assert_eq!(rp.count, 0, "text={}", rp.text);
+        assert_eq!(rp.text, prose);
+
+        let clean_effect = "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: Wed, 16 Dec 2026 04:19:37 GMT\\nContent-Type: text/plain\\nServer: edge body=User-agent: *\\nAllow: /";
+        let rc = redact_secrets(clean_effect);
+        assert_eq!(rc.count, 0, "text={}", rc.text);
+        assert_eq!(rc.text, clean_effect);
+    }
+
+    #[test]
+    fn header_redaction_resists_spoofing_and_handles_unicode_and_malformed_bounds() {
+        let cookie = fake_cookie_val();
+
+        // Placeholder prefix followed by real secret must NOT bypass redaction.
+        let spoof = format!("Set-Cookie: [REDACTED:cookie] PHPSESSID={cookie}");
+        let rs = redact_secrets(&spoof);
+        assert_eq!(rs.count, 1, "text={}", rs.text);
+        assert!(!rs.text.contains(&cookie));
+        assert_eq!(rs.text, "Set-Cookie: [REDACTED:cookie]");
+
+        // Outside a structured `headers=` effect field, ` body=` cannot cut off redaction.
+        let escape_try = format!("Set-Cookie: a={cookie} body=still_secret_{cookie}");
+        let rt = redact_secrets(&escape_try);
+        assert_eq!(rt.count, 1, "text={}", rt.text);
+        assert!(!rt.text.contains(&cookie));
+        assert_eq!(rt.text, "Set-Cookie: [REDACTED:cookie]");
+
+        // Inside `body=` of an effect line, another ` body=` cannot cut off redaction either.
+        let in_body = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Server: edge body=line1\\nSet-Cookie: leak={cookie} body=extra_{cookie}"
+        );
+        let rb = redact_secrets(&in_body);
+        assert_eq!(rb.count, 1, "text={}", rb.text);
+        assert!(!rb.text.contains(&cookie), "text={}", rb.text);
+
+        // Non-ASCII UTF-8 around and inside header values + trailing literal \n + empty value.
+        let unicode = format!(
+            "catatan: café\\nSet-Cookie: café={cookie}; Path=/\\r\\nServer: naïve\\nSet-Cookie:\\n"
+        );
+        let ru = redact_secrets(&unicode);
+        assert_eq!(ru.count, 2, "text={}", ru.text);
+        assert!(!ru.text.contains(&cookie), "text={}", ru.text);
+        assert!(
+            ru.text
+                .contains("catatan: café\\nSet-Cookie: [REDACTED:cookie]\\r\\nServer: naïve")
+        );
+    }
+
+    #[test]
+    fn adversarial_regressions_raw_backslash_n_case_sensitivity_and_effect_delims() {
+        let cookie = fake_cookie_val();
+        let secret = concat!("Nick_", "Secret_Blob");
+
+        // MUST-FIX #1a: standalone raw header at col 0 cannot be cut off by literal `\n`.
+        let raw_cookie_nl = format!("Set-Cookie: a=1\\nPHPSESSID={cookie}; Path=/");
+        let r1 = redact_secrets(&raw_cookie_nl);
+        assert_eq!(r1.count, 1, "text={}", r1.text);
+        assert_eq!(r1.text, "Set-Cookie: [REDACTED:cookie]");
+        assert!(!r1.text.contains(&cookie));
+
+        // MUST-FIX #1b: uppercase `\N` must never terminate redaction (both raw and mid-line).
+        let ntlm_raw = format!("Authorization: NTLM CORP\\{secret}");
+        let r2 = redact_secrets(&ntlm_raw);
+        assert_eq!(r2.count, 1, "text={}", r2.text);
+        assert_eq!(r2.text, "Authorization: [REDACTED:auth-header]");
+        assert!(!r2.text.contains(secret));
+
+        let ntlm_mid = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: x\\nAuthorization: NTLM CORP\\{secret}\\nServer: edge body=ok"
+        );
+        let r2b = redact_secrets(&ntlm_mid);
+        assert_eq!(r2b.count, 1, "text={}", r2b.text);
+        assert!(!r2b.text.contains(secret), "text={}", r2b.text);
+        assert!(
+            r2b.text
+                .contains("Authorization: [REDACTED:auth-header]\\nServer: edge body=ok"),
+            "text={}",
+            r2b.text
+        );
+
+        // MUST-FIX #2a: re-redaction never wipes ` stderr=` / ` body=` when earlier lines mention them.
+        let exec_reredact = "exit=1 dry_run=false timed_out=false truncated=false stdout=note: stderr=0\\nAuthorization: [REDACTED:auth-header] stderr=Permission denied";
+        let r3 = redact_secrets(exec_reredact);
+        assert_eq!(r3.count, 0, "text={}", r3.text);
+        assert_eq!(r3.text, exec_reredact);
+
+        let conn_reredact = "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=X-Note: see body=1\\nSet-Cookie: [REDACTED:cookie] body=public_important_body";
+        let r4 = redact_secrets(conn_reredact);
+        assert_eq!(r4.count, 0, "text={}", r4.text);
+        assert_eq!(r4.text, conn_reredact);
+
+        // MUST-FIX #2b: non-effect line with `headers=` cannot use ` body=` to leak a cookie.
+        let non_effect = format!("X-Echo: headers=Set-Cookie: a=1 body=LEAK_{cookie}");
+        let r5 = redact_secrets(&non_effect);
+        assert_eq!(r5.count, 1, "text={}", r5.text);
+        assert!(!r5.text.contains(&cookie), "text={}", r5.text);
+
+        // MUST-FIX #2b: hostile cookie injecting ` body=` before `\nServer: edge body=real_body`.
+        let injected_body = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: a=1 body=LEAK_{cookie}\\nServer: edge body=real_body"
+        );
+        let r6 = redact_secrets(&injected_body);
+        assert_eq!(r6.count, 1, "text={}", r6.text);
+        assert!(!r6.text.contains(&cookie), "text={}", r6.text);
+        assert!(
+            r6.text
+                .contains("headers=Set-Cookie: [REDACTED:cookie]\\nServer: edge body=real_body"),
+            "text={}",
+            r6.text
+        );
+
+        // MUST-FIX #3: masked header right at start of `body=` in a compacted connect effect.
+        let at_body_start = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Server: edge body=Set-Cookie: PHPSESSID={cookie}; Path=/"
+        );
+        let r7 = redact_secrets(&at_body_start);
+        assert_eq!(r7.count, 1, "text={}", r7.text);
+        assert!(!r7.text.contains(&cookie), "text={}", r7.text);
+        assert!(
+            r7.text.ends_with("body=Set-Cookie: [REDACTED:cookie]"),
+            "text={}",
+            r7.text
+        );
+
+        // Adversarial follow-up: spoofed placeholder followed by injected ` body=` / ` stderr=`
+        // before `\n... body=` / `\n... stderr=` must NOT bypass redaction.
+        let spoof_connect = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: [REDACTED:cookie] body=LEAK_{cookie}\\nServer: edge body=real_body"
+        );
+        let r8 = redact_secrets(&spoof_connect);
+        assert_eq!(r8.count, 1, "text={}", r8.text);
+        assert!(!r8.text.contains(&cookie), "text={}", r8.text);
+        assert!(
+            r8.text
+                .contains("headers=Set-Cookie: [REDACTED:cookie]\\nServer: edge body=real_body"),
+            "text={}",
+            r8.text
+        );
+
+        let spoof_exec = format!(
+            "exit=0 dry_run=false timed_out=false truncated=false stdout=Authorization: [REDACTED:auth-header] stderr=LEAK_{cookie}\\nline2 stderr=real_err"
+        );
+        let r9 = redact_secrets(&spoof_exec);
+        assert_eq!(r9.count, 1, "text={}", r9.text);
+        assert!(!r9.text.contains(&cookie), "text={}", r9.text);
+        assert!(
+            r9.text
+                .contains("stdout=Authorization: [REDACTED:auth-header]\\nline2 stderr=real_err"),
+            "text={}",
+            r9.text
+        );
+    }
+
+    #[test]
+    fn coderabbit_pr48_unicode_ws_body_preservation_digest_and_linear_scan() {
+        let cookie = fake_cookie_val();
+        let opaque = concat!("opaque", "CredentialValue");
+
+        // PR #48 Inline #1: multi-line public body containing `\n... body=` survives re-redaction.
+        let body_with_later_body = "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: [REDACTED:cookie] body=first\\nnext body=tail";
+        let r1 = redact_secrets(body_with_later_body);
+        assert_eq!(r1.count, 0, "text={}", r1.text);
+        assert_eq!(r1.text, body_with_later_body);
+
+        // Same body shape on first pass (unredacted Set-Cookie) also keeps `body=first\nnext body=tail`.
+        let body_first_pass = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: PHPSESSID={cookie}; Path=/ body=first\\nnext body=tail"
+        );
+        let r1b = redact_secrets(&body_first_pass);
+        assert_eq!(r1b.count, 1, "text={}", r1b.text);
+        assert!(!r1b.text.contains(&cookie), "text={}", r1b.text);
+        assert!(
+            r1b.text
+                .ends_with("Set-Cookie: [REDACTED:cookie] body=first\\nnext body=tail"),
+            "text={}",
+            r1b.text
+        );
+
+        // PR #48 Inline #2: Unicode whitespace (NBSP, ideographic space) before auth header.
+        let nbsp_raw = format!("heading\n\u{00a0}Authorization: Digest {opaque}\nend");
+        let r2 = redact_secrets(&nbsp_raw);
+        assert_eq!(r2.count, 1, "text={}", r2.text);
+        assert!(!r2.text.contains(opaque), "text={}", r2.text);
+        assert!(
+            r2.text.contains("Authorization: [REDACTED:auth-header]"),
+            "text={}",
+            r2.text
+        );
+
+        let nbsp_compacted = format!(
+            "exit=0 dry_run=false timed_out=false truncated=false stdout=heading\\n\u{00a0}Authorization: Digest {opaque}\\n\u{3000}Cookie: sid={cookie} stderr="
+        );
+        let r2b = redact_secrets(&nbsp_compacted);
+        assert_eq!(r2b.count, 2, "text={}", r2b.text);
+        assert!(!r2b.text.contains(opaque), "text={}", r2b.text);
+        assert!(!r2b.text.contains(&cookie), "text={}", r2b.text);
+
+        // PR #48 Inline #4: quoted ` body=` inside Digest credential never truncates redaction early.
+        let digest_body = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Authorization: Digest realm=\" body=x\", response=\"{opaque}\" body=ok"
+        );
+        let r4 = redact_secrets(&digest_body);
+        assert_eq!(r4.count, 1, "text={}", r4.text);
+        assert!(!r4.text.contains(opaque), "text={}", r4.text);
+        assert!(
+            r4.text
+                .ends_with("headers=Authorization: [REDACTED:auth-header] body=ok"),
+            "text={}",
+            r4.text
+        );
+
+        // PR #48 Inline #3: large compacted line with thousands of literal `\n` stays linear O(N).
+        let mut big = String::from(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: x",
+        );
+        for _ in 0..10_000 {
+            big.push_str("\\nX-Pad: v");
+        }
+        big.push_str("\\nSet-Cookie: PHPSESSID=");
+        big.push_str(&cookie);
+        big.push_str(" body=ok");
+        let r3 = redact_secrets(&big);
+        assert_eq!(r3.count, 1);
+        assert!(!r3.text.contains(&cookie));
+        assert!(
+            r3.text
+                .ends_with("\\nSet-Cookie: [REDACTED:cookie] body=ok")
+        );
     }
 }
