@@ -1,6 +1,6 @@
 # ADR-016: Wire-Cap Stop Framing Semantics (`EofKind::CapStop`, S14)
 
-- Status: PROPOSED (2026-12-16; implemented in S14)
+- Status: ACCEPTED (2026-12-16; implemented by PR #49 (S14), squash 8fb6705 merged 2026-12-16T08:11:41Z, CI green on PR head and main 8fb6705)
 - Date: 2026-12-16
 - Engages invariants 2 (truthful observation vs fact, `truncated=true`) and 8 (one bounded measurable effect per tool), building on ADR-013 (TLS + framing enforcement) and PR #38 (chunked size overflow guard).
 
