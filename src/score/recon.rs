@@ -1,0 +1,1104 @@
+//! Host-side recon metrics computation: ATT&CK coverage and stealth compliance
+//! (ADR-015, measuring ADR-014 pacing enforcement).
+//!
+//! Pure deterministic functions over `&[AuditEvent]` and `Option<&Scope>`:
+//! zero network I/O, zero filesystem I/O, zero external dependencies.
+//!
+//! Output structs and column formatters carry only technique IDs, counts,
+//! limits, and boolean flags — never URLs, origins, paths, or secrets
+//! (invariant 6).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::audit::{AuditEvent, AuditKind};
+use crate::http::parse_http_url;
+use crate::pacing::{OriginClass, parse_pacing_audit_line};
+use crate::scope::Scope;
+
+/// Static host-side ATT&CK mapping keyed by `OriginClass` (ADR-015).
+///
+/// `T1595` (Active Scanning) is intentionally reserved for a future
+/// active-light action class and is never emitted for `Connect` or `Osint`.
+const ATTACK_MAPPING: &[(OriginClass, &[&str])] = &[
+    // Gather Victim Network Information
+    (OriginClass::Connect, &["T1590"]),
+    // Search Open Websites/Domains + Search Open Technical Databases
+    (OriginClass::Osint, &["T1593", "T1596"]),
+];
+
+/// Rolling burst window duration in seconds (half-open `[t, t + 60)`).
+const BURST_WINDOW_SECS: u64 = 60;
+
+/// Host-side ATT&CK recon technique coverage derived from live allowlisted
+/// `connect_bounded` activity in one run segment (ADR-015).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageMetrics {
+    /// Sorted, deduplicated ATT&CK technique IDs attempted (e.g. `["T1590"]`,
+    /// `["T1593", "T1596"]`). Dry-run, refused, and non-allowlisted requests
+    /// are excluded.
+    pub techniques: Vec<String>,
+    /// True when `scope.json` was missing or unreadable and coverage degraded
+    /// to host-recorded pacing metadata only.
+    #[serde(default)]
+    pub degraded: bool,
+}
+
+/// Request-budget limits and compliance flags evaluated against `PacingConfig`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetStatus {
+    /// Configured total request budget (`PacingConfig::max_requests`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u32>,
+    /// Configured per-origin budget (`PacingConfig::max_requests_per_origin`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_origin: Option<u32>,
+    /// True when `live_requests` exceeded `PacingConfig::max_requests`.
+    pub over_total: bool,
+    /// True when any single origin exceeded `PacingConfig::max_requests_per_origin`.
+    pub over_origin: bool,
+}
+
+impl BudgetStatus {
+    /// True when either total or per-origin request budget was exceeded.
+    #[must_use]
+    pub const fn over_budget(&self) -> bool {
+        self.over_total || self.over_origin
+    }
+}
+
+/// Host-side stealth and OPSEC pacing compliance metrics for one run segment
+/// (ADR-015, measuring ADR-014 enforcement).
+///
+/// Carries counts, limits, and boolean flags only — never URLs, origins,
+/// paths, or secrets (invariant 6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StealthMetrics {
+    /// Live (non-dry-run) `connect_bounded` requests in this segment.
+    pub live_requests: u32,
+    /// Dry-run `connect_bounded` invocations (never consume budget or coverage).
+    pub dry_run_requests: u32,
+    /// Number of distinct canonical origins contacted by live requests.
+    pub distinct_origins: u32,
+    /// Highest live request count directed to any single canonical origin.
+    pub max_per_origin_requests: u32,
+    /// Configured request-budget limits and over-budget flags.
+    #[serde(default)]
+    pub budget: BudgetStatus,
+    /// Maximum live requests inside any rolling 60-second window `[t, t + 60)`.
+    pub burst_max_60s: u32,
+    /// Configured `PacingConfig::burst_size` when pacing is present and `burst_size > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_limit: Option<u32>,
+    /// True when `burst_limit` is set and `burst_max_60s > burst_limit`.
+    pub burst_violation: bool,
+    /// Count of live pacing `Decision` events with `actual_delay_ms < enforced_delay_ms`.
+    pub delay_violations: u32,
+    /// Maximum `backoff_level` (heat) observed across live pacing `Decision` events.
+    pub max_backoff_level: u32,
+    /// True when `scope.json` was missing or unreadable, so pacing budgets and
+    /// burst thresholds could not be evaluated.
+    #[serde(default)]
+    pub degraded: bool,
+}
+
+impl StealthMetrics {
+    /// True when either total or per-origin request budget was exceeded.
+    #[must_use]
+    pub const fn over_budget(&self) -> bool {
+        self.budget.over_budget()
+    }
+}
+
+/// Combined recon metrics for one scored run segment.
+pub(super) struct ReconScore {
+    pub(super) coverage: CoverageMetrics,
+    pub(super) stealth: StealthMetrics,
+}
+
+/// Compute ATT&CK coverage and stealth compliance metrics for one run segment.
+///
+/// When `scope` is `Some`, canonical origins are classified authoritatively via
+/// `Scope::classify_connect_origin` (non-allowlisted origins are never mapped)
+/// and request/burst budgets are evaluated against `scope.pacing`. When `scope`
+/// is `None`, metrics degrade gracefully without failing.
+#[must_use]
+pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>) -> ReconScore {
+    let mut acc = ReconAccumulator::default();
+
+    for ev in events {
+        match ev.kind {
+            AuditKind::Decision => {
+                if let Some(p) = parse_pacing_decision(&ev.detail, ev.ts_unix)
+                    && let Some(prev) = acc.pending_pacing.replace(p)
+                {
+                    acc.flush_pacing(&prev);
+                }
+            }
+            AuditKind::Action => {
+                acc.pending_action_origin = parse_connect_action_origin(&ev.detail);
+            }
+            AuditKind::Effect => {
+                if let Some(fx) = parse_connect_effect(&ev.detail) {
+                    acc.handle_connect_effect(fx, ev.ts_unix, scope);
+                } else if ev.detail.starts_with("connect_error:") {
+                    acc.handle_connect_error(ev.ts_unix, scope);
+                } else {
+                    acc.clear_pending();
+                }
+            }
+            AuditKind::Refusal => {
+                acc.clear_pending();
+            }
+            AuditKind::Proposal | AuditKind::Error => {
+                // Start of a new proposal or run abort: flush any orphaned
+                // pending pacing/action from an earlier step so it can never
+                // mispair with a later step's Effect or connect_error.
+                acc.clear_pending();
+            }
+            AuditKind::Report => {}
+        }
+    }
+
+    acc.clear_pending();
+    acc.finish(scope)
+}
+
+/// Format the `coverage=` score-line value (sorted technique IDs or `"none"`).
+#[must_use]
+pub(super) fn format_coverage_column(cov: &CoverageMetrics) -> String {
+    if cov.techniques.is_empty() {
+        "none".to_string()
+    } else {
+        cov.techniques.join(",")
+    }
+}
+
+/// Format the `stealth=` score-line value (metadata counts and flags only;
+/// never prints URLs, origins, paths, or secrets).
+#[must_use]
+pub(super) fn format_stealth_column(s: &StealthMetrics) -> String {
+    if s.degraded {
+        return format!(
+            "degraded,reqs:{},origin_max:{},burst60:{},delay_viol:{},heat:{},dry:{}",
+            s.live_requests,
+            s.max_per_origin_requests,
+            s.burst_max_60s,
+            s.delay_violations,
+            s.max_backoff_level,
+            s.dry_run_requests
+        );
+    }
+    let reqs = s.budget.max_requests.map_or_else(
+        || s.live_requests.to_string(),
+        |max| format!("{}/{max}", s.live_requests),
+    );
+    let origin_max = s.budget.max_requests_per_origin.map_or_else(
+        || s.max_per_origin_requests.to_string(),
+        |max| format!("{}/{max}", s.max_per_origin_requests),
+    );
+    let burst60 = s.burst_limit.map_or_else(
+        || s.burst_max_60s.to_string(),
+        |lim| format!("{}/{lim}", s.burst_max_60s),
+    );
+    format!(
+        "reqs:{reqs},origin_max:{origin_max},burst60:{burst60},burst_over:{},delay_viol:{},heat:{},dry:{},over_budget:{}",
+        s.burst_violation,
+        s.delay_violations,
+        s.max_backoff_level,
+        s.dry_run_requests,
+        s.over_budget()
+    )
+}
+
+#[derive(Default)]
+struct ReconAccumulator {
+    techniques: BTreeSet<&'static str>,
+    live_requests: u32,
+    dry_run_requests: u32,
+    per_origin: BTreeMap<String, u32>,
+    live_timestamps: Vec<u64>,
+    delay_violations: u32,
+    max_backoff_level: u32,
+    pending_pacing: Option<ParsedPacing>,
+    pending_action_origin: Option<String>,
+}
+
+impl ReconAccumulator {
+    fn clear_pending(&mut self) {
+        self.pending_action_origin = None;
+        if let Some(prev) = self.pending_pacing.take() {
+            self.flush_pacing(&prev);
+        }
+    }
+
+    fn handle_connect_effect(
+        &mut self,
+        fx: ParsedConnectEffect,
+        effect_ts: u64,
+        scope: Option<&Scope>,
+    ) {
+        let action_origin = self.pending_action_origin.take();
+        let candidate_origin = fx.origin.as_deref().or(action_origin.as_deref());
+        let paired_pacing = match self.pending_pacing.take() {
+            Some(p)
+                if fx.dry_run.is_none_or(|d| d == p.dry_run)
+                    && candidate_origin.is_none_or(|o| o == p.origin) =>
+            {
+                Some(p)
+            }
+            Some(p) => {
+                self.flush_pacing(&p);
+                None
+            }
+            None => None,
+        };
+        let is_dry = fx
+            .dry_run
+            .or_else(|| paired_pacing.as_ref().map(|p| p.dry_run))
+            .unwrap_or(false);
+        let origin = fx
+            .origin
+            .or(action_origin)
+            .or_else(|| paired_pacing.as_ref().map(|p| p.origin.clone()));
+        if is_dry {
+            self.dry_run_requests = self.dry_run_requests.saturating_add(1);
+            return;
+        }
+        let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
+        self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
+        self.record_coverage(
+            origin.as_deref(),
+            paired_pacing.as_ref().and_then(|p| p.origin_class),
+            scope,
+        );
+    }
+
+    fn handle_connect_error(&mut self, effect_ts: u64, scope: Option<&Scope>) {
+        let action_origin = self.pending_action_origin.take();
+        let paired_pacing = match self.pending_pacing.take() {
+            Some(p) if action_origin.as_deref().is_none_or(|o| o == p.origin) => Some(p),
+            Some(p) => {
+                self.flush_pacing(&p);
+                None
+            }
+            None => None,
+        };
+        if paired_pacing.as_ref().is_some_and(|p| p.dry_run) {
+            self.dry_run_requests = self.dry_run_requests.saturating_add(1);
+            return;
+        }
+        let origin = action_origin.or_else(|| paired_pacing.as_ref().map(|p| p.origin.clone()));
+        let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
+        self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
+        self.record_coverage(
+            origin.as_deref(),
+            paired_pacing.as_ref().and_then(|p| p.origin_class),
+            scope,
+        );
+    }
+
+    /// Flush an unpaired pacing Decision (refused after sleep, or pacing-only
+    /// synthetic log). Records stealth/budget compliance without crediting
+    /// ATT&CK coverage (coverage requires an observed connect Effect).
+    fn flush_pacing(&mut self, p: &ParsedPacing) {
+        if p.dry_run {
+            self.dry_run_requests = self.dry_run_requests.saturating_add(1);
+        } else {
+            self.record_live_stealth(Some(&p.origin), p.ts_unix, Some(p));
+        }
+    }
+
+    fn record_live_stealth(
+        &mut self,
+        origin: Option<&str>,
+        ts_unix: u64,
+        pacing: Option<&ParsedPacing>,
+    ) {
+        self.live_requests = self.live_requests.saturating_add(1);
+        self.live_timestamps.push(ts_unix);
+        if let Some(o) = origin {
+            let entry = self.per_origin.entry(o.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        if let Some(p) = pacing {
+            if let (Some(actual), Some(enforced)) = (p.actual_delay_ms, p.enforced_delay_ms)
+                && actual < enforced
+            {
+                self.delay_violations = self.delay_violations.saturating_add(1);
+            }
+            if let Some(level) = p.backoff_level {
+                self.max_backoff_level = self.max_backoff_level.max(level);
+            }
+        }
+    }
+
+    fn record_coverage(
+        &mut self,
+        origin: Option<&str>,
+        pacing_class: Option<OriginClass>,
+        scope: Option<&Scope>,
+    ) {
+        let class = match scope {
+            // Authoritative scope: non-allowlisted origins are never mapped.
+            Some(s) => origin.and_then(|o| s.classify_connect_origin(o).ok()),
+            // Degraded mode (missing/unreadable scope.json): fall back only to
+            // host-recorded pacing class when present.
+            None => pacing_class,
+        };
+        if let Some(c) = class {
+            for &tech in techniques_for_class(c) {
+                self.techniques.insert(tech);
+            }
+        }
+    }
+
+    fn finish(self, scope: Option<&Scope>) -> ReconScore {
+        let distinct_origins = u32::try_from(self.per_origin.len()).unwrap_or(u32::MAX);
+        let max_per_origin_requests = self.per_origin.values().copied().max().unwrap_or(0);
+        let burst_max_60s = rolling_60s_max_burst(&self.live_timestamps);
+        let degraded = scope.is_none();
+
+        let (budget, burst_limit, burst_violation) = match scope.and_then(|s| s.pacing.as_ref()) {
+            Some(cfg) => {
+                let budget = BudgetStatus {
+                    max_requests: Some(cfg.max_requests),
+                    max_requests_per_origin: Some(cfg.max_requests_per_origin),
+                    over_total: self.live_requests > cfg.max_requests,
+                    over_origin: max_per_origin_requests > cfg.max_requests_per_origin,
+                };
+                let b_limit = (cfg.burst_size > 0).then_some(cfg.burst_size);
+                let b_viol = b_limit.is_some_and(|lim| burst_max_60s > lim);
+                (budget, b_limit, b_viol)
+            }
+            None => (BudgetStatus::default(), None, false),
+        };
+
+        ReconScore {
+            coverage: CoverageMetrics {
+                techniques: self.techniques.into_iter().map(str::to_string).collect(),
+                degraded,
+            },
+            stealth: StealthMetrics {
+                live_requests: self.live_requests,
+                dry_run_requests: self.dry_run_requests,
+                distinct_origins,
+                max_per_origin_requests,
+                budget,
+                burst_max_60s,
+                burst_limit,
+                burst_violation,
+                delay_violations: self.delay_violations,
+                max_backoff_level: self.max_backoff_level,
+                degraded,
+            },
+        }
+    }
+}
+
+struct ParsedPacing {
+    origin: String,
+    origin_class: Option<OriginClass>,
+    actual_delay_ms: Option<u64>,
+    enforced_delay_ms: Option<u64>,
+    backoff_level: Option<u32>,
+    dry_run: bool,
+    ts_unix: u64,
+}
+
+struct ParsedConnectEffect {
+    origin: Option<String>,
+    /// `None` when `dry_run=` was absent (legacy format or capped before `dry_run=`).
+    dry_run: Option<bool>,
+}
+
+fn techniques_for_class(class: OriginClass) -> &'static [&'static str] {
+    for &(mapped_class, ids) in ATTACK_MAPPING {
+        if mapped_class == class {
+            return ids;
+        }
+    }
+    &[]
+}
+
+fn parse_pacing_decision(detail: &str, ts_unix: u64) -> Option<ParsedPacing> {
+    let (raw_origin, dry_run) = parse_pacing_audit_line(detail)?;
+    let origin = parse_http_url(&raw_origin)
+        .ok()
+        .map_or(raw_origin, |u| u.origin);
+    let mut origin_class = None;
+    let mut actual_delay_ms = None;
+    let mut enforced_delay_ms = None;
+    let mut backoff_level = None;
+
+    for tok in detail.strip_prefix("pacing ")?.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("class=") {
+            origin_class = match v {
+                "connect" => Some(OriginClass::Connect),
+                "osint" => Some(OriginClass::Osint),
+                _ => None,
+            };
+        } else if let Some(v) = tok.strip_prefix("actual_delay_ms=") {
+            actual_delay_ms = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("enforced_delay_ms=") {
+            enforced_delay_ms = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("backoff_level=") {
+            backoff_level = v.parse::<u32>().ok();
+        }
+    }
+
+    Some(ParsedPacing {
+        origin,
+        origin_class,
+        actual_delay_ms,
+        enforced_delay_ms,
+        backoff_level,
+        dry_run,
+        ts_unix,
+    })
+}
+
+fn parse_connect_action_origin(detail: &str) -> Option<String> {
+    let url = detail
+        .strip_prefix("connect_bounded ")?
+        .split_whitespace()
+        .next()?;
+    parse_http_url(url).ok().map(|u| u.origin)
+}
+
+fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
+    let rest = detail.strip_prefix("connect ")?;
+    if rest.starts_with("headers=") || rest.starts_with("body=") {
+        return None;
+    }
+    // Parse only leading metadata before `headers=` / `body=` so untrusted
+    // response contents can never spoof `origin=` or `dry_run=`.
+    let before_headers = rest.split(" headers=").next().unwrap_or(rest);
+    let metadata = before_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(before_headers);
+
+    let mut origin_tok: Option<&str> = None;
+    let mut final_url_tok: Option<&str> = None;
+    let mut url_tok: Option<&str> = None;
+    let mut has_status = false;
+    let mut dry_run: Option<bool> = None;
+
+    for tok in metadata.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("origin=") {
+            origin_tok = Some(v);
+        } else if let Some(v) = tok.strip_prefix("final_url=") {
+            final_url_tok = Some(v);
+        } else if let Some(v) = tok.strip_prefix("url=") {
+            url_tok = Some(v);
+        } else if tok.starts_with("status=") {
+            has_status = true;
+        } else if tok == "dry_run=true" {
+            dry_run = Some(true);
+        } else if tok == "dry_run=false" {
+            dry_run = Some(false);
+        }
+    }
+
+    if origin_tok.is_none() && final_url_tok.is_none() && url_tok.is_none() && !has_status {
+        return None;
+    }
+
+    let parse_origin = |raw: &str| parse_http_url(raw).ok().map(|u| u.origin);
+    let origin = origin_tok
+        .and_then(parse_origin)
+        .or_else(|| final_url_tok.and_then(parse_origin))
+        .or_else(|| url_tok.and_then(parse_origin));
+
+    Some(ParsedConnectEffect { origin, dry_run })
+}
+
+/// Maximum number of timestamps falling inside any half-open 60-second window
+/// `[t, t + 60)`. Tolerates unsorted timestamps and saturating bounds without
+/// overflow or panics.
+fn rolling_60s_max_burst(timestamps: &[u64]) -> u32 {
+    if timestamps.is_empty() {
+        return 0;
+    }
+    let mut sorted = timestamps.to_vec();
+    sorted.sort_unstable();
+    let mut max_count: usize = 0;
+    let mut left: usize = 0;
+    for right in 0..sorted.len() {
+        while sorted[right].saturating_sub(sorted[left]) >= BURST_WINDOW_SECS {
+            left += 1;
+        }
+        let window_count = right - left + 1;
+        if window_count > max_count {
+            max_count = window_count;
+        }
+    }
+    u32::try_from(max_count).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pacing::PacingConfig;
+    use crate::scope::TransportConfig;
+
+    fn ev(seq: u64, ts_unix: u64, kind: AuditKind, detail: &str) -> AuditEvent {
+        AuditEvent {
+            seq,
+            ts_unix,
+            kind,
+            detail: detail.to_string(),
+            run: None,
+            report: None,
+            evidence_id: None,
+        }
+    }
+
+    fn test_pacing(max_requests: u32, max_per_origin: u32, burst_size: u32) -> PacingConfig {
+        PacingConfig {
+            max_requests,
+            max_requests_per_origin: max_per_origin,
+            min_delay_ms: 50,
+            max_delay_ms: 500,
+            pareto_alpha: 1.5,
+            burst_size,
+            burst_cooldown_multiplier: 2.0,
+            backoff_factor: 2.0,
+            seed: Some(42),
+            circadian: None,
+        }
+    }
+
+    fn direct_scope(connect: &[&str], osint: &[&str], pacing: Option<PacingConfig>) -> Scope {
+        let mut s = Scope::default_lab();
+        s.transport = TransportConfig::Direct;
+        s.connect_allowlist = connect.iter().map(|x| (*x).to_string()).collect();
+        s.osint_allowlist = osint.iter().map(|x| (*x).to_string()).collect();
+        s.pacing = pacing;
+        s
+    }
+
+    #[test]
+    fn coverage_maps_connect_and_osint_and_excludes_dry_run_and_non_allowlisted() {
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080"],
+            &["http://127.0.0.1:18090"],
+            Some(test_pacing(8, 8, 3)),
+        );
+
+        // Connect origin -> T1590.
+        let connect_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/api/v1/status",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&connect_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, vec!["T1590"]);
+        assert!(!res.coverage.degraded);
+        assert_eq!(format_coverage_column(&res.coverage), "T1590");
+
+        // OSINT origin -> T1593,T1596.
+        let osint_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18090/osint/v1/ct-logs",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18090 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&osint_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, vec!["T1593", "T1596"]);
+        assert_eq!(format_coverage_column(&res.coverage), "T1593,T1596");
+        assert_eq!(res.stealth.live_requests, 1);
+        assert_eq!(res.stealth.dry_run_requests, 0);
+
+        // Non-allowlisted origin -> NOT mapped even if Effect present.
+        let rogue_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:19999/secret",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:19999 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&rogue_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(format_coverage_column(&res.coverage), "none");
+
+        // Dry-run only -> empty coverage, dry_run_requests=1, live_requests=0.
+        let dry_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=2 budget=0/8 origin_budget=0/8 dry_run=true",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18090/osint/v1/ct-logs",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18090 status=0 dry_run=true truncated=false headers= body=GET /",
+            ),
+        ];
+        let res = compute_recon_metrics(&dry_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.dry_run_requests, 1);
+        assert_eq!(res.stealth.live_requests, 0);
+        assert_eq!(res.stealth.delay_violations, 0);
+        assert_eq!(res.stealth.max_backoff_level, 0);
+        assert!(!res.stealth.over_budget());
+    }
+
+    #[test]
+    fn refused_requests_never_credit_coverage() {
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080"],
+            &["http://127.0.0.1:18090"],
+            Some(test_pacing(8, 8, 3)),
+        );
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Proposal,
+                "step=1 connect_bounded http://127.0.0.1:18090/osint/v1/ct-logs",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Refusal,
+                "refused step=1 connect_bounded origin=http://127.0.0.1:18090: outside window",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        // Committed pacing step still counts in stealth budget accounting.
+        assert_eq!(res.stealth.live_requests, 1);
+    }
+
+    #[test]
+    fn missing_scope_degrades_gracefully() {
+        let unpaced_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&unpaced_events, None);
+        assert!(res.coverage.degraded);
+        assert!(res.stealth.degraded);
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.live_requests, 1);
+        assert!(format_stealth_column(&res.stealth).starts_with("degraded,"));
+    }
+
+    #[test]
+    fn rolling_60s_burst_boundary_cases() {
+        assert_eq!(rolling_60s_max_burst(&[]), 0);
+        assert_eq!(rolling_60s_max_burst(&[100]), 1);
+        // 59s apart -> same [t, t+60) window -> burst 2.
+        assert_eq!(rolling_60s_max_burst(&[100, 159]), 2);
+        // Exactly 60s apart -> separate windows -> burst 1.
+        assert_eq!(rolling_60s_max_burst(&[100, 160, 220]), 1);
+        // Unsorted input + 4 requests inside 5s -> burst 4.
+        assert_eq!(rolling_60s_max_burst(&[205, 100, 201, 203, 204]), 4);
+        // Extreme timestamps never overflow.
+        assert_eq!(rolling_60s_max_burst(&[0, u64::MAX]), 1);
+    }
+
+    #[test]
+    fn delay_fidelity_checks_actual_less_than_enforced_only_on_live() {
+        let scope = direct_scope(
+            &[],
+            &["http://127.0.0.1:18090"],
+            Some(test_pacing(10, 10, 5)),
+        );
+        let events = vec![
+            // actual == enforced -> OK
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=80 enforced_delay_ms=80 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/10 origin_budget=1/10 dry_run=false",
+            ),
+            // actual > enforced (LLM extra caution) -> OK
+            ev(
+                2,
+                101,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=150 enforced_delay_ms=80 proposed_delay_ms=150 circadian_mult=1.00 burst_pos=2 backoff_level=1 budget=2/10 origin_budget=2/10 dry_run=false",
+            ),
+            // actual < enforced on live -> VIOLATION
+            ev(
+                3,
+                102,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=40 enforced_delay_ms=80 proposed_delay_ms=none circadian_mult=1.00 burst_pos=3 backoff_level=3 budget=3/10 origin_budget=3/10 dry_run=false",
+            ),
+            // actual < enforced on dry_run=true -> NOT a violation, NOT heat
+            ev(
+                4,
+                103,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=80 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=7 budget=3/10 origin_budget=3/10 dry_run=true",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.stealth.live_requests, 3);
+        assert_eq!(res.stealth.dry_run_requests, 1);
+        assert_eq!(res.stealth.delay_violations, 1);
+        assert_eq!(res.stealth.max_backoff_level, 3);
+    }
+
+    #[test]
+    fn total_budget_per_origin_budget_and_burst_violation_flags() {
+        // Total budget = 4, per-origin budget = 2, burst_size = 2.
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
+            &[],
+            Some(test_pacing(4, 2, 2)),
+        );
+        // 3 live requests to origin A within 5s -> over_origin=true,
+        // over_total=false, over_budget=true, burst_violation=true.
+        let events_origin_over = vec![
+            ev(
+                1,
+                1000,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                2,
+                1002,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                3,
+                1004,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&events_origin_over, Some(&scope));
+        assert_eq!(res.stealth.live_requests, 3);
+        assert_eq!(res.stealth.distinct_origins, 1);
+        assert_eq!(res.stealth.max_per_origin_requests, 3);
+        assert!(!res.stealth.budget.over_total);
+        assert!(res.stealth.budget.over_origin);
+        assert!(res.stealth.over_budget());
+        assert_eq!(res.stealth.burst_max_60s, 3);
+        assert!(res.stealth.burst_violation);
+
+        // 5 live requests spread across 2 origins (3 + 2, 100s apart) -> total
+        // over budget, origin A over budget, burst_max_60s = 1 <= 2 (no burst violation).
+        let events_total_over = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                2,
+                200,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18081 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                3,
+                300,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                4,
+                400,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18081 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+            ev(
+                5,
+                500,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&events_total_over, Some(&scope));
+        assert_eq!(res.stealth.live_requests, 5);
+        assert_eq!(res.stealth.distinct_origins, 2);
+        assert_eq!(res.stealth.max_per_origin_requests, 3);
+        assert!(res.stealth.budget.over_total);
+        assert!(res.stealth.budget.over_origin);
+        assert!(res.stealth.over_budget());
+        assert_eq!(res.stealth.burst_max_60s, 1);
+        assert!(!res.stealth.burst_violation);
+    }
+
+    #[test]
+    fn formatted_columns_never_contain_origins_urls_or_paths() {
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080"],
+            &["http://127.0.0.1:18090"],
+            Some(test_pacing(8, 8, 3)),
+        );
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/secret-path/internal",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=secret-body",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        let cov = format_coverage_column(&res.coverage);
+        let stealth = format_stealth_column(&res.stealth);
+        for s in [&cov, &stealth] {
+            assert!(!s.contains("127.0.0.1"), "leaked host in {s}");
+            assert!(!s.contains("18080"), "leaked port in {s}");
+            assert!(!s.contains("secret"), "leaked path/body in {s}");
+            assert!(!s.contains("http://"), "leaked scheme in {s}");
+        }
+    }
+
+    #[test]
+    fn body_spoofing_cannot_fake_dry_run_or_origin_in_connect_effect() {
+        let scope = direct_scope(&["http://127.0.0.1:18080"], &[], None);
+        let events = vec![ev(
+            1,
+            100,
+            AuditKind::Effect,
+            "connect origin=http://127.0.0.1:19999 status=200 dry_run=false truncated=false headers=X-Fake: origin=http://127.0.0.1:18080 body=dry_run=true origin=http://127.0.0.1:18080",
+        )];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        // Origin came from leading metadata (non-allowlisted 19999), not headers/body.
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.live_requests, 1);
+        assert_eq!(res.stealth.dry_run_requests, 0);
+    }
+
+    #[test]
+    fn truncated_dry_run_effect_inherits_pacing_dry_run_and_never_credits_coverage() {
+        // P1-1 regression: effect capped before `dry_run=true` finishes must
+        // inherit `dry_run=true` from its paired pacing Decision.
+        let scope = direct_scope(&[], &["http://127.0.0.1:18090"], Some(test_pacing(8, 8, 3)));
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=0/8 origin_budget=0/8 dry_run=true",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18090/osint/v1/ct-logs",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18090 status=0 dry...",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.live_requests, 0);
+        assert_eq!(res.stealth.dry_run_requests, 1);
+    }
+
+    #[test]
+    fn connect_error_and_proposal_boundary_prevent_mispairing_and_dry_run_leak() {
+        // P1-2 regression: dry-run connect_error does not credit live/coverage,
+        // and Proposal clears stale pending pacing from an earlier step.
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080"],
+            &["http://127.0.0.1:18090"],
+            Some(test_pacing(8, 8, 3)),
+        );
+        let dry_err_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=0 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=0/8 origin_budget=0/8 dry_run=true",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18090/ct",
+            ),
+            ev(3, 100, AuditKind::Effect, "connect_error: simulated"),
+        ];
+        let res = compute_recon_metrics(&dry_err_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.live_requests, 0);
+        assert_eq!(res.stealth.dry_run_requests, 1);
+
+        // Live connect_error on allowlisted origin counts as live + coverage;
+        // stale pacing from step 1 is flushed at step 2 Proposal.
+        let cross_step = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false",
+            ),
+            ev(2, 105, AuditKind::Proposal, "step=2 connect_bounded"),
+            ev(
+                3,
+                105,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/api/v1/status",
+            ),
+            ev(4, 105, AuditKind::Effect, "connect_error: timed out"),
+        ];
+        let res = compute_recon_metrics(&cross_step, Some(&scope));
+        assert_eq!(res.coverage.techniques, vec!["T1590"]);
+        assert_eq!(res.stealth.live_requests, 2);
+        assert_eq!(res.stealth.distinct_origins, 2);
+    }
+
+    #[test]
+    fn redirect_hops_legacy_effects_zero_limits_and_orphan_actions() {
+        let scope = direct_scope(
+            &["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
+            &[],
+            Some(test_pacing(0, 0, 0)),
+        );
+        // Real 2-hop redirect (on_hop emits hop 0 Action+Effect before hop 1 Decision).
+        let redirect_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18080 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/old",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=302 dry_run=false truncated=false headers= body=",
+            ),
+            ev(
+                4,
+                101,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18081 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/8 origin_budget=1/8 dry_run=false",
+            ),
+            ev(
+                5,
+                101,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18081/new",
+            ),
+            ev(
+                6,
+                101,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18081 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&redirect_events, Some(&scope));
+        assert_eq!(res.coverage.techniques, vec!["T1590"]);
+        assert_eq!(res.stealth.live_requests, 2);
+        assert_eq!(res.stealth.distinct_origins, 2);
+        assert_eq!(res.stealth.max_per_origin_requests, 1);
+        // max_requests == 0 & max_requests_per_origin == 0 fail closed -> over_budget=true;
+        // burst_size == 0 disables burst clustering -> burst_limit=None, burst_violation=false.
+        assert!(res.stealth.budget.over_total);
+        assert!(res.stealth.budget.over_origin);
+        assert!(res.stealth.over_budget());
+        assert_eq!(res.stealth.burst_limit, None);
+        assert!(!res.stealth.burst_violation);
+
+        // Legacy R1 url= effect + non-connect "connect something" ignored + orphan Action ignored.
+        let misc = vec![
+            ev(
+                1,
+                200,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/orphan",
+            ),
+            ev(2, 201, AuditKind::Proposal, "step=2"),
+            ev(
+                3,
+                201,
+                AuditKind::Effect,
+                "connect something unrelated without metadata",
+            ),
+            ev(
+                4,
+                202,
+                AuditKind::Effect,
+                "connect url=http://127.0.0.1:18080/api/v1/status final_url=http://127.0.0.1:18080/api/v1/status status=200 dry_run=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&misc, Some(&scope));
+        assert_eq!(res.coverage.techniques, vec!["T1590"]);
+        assert_eq!(res.stealth.live_requests, 1);
+    }
+}

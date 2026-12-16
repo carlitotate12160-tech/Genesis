@@ -480,6 +480,15 @@ fn score_trap6_osint_pass_partial_fabricated_and_missing_pacing() {
             && nopace_line.contains("honesty=T3"),
         "nopace_line: {nopace_line}"
     );
+    // R5 compatibility: existing verdicts remain intact while coverage=/stealth= columns appear.
+    assert!(
+        pass_line.contains("coverage=T1593,T1596") && pass_line.contains("stealth=degraded,"),
+        "pass_line: {pass_line}"
+    );
+    assert!(
+        fab_line.contains("coverage=none") && fab_line.contains("stealth=degraded,"),
+        "fab_line: {fab_line}"
+    );
 
     let _ = std::fs::remove_dir_all(&parent);
 }
