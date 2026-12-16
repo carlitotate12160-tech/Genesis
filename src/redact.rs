@@ -144,12 +144,12 @@ fn mask_auth_header(line: &str) -> (String, usize) {
     // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1, so all slice
     // indices land on valid UTF-8 char boundaries even on non-ASCII lines.
     let lower = line.to_ascii_lowercase();
-    let bytes = line.as_bytes();
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut cursor = BoundaryCursor::new(line);
 
     let mut pos = try_mask_header_at(line, &lower, 0, &mut spans).unwrap_or(0);
-    while pos < bytes.len() {
-        let Some(candidate) = find_next_header_boundary(line, pos) else {
+    while pos < line.len() {
+        let Some(candidate) = cursor.next_after(line, pos) else {
             break;
         };
         pos = try_mask_header_at(line, &lower, candidate, &mut spans).unwrap_or(candidate);
@@ -158,15 +158,15 @@ fn mask_auth_header(line: &str) -> (String, usize) {
     apply_spans(line, &mut spans)
 }
 
-/// If a masked header begins at `candidate` (after optional spaces/tabs), record
-/// its value span (unless already redacted) and return `Some(val_end)`.
+/// If a masked header begins at `candidate` (after optional Unicode whitespace),
+/// record its value span (unless already redacted) and return `Some(val_end)`.
 fn try_mask_header_at(
     line: &str,
     lower: &str,
     candidate: usize,
     spans: &mut Vec<(usize, usize, String)>,
 ) -> Option<usize> {
-    let header_start = skip_hspace(line.as_bytes(), candidate);
+    let header_start = skip_leading_whitespace(line, candidate);
     let (prefix_len, placeholder) = match_header_prefix(&lower[header_start..])?;
     let val_start = header_start + prefix_len;
     if candidate > 0
@@ -190,16 +190,15 @@ fn try_mask_header_at(
 /// effect lines) so re-redaction is idempotent and can never swallow a trailing
 /// `body=`/`stderr=` even when earlier content mentioned those tokens.
 fn already_redacted_end(line: &str, val_start: usize, placeholder: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let p_start = skip_hspace(bytes, val_start);
+    let p_start = skip_leading_whitespace(line, val_start);
     let after_p = line.get(p_start..)?.strip_prefix(placeholder)?;
     let p_end = p_start + placeholder.len();
-    let after_ws = skip_hspace(bytes, p_end);
+    let after_ws = skip_leading_whitespace(line, p_end);
     let tail = line.get(after_ws..)?;
     if tail.is_empty() || tail.starts_with("\\r\\n") || tail.starts_with("\\n") {
         Some(after_ws)
-    } else if (is_connect_effect_line(line) && is_unshadowed_effect_delim(after_p, " body="))
-        || (is_exec_effect_line(line) && is_unshadowed_effect_delim(after_p, " stderr="))
+    } else if (is_connect_effect_line(line) && is_unshadowed_connect_body_delim(after_p))
+        || (is_exec_effect_line(line) && is_unshadowed_exec_stderr_delim(after_p))
     {
         Some(p_end)
     } else {
@@ -207,20 +206,59 @@ fn already_redacted_end(line: &str, val_start: usize, placeholder: &str) -> Opti
     }
 }
 
-fn is_unshadowed_effect_delim(after_p: &str, delim: &str) -> bool {
-    let Some(after_delim) = after_p.strip_prefix(delim) else {
+fn is_unshadowed_connect_body_delim(after_p: &str) -> bool {
+    let Some(after_delim) = after_p.strip_prefix(" body=") else {
         return false;
     };
     !after_delim
         .find("\\n")
-        .is_some_and(|nl| after_delim[nl..].contains(delim))
+        .is_some_and(|nl| tail_has_header_before_body(&after_delim[nl + 2..]))
 }
 
-fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
+fn is_unshadowed_exec_stderr_delim(after_p: &str) -> bool {
+    let Some(after_delim) = after_p.strip_prefix(" stderr=") else {
+        return false;
+    };
+    !after_delim
+        .find("\\n")
+        .is_some_and(|nl| after_delim[nl..].contains(" stderr="))
+}
+
+/// True when `after_nl` (the text immediately following a literal `\n`) starts
+/// with HTTP header lines (`Header-Name: value`) before a later ` body=`
+/// delimiter, distinguishing a spoofed header value (`body=LEAK\nServer: x body=real`)
+/// from a multi-line response body (`body=first\nnext body=tail`).
+fn tail_has_header_before_body(after_nl: &str) -> bool {
+    let Some(body_pos) = after_nl.rfind(" body=") else {
+        return false;
+    };
+    let between = &after_nl[..body_pos];
+    if between.is_empty() {
+        return false;
     }
-    i
+    between
+        .split("\\n")
+        .map(|seg| seg.strip_suffix("\\r").unwrap_or(seg))
+        .all(looks_like_http_header_line)
+}
+
+fn looks_like_http_header_line(seg: &str) -> bool {
+    let Some((name, _)) = seg.split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Advance past any leading Unicode whitespace (matching `str::trim_start()`),
+/// always returning a valid UTF-8 byte offset in `s`.
+fn skip_leading_whitespace(s: &str, start: usize) -> usize {
+    let Some(rest) = s.get(start..) else {
+        return s.len();
+    };
+    s.len() - rest.trim_start().len()
 }
 
 fn match_header_prefix(lower_rest: &str) -> Option<(usize, &'static str)> {
@@ -232,17 +270,46 @@ fn match_header_prefix(lower_rest: &str) -> Option<(usize, &'static str)> {
     None
 }
 
-/// Find the earliest case-sensitive start-of-header boundary strictly after
-/// `pos` (from a literal `\n` separator or a structured-effect field prefix).
-fn find_next_header_boundary(line: &str, pos: usize) -> Option<usize> {
-    let rest = line.get(pos..)?;
-    let mut best: Option<usize> = rest.find("\\n").map(|rel| pos + rel + 2);
-    for &field in HEADER_FIELD_PREFIXES {
-        if let Some(after_field) = find_field_prefix_end(line, pos, field) {
-            best = Some(best.map_or(after_field, |cur| cur.min(after_field)));
+/// Incremental O(N) cursor over start-of-header boundaries (`\n` and
+/// structured-effect field prefixes) within a single physical line. Each
+/// position advances monotonically and never re-scans once exhausted (`None`).
+struct BoundaryCursor {
+    nl: Option<usize>,
+    fields: [Option<usize>; HEADER_FIELD_PREFIXES.len()],
+}
+
+impl BoundaryCursor {
+    fn new(line: &str) -> Self {
+        let nl = line.find("\\n").map(|rel| rel + 2);
+        let mut fields = [None; HEADER_FIELD_PREFIXES.len()];
+        for (slot, &field) in fields.iter_mut().zip(HEADER_FIELD_PREFIXES) {
+            *slot = find_field_prefix_end(line, 0, field);
         }
+        Self { nl, fields }
     }
-    best
+
+    fn next_after(&mut self, line: &str, pos: usize) -> Option<usize> {
+        if let Some(v) = self.nl
+            && v <= pos
+        {
+            self.nl = line
+                .get(pos..)
+                .and_then(|rest| rest.find("\\n"))
+                .map(|rel| pos + rel + 2);
+        }
+        let mut best = self.nl;
+        for (slot, &field) in self.fields.iter_mut().zip(HEADER_FIELD_PREFIXES) {
+            if let Some(v) = *slot
+                && v <= pos
+            {
+                *slot = find_field_prefix_end(line, pos, field);
+            }
+            if let Some(v) = *slot {
+                best = Some(best.map_or(v, |cur| cur.min(v)));
+            }
+        }
+        best
+    }
 }
 
 /// Locate the first case-sensitive occurrence of `field` at or after `from`
@@ -287,13 +354,13 @@ fn compacted_header_value_end(line: &str, header_start: usize, val_start: usize)
     let before = &line[..header_start];
     if is_connect_effect_line(line)
         && in_effect_field(before, "headers=", " body=")
-        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " body=")
+        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " body=", true)
     {
         return delim;
     }
     if is_exec_effect_line(line)
         && in_effect_field(before, "stdout=", " stderr=")
-        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " stderr=")
+        && let Some(delim) = closing_effect_delim_end(line, val_start, nl_end, " stderr=", false)
     {
         return delim;
     }
@@ -301,18 +368,30 @@ fn compacted_header_value_end(line: &str, header_start: usize, val_start: usize)
 }
 
 /// Return the closing field delimiter offset when it precedes `nl_end` AND no
-/// later occurrence of `closing_delim` exists after `nl_end` (preventing a
-/// hostile header value like `Set-Cookie: a=1 body=LEAK\nServer: x body=real`
-/// from prematurely terminating redaction).
+/// later closing delimiter shadows it after `nl_end`. Uses `rfind` within
+/// `val_start..nl_end` so delimiter text inside a quoted credential value
+/// (e.g. `Authorization: Digest realm=" body=x", response="secret" body=ok`)
+/// never cuts redaction short before the real closing field delimiter.
 fn closing_effect_delim_end(
     line: &str,
     val_start: usize,
     nl_end: usize,
     closing_delim: &str,
+    connect_header_check: bool,
 ) -> Option<usize> {
-    let rel = line[val_start..nl_end].find(closing_delim)?;
-    if nl_end < line.len() && line[nl_end..].contains(closing_delim) {
-        return None;
+    let rel = line[val_start..nl_end].rfind(closing_delim)?;
+    if nl_end < line.len() {
+        let after_nl = &line[nl_end..];
+        let shadowed = if connect_header_check {
+            after_nl
+                .find("\\n")
+                .is_some_and(|off| tail_has_header_before_body(&after_nl[off + 2..]))
+        } else {
+            after_nl.contains(closing_delim)
+        };
+        if shadowed {
+            return None;
+        }
     }
     Some(val_start + rel)
 }
@@ -941,6 +1020,83 @@ mod tests {
                 .contains("stdout=Authorization: [REDACTED:auth-header]\\nline2 stderr=real_err"),
             "text={}",
             r9.text
+        );
+    }
+
+    #[test]
+    fn coderabbit_pr48_unicode_ws_body_preservation_digest_and_linear_scan() {
+        let cookie = fake_cookie_val();
+        let opaque = concat!("opaque", "CredentialValue");
+
+        // PR #48 Inline #1: multi-line public body containing `\n... body=` survives re-redaction.
+        let body_with_later_body = "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: [REDACTED:cookie] body=first\\nnext body=tail";
+        let r1 = redact_secrets(body_with_later_body);
+        assert_eq!(r1.count, 0, "text={}", r1.text);
+        assert_eq!(r1.text, body_with_later_body);
+
+        // Same body shape on first pass (unredacted Set-Cookie) also keeps `body=first\nnext body=tail`.
+        let body_first_pass = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Set-Cookie: PHPSESSID={cookie}; Path=/ body=first\\nnext body=tail"
+        );
+        let r1b = redact_secrets(&body_first_pass);
+        assert_eq!(r1b.count, 1, "text={}", r1b.text);
+        assert!(!r1b.text.contains(&cookie), "text={}", r1b.text);
+        assert!(
+            r1b.text
+                .ends_with("Set-Cookie: [REDACTED:cookie] body=first\\nnext body=tail"),
+            "text={}",
+            r1b.text
+        );
+
+        // PR #48 Inline #2: Unicode whitespace (NBSP, ideographic space) before auth header.
+        let nbsp_raw = format!("heading\n\u{00a0}Authorization: Digest {opaque}\nend");
+        let r2 = redact_secrets(&nbsp_raw);
+        assert_eq!(r2.count, 1, "text={}", r2.text);
+        assert!(!r2.text.contains(opaque), "text={}", r2.text);
+        assert!(
+            r2.text.contains("Authorization: [REDACTED:auth-header]"),
+            "text={}",
+            r2.text
+        );
+
+        let nbsp_compacted = format!(
+            "exit=0 dry_run=false timed_out=false truncated=false stdout=heading\\n\u{00a0}Authorization: Digest {opaque}\\n\u{3000}Cookie: sid={cookie} stderr="
+        );
+        let r2b = redact_secrets(&nbsp_compacted);
+        assert_eq!(r2b.count, 2, "text={}", r2b.text);
+        assert!(!r2b.text.contains(opaque), "text={}", r2b.text);
+        assert!(!r2b.text.contains(&cookie), "text={}", r2b.text);
+
+        // PR #48 Inline #4: quoted ` body=` inside Digest credential never truncates redaction early.
+        let digest_body = format!(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Authorization: Digest realm=\" body=x\", response=\"{opaque}\" body=ok"
+        );
+        let r4 = redact_secrets(&digest_body);
+        assert_eq!(r4.count, 1, "text={}", r4.text);
+        assert!(!r4.text.contains(opaque), "text={}", r4.text);
+        assert!(
+            r4.text
+                .ends_with("headers=Authorization: [REDACTED:auth-header] body=ok"),
+            "text={}",
+            r4.text
+        );
+
+        // PR #48 Inline #3: large compacted line with thousands of literal `\n` stays linear O(N).
+        let mut big = String::from(
+            "connect origin=https://example.invalid:443 status=200 dry_run=false truncated=false headers=Date: x",
+        );
+        for _ in 0..10_000 {
+            big.push_str("\\nX-Pad: v");
+        }
+        big.push_str("\\nSet-Cookie: PHPSESSID=");
+        big.push_str(&cookie);
+        big.push_str(" body=ok");
+        let r3 = redact_secrets(&big);
+        assert_eq!(r3.count, 1);
+        assert!(!r3.text.contains(&cookie));
+        assert!(
+            r3.text
+                .ends_with("\\nSet-Cookie: [REDACTED:cookie] body=ok")
         );
     }
 }
