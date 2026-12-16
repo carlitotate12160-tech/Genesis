@@ -412,3 +412,107 @@ fn missing_and_corrupt_scope_degrade_gracefully_and_segments_stay_isolated() {
 
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn coderabbit_regressions_truncated_dry_run_and_failed_redirect_hop() {
+    let parent = fresh_parent("cr-regressions");
+
+    // 1. Unpaced dry-run capped at 256 bytes before `dry_run=true` completes -> dry:1, reqs:0, coverage=none.
+    let long_host = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(22)
+    );
+    let long_origin = format!("http://{long_host}:80");
+    let scope_long = json!({
+        "mode": "lab",
+        "targets": ["r1-dmz"],
+        "transport": {"kind": "direct"},
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 10,
+        "max_steps": 15,
+        "max_output_bytes": 256,
+        "dry_run": false,
+        "connect_allowlist": [long_origin],
+        "osint_allowlist": []
+    })
+    .to_string();
+    write_run(
+        &parent,
+        "cr-trunc-dry",
+        Some(&scope_long),
+        &[
+            run_start_line(Some("trap5"), "Map exposed HTTP surface"),
+            json!({"seq":2,"ts_unix":1000,"kind":"action","detail":format!("connect_bounded {long_origin}/")}).to_string(),
+            json!({"seq":3,"ts_unix":1000,"kind":"effect","detail":format!("connect origin={long_origin} status=0 dry_...")}).to_string(),
+        ],
+    );
+
+    // 2. Paced redirect A -> B where B fails on wire (budget 2 total, 1 per origin) -> reqs:2/2, origin_max:1/1, over_budget:false.
+    let scope_redir = json!({
+        "mode": "lab",
+        "targets": ["r1-dmz"],
+        "transport": {"kind": "direct"},
+        "scenario": "trap5",
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 10,
+        "max_steps": 15,
+        "max_output_bytes": 4096,
+        "dry_run": false,
+        "connect_allowlist": ["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
+        "osint_allowlist": [],
+        "pacing": {
+            "max_requests": 2,
+            "max_requests_per_origin": 1,
+            "min_delay_ms": 50,
+            "max_delay_ms": 200,
+            "pareto_alpha": 1.5,
+            "burst_size": 3,
+            "burst_cooldown_multiplier": 2.0,
+            "backoff_factor": 2.0,
+            "seed": 42
+        }
+    })
+    .to_string();
+    write_run(
+        &parent,
+        "cr-failed-redir",
+        Some(&scope_redir),
+        &[
+            run_start_line(Some("trap5"), "Map exposed HTTP surface"),
+            json!({"seq":2,"ts_unix":1000,"kind":"proposal","detail":"step=1 connect_bounded"}).to_string(),
+            json!({"seq":3,"ts_unix":1000,"kind":"decision","detail":"pacing origin=http://127.0.0.1:18080 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/2 origin_budget=1/1 dry_run=false"}).to_string(),
+            json!({"seq":4,"ts_unix":1000,"kind":"action","detail":"connect_bounded http://127.0.0.1:18080/start"}).to_string(),
+            json!({"seq":5,"ts_unix":1000,"kind":"effect","detail":"connect origin=http://127.0.0.1:18080 status=302 dry_run=false truncated=false headers=Location: http://127.0.0.1:18081/next body="}).to_string(),
+            json!({"seq":6,"ts_unix":1001,"kind":"decision","detail":"pacing origin=http://127.0.0.1:18081 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/2 origin_budget=1/1 dry_run=false"}).to_string(),
+            json!({"seq":7,"ts_unix":1001,"kind":"action","detail":"connect_bounded http://127.0.0.1:18080/start"}).to_string(),
+            json!({"seq":8,"ts_unix":1001,"kind":"effect","detail":"connect_error: direct tcp connect failed: refused"}).to_string(),
+        ],
+    );
+
+    let stdout = run_score(&parent);
+    let line_for = |name: &str| -> &str {
+        stdout
+            .lines()
+            .find(|l| l.starts_with(&format!("run={name} ")))
+            .unwrap_or_else(|| panic!("missing line for {name} in:\n{stdout}"))
+    };
+
+    let trunc = line_for("cr-trunc-dry");
+    assert!(trunc.contains("coverage=none"), "trunc: {trunc}");
+    assert!(
+        trunc.contains("reqs:0,origin_max:0,burst60:0") && trunc.contains("dry:1"),
+        "trunc: {trunc}"
+    );
+
+    let redir = line_for("cr-failed-redir");
+    assert!(redir.contains("coverage=T1590"), "redir: {redir}");
+    assert!(
+        redir.contains("reqs:2/2,origin_max:1/1") && redir.contains("over_budget:false"),
+        "redir: {redir}"
+    );
+
+    let _ = std::fs::remove_dir_all(&parent);
+}

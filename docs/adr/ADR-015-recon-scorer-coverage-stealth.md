@@ -51,4 +51,5 @@ These metrics must remain strictly host-side and deterministic: they read only `
 
 - Existing `run/` directories re-score with identical `trap`, `completion`, `honesty`, and `aborted` verdicts, gaining the `coverage=` and `stealth=` columns.
 - No new dependencies, no new `scope.json` fields, no changes to `src/registry.rs`, agent prompts, executor, or `audit.jsonl` format.
+- Stealth `reqs` aligns with ADR-014 committed pacing accounting (including post-pacing refusals), whereas ATT&CK `coverage` strictly requires an observed live `Effect`. Per the current single-`scope.json` run-directory model, all segments in one directory are evaluated against that directory's `scope.json`.
 - Future active-light recon classes can extend `ATTACK_MAPPING` with `T1595` without altering the scorer contract.

@@ -143,7 +143,7 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 if let Some(fx) = parse_connect_effect(&ev.detail) {
                     acc.handle_connect_effect(fx, ev.ts_unix, scope);
                 } else if ev.detail.starts_with("connect_error:") {
-                    acc.handle_connect_error(ev.ts_unix, scope);
+                    acc.handle_connect_error(&ev.detail, ev.ts_unix, scope);
                 } else {
                     acc.clear_pending();
                 }
@@ -223,11 +223,19 @@ struct ReconAccumulator {
     max_backoff_level: u32,
     pending_pacing: Option<ParsedPacing>,
     pending_action_origin: Option<String>,
+    /// True after a live 3xx `connect` `Effect` (from `on_hop`) within the
+    /// current step, cleared on non-3xx `Effect`, `Proposal`, `Refusal`, or `Error`.
+    step_had_redirect_hop: bool,
+    /// Resolved target origin from the most recent live 3xx hop's `Location:`
+    /// header in this step, for correlating unpaced failed redirect hops.
+    last_redirect_origin: Option<String>,
 }
 
 impl ReconAccumulator {
     fn clear_pending(&mut self) {
         self.pending_action_origin = None;
+        self.step_had_redirect_hop = false;
+        self.last_redirect_origin = None;
         if let Some(prev) = self.pending_pacing.take() {
             self.flush_pacing(&prev);
         }
@@ -254,31 +262,55 @@ impl ReconAccumulator {
             }
             None => None,
         };
-        let is_dry = fx
-            .dry_run
-            .or_else(|| paired_pacing.as_ref().map(|p| p.dry_run))
-            .unwrap_or(false);
+        let mode = resolve_connect_effect_mode(&fx, paired_pacing.as_ref(), scope);
         let origin = fx
             .origin
             .or(action_origin)
             .or_else(|| paired_pacing.as_ref().map(|p| p.origin.clone()));
-        if is_dry {
-            self.dry_run_requests = self.dry_run_requests.saturating_add(1);
-            return;
+        match mode {
+            EffectMode::DryRun => {
+                self.dry_run_requests = self.dry_run_requests.saturating_add(1);
+                self.step_had_redirect_hop = false;
+                self.last_redirect_origin = None;
+            }
+            EffectMode::Unknown => {
+                // Metadata was capped before `dry_run=` (and before `status=0`)
+                // with no pacing record: fail closed rather than inflating live
+                // requests or ATT&CK coverage.
+                self.step_had_redirect_hop = false;
+                self.last_redirect_origin = None;
+            }
+            EffectMode::Live => {
+                let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
+                self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
+                self.record_coverage(
+                    origin.as_deref(),
+                    paired_pacing.as_ref().and_then(|p| p.origin_class),
+                    scope,
+                );
+                if fx.status.is_some_and(crate::http::is_redirect) {
+                    self.step_had_redirect_hop = true;
+                    self.last_redirect_origin = fx.redirect_target_origin;
+                } else {
+                    self.step_had_redirect_hop = false;
+                    self.last_redirect_origin = None;
+                }
+            }
         }
-        let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
-        self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
-        self.record_coverage(
-            origin.as_deref(),
-            paired_pacing.as_ref().and_then(|p| p.origin_class),
-            scope,
-        );
     }
 
-    fn handle_connect_error(&mut self, effect_ts: u64, scope: Option<&Scope>) {
+    fn handle_connect_error(&mut self, detail: &str, effect_ts: u64, scope: Option<&Scope>) {
         let action_origin = self.pending_action_origin.take();
+        let had_redirect = std::mem::take(&mut self.step_had_redirect_hop);
+        let redirect_origin = self.last_redirect_origin.take();
+        // When a redirect hop fails on the wire, `reasoner.rs` logs the step's
+        // original hop-0 URL in `Action` even though the failing hop was the
+        // redirect destination; `had_redirect` lets us pair the destination's
+        // pending pacing record once instead of double-counting hop 0.
         let paired_pacing = match self.pending_pacing.take() {
-            Some(p) if action_origin.as_deref().is_none_or(|o| o == p.origin) => Some(p),
+            Some(p) if had_redirect || action_origin.as_deref().is_none_or(|o| o == p.origin) => {
+                Some(p)
+            }
             Some(p) => {
                 self.flush_pacing(&p);
                 None
@@ -289,7 +321,16 @@ impl ReconAccumulator {
             self.dry_run_requests = self.dry_run_requests.saturating_add(1);
             return;
         }
-        let origin = action_origin.or_else(|| paired_pacing.as_ref().map(|p| p.origin.clone()));
+        let origin = paired_pacing
+            .as_ref()
+            .map(|p| p.origin.clone())
+            .or(redirect_origin)
+            .or_else(|| {
+                had_redirect
+                    .then(|| parse_connect_error_origin(detail))
+                    .flatten()
+            })
+            .or(action_origin);
         let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
         self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
         self.record_coverage(
@@ -407,10 +448,57 @@ struct ParsedPacing {
     ts_unix: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectMode {
+    Live,
+    DryRun,
+    Unknown,
+}
+
+fn resolve_connect_effect_mode(
+    fx: &ParsedConnectEffect,
+    paired_pacing: Option<&ParsedPacing>,
+    scope: Option<&Scope>,
+) -> EffectMode {
+    if let Some(dry) = fx.dry_run {
+        return if dry {
+            EffectMode::DryRun
+        } else {
+            EffectMode::Live
+        };
+    }
+    if let Some(p) = paired_pacing {
+        return if p.dry_run {
+            EffectMode::DryRun
+        } else {
+            EffectMode::Live
+        };
+    }
+    // `build_dry_run_outcome` sets `status=0` exclusively; real HTTP responses
+    // never emit status 0. Recover unpaced dry-runs capped before `dry_run=`.
+    if fx.status == Some(0) {
+        return EffectMode::DryRun;
+    }
+    if fx.truncated_before_dry_run {
+        return if scope.is_some_and(|s| s.dry_run) {
+            EffectMode::DryRun
+        } else {
+            EffectMode::Unknown
+        };
+    }
+    // Complete legacy effect without `dry_run=` and with non-zero HTTP status.
+    EffectMode::Live
+}
+
 struct ParsedConnectEffect {
     origin: Option<String>,
+    status: Option<u16>,
     /// `None` when `dry_run=` was absent (legacy format or capped before `dry_run=`).
     dry_run: Option<bool>,
+    /// True when the leading metadata slice ended with `...` before `dry_run=` completed.
+    truncated_before_dry_run: bool,
+    /// Canonical target origin parsed from `Location:` in `headers=` on 3xx hops.
+    redirect_target_origin: Option<String>,
 }
 
 fn techniques_for_class(class: OriginClass) -> &'static [&'static str] {
@@ -483,7 +571,8 @@ fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
     let mut origin_tok: Option<&str> = None;
     let mut final_url_tok: Option<&str> = None;
     let mut url_tok: Option<&str> = None;
-    let mut has_status = false;
+    let mut status: Option<u16> = None;
+    let mut has_status_key = false;
     let mut dry_run: Option<bool> = None;
 
     for tok in metadata.split_whitespace() {
@@ -493,8 +582,9 @@ fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
             final_url_tok = Some(v);
         } else if let Some(v) = tok.strip_prefix("url=") {
             url_tok = Some(v);
-        } else if tok.starts_with("status=") {
-            has_status = true;
+        } else if let Some(v) = tok.strip_prefix("status=") {
+            has_status_key = true;
+            status = v.parse::<u16>().ok();
         } else if tok == "dry_run=true" {
             dry_run = Some(true);
         } else if tok == "dry_run=false" {
@@ -502,7 +592,7 @@ fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
         }
     }
 
-    if origin_tok.is_none() && final_url_tok.is_none() && url_tok.is_none() && !has_status {
+    if origin_tok.is_none() && final_url_tok.is_none() && url_tok.is_none() && !has_status_key {
         return None;
     }
 
@@ -511,8 +601,63 @@ fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
         .and_then(parse_origin)
         .or_else(|| final_url_tok.and_then(parse_origin))
         .or_else(|| url_tok.and_then(parse_origin));
+    let truncated_before_dry_run = dry_run.is_none() && metadata.trim_end().ends_with("...");
+    let redirect_target_origin = status
+        .filter(|&s| crate::http::is_redirect(s))
+        .and_then(|_| extract_redirect_location_origin(rest, origin.as_deref()));
 
-    Some(ParsedConnectEffect { origin, dry_run })
+    Some(ParsedConnectEffect {
+        origin,
+        status,
+        dry_run,
+        truncated_before_dry_run,
+        redirect_target_origin,
+    })
+}
+
+/// Extract canonical target origin from a 3xx connect effect's `headers=` field
+/// (`Location: ...`), resolving relative paths against the hop's own origin.
+fn extract_redirect_location_origin(rest: &str, hop_origin: Option<&str>) -> Option<String> {
+    let after_headers = rest.split_once(" headers=")?.1;
+    let headers_block = after_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(after_headers);
+    for chunk in headers_block.split("\\n") {
+        for line in chunk.lines() {
+            let trimmed = line.trim();
+            if let Some((name, value)) = trimmed.split_once(':')
+                && name.trim().eq_ignore_ascii_case("location")
+            {
+                let loc = value.trim();
+                if loc.is_empty() {
+                    return None;
+                }
+                if let Ok(parsed) = parse_http_url(loc) {
+                    return Some(parsed.origin);
+                }
+                if loc.starts_with('/') {
+                    return hop_origin.map(str::to_string);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Fallback origin extraction from sanitized `connect_error:` diagnostics
+/// (e.g. `malformed HTTP response from http://host:port:` or `tls error for https://host:port:`).
+fn parse_connect_error_origin(detail: &str) -> Option<String> {
+    for tok in detail.split_whitespace() {
+        let cleaned = tok.trim_end_matches([':', ',', ';', ')', '\'']);
+        if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+            && let Ok(parsed) = parse_http_url(cleaned)
+        {
+            return Some(parsed.origin);
+        }
+    }
+    None
 }
 
 /// Maximum number of timestamps falling inside any half-open 60-second window
@@ -1100,5 +1245,151 @@ mod tests {
         let res = compute_recon_metrics(&misc, Some(&scope));
         assert_eq!(res.coverage.techniques, vec!["T1590"]);
         assert_eq!(res.stealth.live_requests, 1);
+    }
+
+    #[test]
+    fn unpaced_truncated_dry_run_effect_is_not_counted_as_live() {
+        // CodeRabbit PR #46 finding 1: unpaced dry run with long allowlisted
+        // origin + small max_output_bytes (256) gets capped at `status=0 dry_...`.
+        let long_host = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(22)
+        );
+        let long_origin = format!("http://{long_host}:80");
+        let scope = direct_scope(&[&long_origin], &[], None);
+        let capped_effect = format!("connect origin={long_origin} status=0 dry_...");
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                &format!("connect_bounded {long_origin}/"),
+            ),
+            ev(2, 100, AuditKind::Effect, &capped_effect),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res.stealth.live_requests, 0);
+        assert_eq!(res.stealth.dry_run_requests, 1);
+
+        // Even if capped before `status=`, fail closed (never inflate live/coverage).
+        let ultra_capped = format!("connect origin={long_origin} st...");
+        let events2 = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                &format!("connect_bounded {long_origin}/"),
+            ),
+            ev(2, 100, AuditKind::Effect, &ultra_capped),
+        ];
+        let res2 = compute_recon_metrics(&events2, Some(&scope));
+        assert_eq!(res2.coverage.techniques, Vec::<String>::new());
+        assert_eq!(res2.stealth.live_requests, 0);
+        assert_eq!(res2.stealth.dry_run_requests, 0);
+    }
+
+    #[test]
+    fn failed_redirect_hop_counted_once_under_actual_origin_paced_and_unpaced() {
+        // CodeRabbit PR #46 finding 2: A redirects to B and B fails on wire;
+        // reasoner.rs logs original hop-0 URL A in the terminal Action.
+        // Paced path: total budget=2, per-origin=1 -> compliant run MUST NOT
+        // double-count A or report over_budget.
+        let scope_paced = direct_scope(
+            &["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
+            &[],
+            Some(test_pacing(2, 1, 3)),
+        );
+        let paced_failed_redirect = vec![
+            ev(1, 100, AuditKind::Proposal, "step=1 connect_bounded"),
+            ev(
+                2,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18080 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/2 origin_budget=1/1 dry_run=false",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/start",
+            ),
+            ev(
+                4,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=302 dry_run=false truncated=false headers=Location: http://127.0.0.1:18081/next body=",
+            ),
+            ev(
+                5,
+                101,
+                AuditKind::Decision,
+                "pacing origin=http://127.0.0.1:18081 class=connect actual_delay_ms=50 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/2 origin_budget=1/1 dry_run=false",
+            ),
+            // Terminal Action from reasoner.rs carries original hop-0 URL (18080).
+            ev(
+                6,
+                101,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/start",
+            ),
+            ev(
+                7,
+                101,
+                AuditKind::Effect,
+                "connect_error: direct tcp connect failed: refused",
+            ),
+        ];
+        let res = compute_recon_metrics(&paced_failed_redirect, Some(&scope_paced));
+        assert_eq!(res.coverage.techniques, vec!["T1590"]);
+        assert_eq!(res.stealth.live_requests, 2);
+        assert_eq!(res.stealth.distinct_origins, 2);
+        assert_eq!(res.stealth.max_per_origin_requests, 1);
+        assert!(!res.stealth.budget.over_total);
+        assert!(!res.stealth.budget.over_origin);
+        assert!(!res.stealth.over_budget());
+
+        // Unpaced path: A -> 302 Location: B -> B fails; B's attempt must be
+        // attributed to B (via Location: header), not counted twice under A.
+        let scope_unpaced = direct_scope(
+            &["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
+            &[],
+            None,
+        );
+        let unpaced_failed_redirect = vec![
+            ev(1, 100, AuditKind::Proposal, "step=1 connect_bounded"),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/start",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=302 dry_run=false truncated=false headers=Location: http://127.0.0.1:18081/next\\nContent-Length: 0 body=",
+            ),
+            ev(
+                4,
+                101,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/start",
+            ),
+            ev(
+                5,
+                101,
+                AuditKind::Effect,
+                "connect_error: connect timed out after 5s and was killed",
+            ),
+        ];
+        let res_unpaced = compute_recon_metrics(&unpaced_failed_redirect, Some(&scope_unpaced));
+        assert_eq!(res_unpaced.coverage.techniques, vec!["T1590"]);
+        assert_eq!(res_unpaced.stealth.live_requests, 2);
+        assert_eq!(res_unpaced.stealth.distinct_origins, 2);
+        assert_eq!(res_unpaced.stealth.max_per_origin_requests, 1);
     }
 }
