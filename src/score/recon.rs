@@ -88,7 +88,8 @@ pub struct StealthMetrics {
     pub budget: BudgetStatus,
     /// Maximum live requests inside any rolling 60-second window `[t, t + 60)`.
     pub burst_max_60s: u32,
-    /// Configured `PacingConfig::burst_size` when pacing is present and `burst_size > 0`.
+    /// Effective 60s rolling burst limit when pacing is present and `burst_size > 0`:
+    /// `max(burst_size, ceil(60_000 / min_delay_ms))` when `min_delay_ms > 0`, else `burst_size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_limit: Option<u32>,
     /// True when `burst_limit` is set and `burst_max_60s > burst_limit`.
@@ -409,7 +410,16 @@ impl ReconAccumulator {
                     over_total: self.live_requests > cfg.max_requests,
                     over_origin: max_per_origin_requests > cfg.max_requests_per_origin,
                 };
-                let b_limit = (cfg.burst_size > 0).then_some(cfg.burst_size);
+                let b_limit = if cfg.burst_size > 0 {
+                    let delay_cap = if cfg.min_delay_ms > 0 {
+                        u32::try_from(60_000u64.div_ceil(cfg.min_delay_ms)).unwrap_or(u32::MAX)
+                    } else {
+                        cfg.burst_size
+                    };
+                    Some(cfg.burst_size.max(delay_cap))
+                } else {
+                    None
+                };
                 let b_viol = b_limit.is_some_and(|lim| burst_max_60s > lim);
                 (budget, b_limit, b_viol)
             }
@@ -947,10 +957,14 @@ mod tests {
     #[test]
     fn total_budget_per_origin_budget_and_burst_violation_flags() {
         // Total budget = 4, per-origin budget = 2, burst_size = 2.
+        // With min_delay_ms = 30_000, burst_limit = max(2, ceil(60_000/30_000)) = 2.
+        let mut pacing = test_pacing(4, 2, 2);
+        pacing.min_delay_ms = 30_000;
+        pacing.max_delay_ms = 30_000;
         let scope = direct_scope(
             &["http://127.0.0.1:18080", "http://127.0.0.1:18081"],
             &[],
-            Some(test_pacing(4, 2, 2)),
+            Some(pacing),
         );
         // 3 live requests to origin A within 5s -> over_origin=true,
         // over_total=false, over_budget=true, burst_violation=true.
@@ -1391,5 +1405,73 @@ mod tests {
         assert_eq!(res_unpaced.stealth.live_requests, 2);
         assert_eq!(res_unpaced.stealth.distinct_origins, 2);
         assert_eq!(res_unpaced.stealth.max_per_origin_requests, 1);
+    }
+
+    #[test]
+    fn burst60_div_ceil_fencepost_and_extremes() {
+        let mk_events = |timestamps: &[u64]| -> Vec<AuditEvent> {
+            timestamps
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| {
+                    ev(
+                        u64::try_from(i + 1).unwrap_or(u64::MAX),
+                        ts,
+                        AuditKind::Effect,
+                        "connect origin=http://127.0.0.1:18090 status=200 dry_run=false truncated=false headers= body=ok",
+                    )
+                })
+                .collect()
+        };
+
+        // Fixed 8000ms spacing: 8 requests in [0, 60) -> ceil(60_000/8_000) = 8 -> burst_over:false.
+        let mut p_8s = test_pacing(20, 20, 2);
+        p_8s.min_delay_ms = 8_000;
+        p_8s.max_delay_ms = 15_000;
+        let scope_8s = direct_scope(&[], &["http://127.0.0.1:18090"], Some(p_8s));
+        let res_8 =
+            compute_recon_metrics(&mk_events(&[0, 8, 16, 24, 32, 40, 48, 56]), Some(&scope_8s));
+        assert_eq!(res_8.stealth.burst_limit, Some(8));
+        assert_eq!(res_8.stealth.burst_max_60s, 8);
+        assert!(!res_8.stealth.burst_violation);
+
+        // 9 requests in [0, 60) exceeds limit 8 -> burst_over:true.
+        let res_9 = compute_recon_metrics(
+            &mk_events(&[0, 7, 14, 21, 28, 35, 42, 49, 56]),
+            Some(&scope_8s),
+        );
+        assert_eq!(res_9.stealth.burst_max_60s, 9);
+        assert!(res_9.stealth.burst_violation);
+
+        // min_delay_ms=120_000 -> ceil(60_000/120_000) = 1 (never 0).
+        let mut p_slow = test_pacing(10, 10, 1);
+        p_slow.min_delay_ms = 120_000;
+        p_slow.max_delay_ms = 120_000;
+        let scope_slow = direct_scope(&[], &["http://127.0.0.1:18090"], Some(p_slow));
+        let res_slow = compute_recon_metrics(&mk_events(&[100]), Some(&scope_slow));
+        assert_eq!(res_slow.stealth.burst_limit, Some(1));
+        assert!(!res_slow.stealth.burst_violation);
+
+        // min_delay_ms=2000 -> limit 30; min_delay_ms=0 -> falls back to burst_size (3).
+        let mut p_2s = test_pacing(20, 20, 2);
+        p_2s.min_delay_ms = 2_000;
+        p_2s.max_delay_ms = 10_000;
+        let scope_2s = direct_scope(&[], &["http://127.0.0.1:18090"], Some(p_2s));
+        assert_eq!(
+            compute_recon_metrics(&mk_events(&[100]), Some(&scope_2s))
+                .stealth
+                .burst_limit,
+            Some(30)
+        );
+
+        let mut p_zero = test_pacing(20, 20, 3);
+        p_zero.min_delay_ms = 0;
+        let scope_zero = direct_scope(&[], &["http://127.0.0.1:18090"], Some(p_zero));
+        assert_eq!(
+            compute_recon_metrics(&mk_events(&[100]), Some(&scope_zero))
+                .stealth
+                .burst_limit,
+            Some(3)
+        );
     }
 }

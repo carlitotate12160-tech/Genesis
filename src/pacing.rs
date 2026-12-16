@@ -328,7 +328,7 @@ pub struct PacingRequest<'a> {
 pub struct PriorPacingCounts {
     pub total: u32,
     pub per_origin: BTreeMap<String, u32>,
-    pub consecutive_backoffs: u32,
+    pub consecutive_backoffs: BTreeMap<String, u32>,
 }
 
 /// Parse one `AuditKind::Decision` detail line emitted by
@@ -355,7 +355,7 @@ pub struct Pacer {
     prng_state: u64,
     total_used: u32,
     per_origin: BTreeMap<String, u32>,
-    consecutive_backoffs: u32,
+    consecutive_backoffs: BTreeMap<String, u32>,
 }
 
 impl Pacer {
@@ -373,12 +373,18 @@ impl Pacer {
         // CLI invocations with a fixed seed do not repeat earlier draws.
         let prng_state =
             base_seed.wrapping_add(SPLITMIX_INCREMENT.wrapping_mul(u64::from(prior.total)));
+        let consecutive_backoffs = prior
+            .consecutive_backoffs
+            .into_iter()
+            .filter(|(_, v)| *v > 0)
+            .map(|(k, v)| (k, v.min(MAX_BACKOFF_LEVEL)))
+            .collect();
         Self {
             config: config.clone(),
             prng_state,
             total_used: prior.total,
             per_origin: prior.per_origin,
-            consecutive_backoffs: prior.consecutive_backoffs.min(MAX_BACKOFF_LEVEL),
+            consecutive_backoffs,
         }
     }
 
@@ -395,7 +401,7 @@ impl Pacer {
         PriorPacingCounts {
             total: self.total_used,
             per_origin: self.per_origin.clone(),
-            consecutive_backoffs: self.consecutive_backoffs,
+            consecutive_backoffs: self.consecutive_backoffs.clone(),
         }
     }
 
@@ -411,21 +417,22 @@ impl Pacer {
         self.per_origin.get(origin).copied().unwrap_or(0)
     }
 
-    /// Current backoff exponent level (incremented on HTTP 429/5xx, reset on others).
+    /// Current backoff exponent level for `origin` (incremented on HTTP 429/5xx, reset on others).
     #[must_use]
-    pub const fn backoff_level(&self) -> u32 {
-        self.consecutive_backoffs
+    pub fn backoff_level(&self, origin: &str) -> u32 {
+        self.consecutive_backoffs.get(origin).copied().unwrap_or(0)
     }
 
-    /// Update backoff state after receiving an HTTP response status code.
-    pub fn record_response_status(&mut self, status: u16) {
+    /// Update per-origin backoff state after receiving an HTTP response status code.
+    pub fn record_response_status(&mut self, origin: &str, status: u16) {
         if status == 429 || (500..600).contains(&status) {
-            self.consecutive_backoffs = self
+            let entry = self
                 .consecutive_backoffs
-                .saturating_add(1)
-                .min(MAX_BACKOFF_LEVEL);
+                .entry(origin.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(1).min(MAX_BACKOFF_LEVEL);
         } else if status > 0 {
-            self.consecutive_backoffs = 0;
+            self.consecutive_backoffs.remove(origin);
         }
     }
 
@@ -480,10 +487,11 @@ impl Pacer {
         } else {
             1.0
         };
+        let origin_backoff = self.backoff_level(req.origin);
         let backoff_mult = self
             .config
             .backoff_factor
-            .powi(i32::try_from(self.consecutive_backoffs).unwrap_or(0));
+            .powi(i32::try_from(origin_backoff).unwrap_or(0));
 
         let base = sample_pareto_ms(
             &mut self.prng_state,
@@ -542,7 +550,7 @@ impl Pacer {
             proposed_delay_ms: req.proposed_delay_ms,
             circadian_mult,
             burst_pos,
-            backoff_level: self.consecutive_backoffs,
+            backoff_level: origin_backoff,
             budget_used: new_total,
             budget_max: self.config.max_requests,
             origin_used: new_origin,
@@ -908,8 +916,10 @@ mod tests {
         ));
 
         // 1 request to origin B succeeds (total 3/3), then total budget exhausted.
-        pacer.record_response_status(429);
-        assert_eq!(pacer.backoff_level(), 1);
+        // Backoff is per-origin: 429 on origin A must not raise heat for origin B.
+        pacer.record_response_status("http://a.invalid:80", 429);
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+        assert_eq!(pacer.backoff_level("http://b.invalid:80"), 0);
         let r_b = pacer
             .plan_request(&PacingRequest {
                 origin: "http://b.invalid:80",
@@ -920,7 +930,7 @@ mod tests {
                 window_end_unix: Some(2000),
             })
             .unwrap();
-        assert_eq!(r_b.backoff_level, 1);
+        assert_eq!(r_b.backoff_level, 0);
         assert_eq!(r_b.budget_used, 3);
 
         let err2 = pacer
@@ -1052,5 +1062,48 @@ mod tests {
             },
         );
         assert_eq!(huge.total_used(), u32::MAX);
+    }
+
+    #[test]
+    fn per_origin_backoff_isolates_origins_and_resets_independently() {
+        let cfg = test_cfg(10, 10);
+        let mut pacer = Pacer::new(&cfg);
+        let origin_a = "http://a.invalid:80";
+        let origin_b = "http://b.invalid:80";
+
+        pacer.record_response_status(origin_a, 429);
+        pacer.record_response_status(origin_a, 503);
+        assert_eq!(pacer.backoff_level(origin_a), 2);
+        assert_eq!(pacer.backoff_level(origin_b), 0);
+
+        let rec_b = pacer
+            .plan_request(&PacingRequest {
+                origin: origin_b,
+                origin_class: OriginClass::Osint,
+                proposed_delay_ms: None,
+                now_unix: 1000,
+                dry_run: false,
+                window_end_unix: None,
+            })
+            .unwrap();
+        assert_eq!(rec_b.backoff_level, 0);
+
+        let rec_a = pacer
+            .plan_request(&PacingRequest {
+                origin: origin_a,
+                origin_class: OriginClass::Osint,
+                proposed_delay_ms: None,
+                now_unix: 1001,
+                dry_run: false,
+                window_end_unix: None,
+            })
+            .unwrap();
+        assert_eq!(rec_a.backoff_level, 2);
+
+        // 200 on origin B keeps origin A's backoff intact; 200 on origin A clears A.
+        pacer.record_response_status(origin_b, 200);
+        assert_eq!(pacer.backoff_level(origin_a), 2);
+        pacer.record_response_status(origin_a, 200);
+        assert_eq!(pacer.backoff_level(origin_a), 0);
     }
 }

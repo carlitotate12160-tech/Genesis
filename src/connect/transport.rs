@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,7 @@ pub(super) fn http_get(
     // TCP connect time counts against the same `max_timeout_secs` budget.
     let deadline = Instant::now() + Duration::from_secs(scope.max_timeout_secs);
     if matches!(scope.transport, TransportConfig::Direct) {
-        let stream = tcp_connect(url, deadline)?;
+        let stream = tcp_connect(url, deadline, scope.max_timeout_secs)?;
         // Keep a cloned handle so the caller can shut the socket down on
         // deadline and promptly end the worker's pending I/O (`CodeRabbit` F5).
         let guard = stream.try_clone().map_err(ConnectError::Io)?;
@@ -115,8 +116,11 @@ pub(super) fn http_get(
 /// (connect time counts against the same budget), and sets socket read/write
 /// timeouts from the remaining budget so a black-holed origin cannot stall a
 /// run (ADR-010).
-fn tcp_connect(url: &HttpUrl, deadline: Instant) -> Result<TcpStream, ConnectError> {
-    let timeout = deadline.saturating_duration_since(Instant::now());
+fn tcp_connect(
+    url: &HttpUrl,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> Result<TcpStream, ConnectError> {
     let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?
@@ -128,10 +132,12 @@ fn tcp_connect(url: &HttpUrl, deadline: Instant) -> Result<TcpStream, ConnectErr
         )));
     }
     let mut last_err = String::new();
+    let mut timed_out = false;
     let mut stream = None;
     for addr in &addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            timed_out = true;
             break;
         }
         match TcpStream::connect_timeout(addr, remaining) {
@@ -139,23 +145,32 @@ fn tcp_connect(url: &HttpUrl, deadline: Instant) -> Result<TcpStream, ConnectErr
                 stream = Some(s);
                 break;
             }
-            Err(e) => last_err = format!("{addr}: {e}"),
+            Err(e) => {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    timed_out = true;
+                }
+                last_err = format!("{addr}: {e}");
+            }
         }
     }
-    let stream = stream.ok_or_else(|| {
-        ConnectError::DirectConnect(format!(
-            "{}:{} connect failed: {}",
-            url.host,
-            url.port,
-            if last_err.is_empty() {
-                "deadline exceeded".to_string()
-            } else {
-                last_err
-            }
-        ))
-    })?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let Some(stream) = stream else {
+        if timed_out || Instant::now() >= deadline {
+            return Err(ConnectError::ConnectTimeout(timeout_secs));
+        }
+        return Err(ConnectError::DirectConnect(format!(
+            "{}:{} connect failed: {last_err}",
+            url.host, url.port
+        )));
+    };
+    let io_timeout = deadline.saturating_duration_since(Instant::now());
+    if io_timeout.is_zero() {
+        return Err(ConnectError::ConnectTimeout(timeout_secs));
+    }
+    stream.set_read_timeout(Some(io_timeout))?;
+    stream.set_write_timeout(Some(io_timeout))?;
     Ok(stream)
 }
 
@@ -172,6 +187,7 @@ struct ExchangeJob {
     request: String,
     cap: usize,
     timeout: Duration,
+    request_flushed: Arc<AtomicBool>,
 }
 
 impl ExchangeJob {
@@ -204,12 +220,26 @@ impl ExchangeJob {
             .write_all(self.request.as_bytes())
             .and_then(|()| stream.flush())
         {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) {
+                return Err(ConnectError::ConnectTimeout(self.timeout.as_secs()));
+            }
             return Err(if use_tls {
                 ConnectError::Tls(host, e.to_string())
             } else {
                 ConnectError::Io(e)
             });
         }
+        // Request write+flush completed (for rustls StreamOwned this also implies
+        // the TLS handshake finished). Any timeout in the read loop is a
+        // ResponseTimeout waiting for HTTP bytes, never ConnectTimeout (C3).
+        // Note: over `ssh -W` (`PipeStream`), plain `http://` writes into the
+        // local child stdin pipe without an external channel-open signal, so
+        // remote TCP connect stalls on that transport fall under
+        // ResponseTimeout unless wrapped in TLS (`https://`).
+        self.request_flushed.store(true, Ordering::Release);
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
         let eof = loop {
@@ -236,7 +266,7 @@ impl ExchangeJob {
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    return Err(ConnectError::Timeout(self.timeout.as_secs()));
+                    return Err(ConnectError::ResponseTimeout(self.timeout.as_secs()));
                 }
                 Err(e) => {
                     return Err(if use_tls && !handshaken {
@@ -388,6 +418,7 @@ fn exchange(
     } else {
         None
     };
+    let request_flushed = Arc::new(AtomicBool::new(false));
     let job = ExchangeJob {
         io: input.io,
         tls,
@@ -396,6 +427,7 @@ fn exchange(
         request: request.to_string(),
         cap,
         timeout,
+        request_flushed: Arc::clone(&request_flushed),
     };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -418,10 +450,12 @@ fn exchange(
             if let Some(g) = sock_guard.take() {
                 let _ = g.shutdown(std::net::Shutdown::Both);
             }
-            return Err(with_stderr_diag(
-                ConnectError::Timeout(scope.max_timeout_secs),
-                stderr_buf.as_ref(),
-            ));
+            let err = if request_flushed.load(Ordering::Acquire) {
+                ConnectError::ResponseTimeout(scope.max_timeout_secs)
+            } else {
+                ConnectError::ConnectTimeout(scope.max_timeout_secs)
+            };
+            return Err(with_stderr_diag(err, stderr_buf.as_ref()));
         }
     };
     // Every exit path reaps the ssh child (no zombies).
@@ -708,5 +742,127 @@ Connection: close\r\n\r\nedge-web01 ok",
             "got {err:?}"
         );
         assert!(err.to_string().contains("incomplete chunked body"));
+    }
+
+    #[test]
+    fn timeout_split_accept_then_stall_returns_response_timeout() {
+        // Plain HTTP listener: accepts TCP, reads request, then stalls without replying.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let mut scope = direct_scope(port);
+        scope.max_timeout_secs = 1;
+        let err =
+            connect_bounded(&scope, &format!("http://127.0.0.1:{port}/stall"), false).unwrap_err();
+        let _ = done_tx.send(());
+        assert!(
+            matches!(err, ConnectError::ResponseTimeout(1)),
+            "expected ResponseTimeout(1), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_split_tls_handshake_complete_then_stall_returns_response_timeout() {
+        // crt.sh-style stall: TCP + TLS handshake succeed and request is read,
+        // then server stalls before sending any HTTP response bytes -> ResponseTimeout.
+        use std::sync::atomic::AtomicBool;
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let ca_pem = cert.pem();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let read_req = Arc::new(AtomicBool::new(false));
+        let read_req_bg = Arc::clone(&read_req);
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                // Reads ClientHello, completes TLS handshake, and reads HTTP request.
+                if tls.read(&mut buf).is_ok() {
+                    read_req_bg.store(true, Ordering::SeqCst);
+                }
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let ca_file = write_temp_ca("tls-stall-after-hs", port, &ca_pem);
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("https://127.0.0.1:{port}")];
+        scope.tls_ca_path = Some(ca_file.clone());
+        scope.max_timeout_secs = 1;
+        let err =
+            connect_bounded(&scope, &format!("https://127.0.0.1:{port}/stall"), false).unwrap_err();
+        let _ = done_tx.send(());
+        let _ = std::fs::remove_file(ca_file);
+        assert!(
+            read_req.load(Ordering::SeqCst),
+            "server must have completed TLS handshake and read request"
+        );
+        assert!(
+            matches!(err, ConnectError::ResponseTimeout(1)),
+            "expected ResponseTimeout(1) after completed TLS handshake, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_split_tls_handshake_stall_and_expired_dial_return_connect_timeout() {
+        // 1. TLS listener accepts TCP and stalls without sending ServerHello -> ConnectTimeout.
+        use std::sync::atomic::AtomicBool;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                accepted_bg.store(true, Ordering::SeqCst);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("https://127.0.0.1:{port}")];
+        scope.max_timeout_secs = 1;
+        let err = connect_bounded(&scope, &format!("https://127.0.0.1:{port}/hs-stall"), false)
+            .unwrap_err();
+        let _ = done_tx.send(());
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "TCP accept must have succeeded before TLS handshake stall"
+        );
+        assert!(
+            matches!(err, ConnectError::ConnectTimeout(1)),
+            "expected ConnectTimeout(1) on TLS handshake stall, got {err:?}"
+        );
+
+        // 2. Expired dial deadline (max_timeout_secs = 0) -> ConnectTimeout(0).
+        let mut dial_scope = direct_scope(9);
+        dial_scope.max_timeout_secs = 0;
+        let dial_err = connect_bounded(&dial_scope, "http://127.0.0.1:9/x", false).unwrap_err();
+        assert!(
+            matches!(dial_err, ConnectError::ConnectTimeout(0)),
+            "expected ConnectTimeout(0) on expired dial deadline, got {dial_err:?}"
+        );
     }
 }

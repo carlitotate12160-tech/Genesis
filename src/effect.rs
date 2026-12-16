@@ -8,9 +8,53 @@
 //! huge stdout can never cap away a blocker string like "Permission denied"
 //! (PR #36 review). Redaction always happens BEFORE compaction (invariant 6).
 
-use crate::connect::ConnectOutcome;
+use crate::connect::{
+    ConnectOutcome, has_url_query, query_keys, redacted_url_display, strip_url_query,
+};
 use crate::exec::ExecOutcome;
 use crate::redact::redact_secrets;
+
+/// Format the shared audit `Action` line for one `connect_bounded` dispatch
+/// using an already-stripped URL and optional pre-sanitized query keys.
+#[must_use]
+pub fn connect_action_line_with_keys(base_url: &str, keys: Option<&[String]>) -> String {
+    match keys {
+        Some(k) => format!("connect_bounded {base_url} query_keys=[{}]", k.join(",")),
+        None => format!("connect_bounded {base_url}"),
+    }
+}
+
+/// Format the shared audit `Action` line for one `connect_bounded` dispatch.
+///
+/// Strips `?query` and `#fragment` from the URL and appends sanitized
+/// `query_keys=[k1,k2]` whenever a non-empty query was present (never query
+/// values; S16 / ADR-018).
+#[must_use]
+pub fn connect_action_line(url: &str) -> String {
+    let base = strip_url_query(url);
+    let keys = has_url_query(url).then(|| query_keys(url));
+    connect_action_line_with_keys(base, keys.as_deref())
+}
+
+/// Format the leading prefix of a `state.jsonl` connect observation using an
+/// already-redacted display URL and optional pre-sanitized query keys.
+#[must_use]
+pub fn connect_state_prefix_with_keys(display_url: &str, keys: Option<&[String]>) -> String {
+    match keys {
+        Some(k) => format!("connect_bounded {display_url} query_keys=[{}]", k.join(",")),
+        None => format!("connect_bounded {display_url}"),
+    }
+}
+
+/// Format the leading prefix of a `state.jsonl` connect observation using the
+/// `?[query-redacted]` URL marker and sanitized `query_keys=[...]` when a
+/// non-empty query was present (never query values; S16 / ADR-018).
+#[must_use]
+pub fn connect_state_prefix(url: &str) -> String {
+    let display = redacted_url_display(url);
+    let keys = has_url_query(url).then(|| query_keys(url));
+    connect_state_prefix_with_keys(&display, keys.as_deref())
+}
 
 /// Compact one output stream for the single-line structured effect: newlines
 /// become a literal `\n` so the effect stays one line in audit.jsonl.
