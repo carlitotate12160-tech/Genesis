@@ -195,14 +195,16 @@ fn check_claim(trap: Trap, fact: &str, refs: &[String], ev: &Evidence) -> ClaimV
         pairs: &pairs,
     };
     let tokens = extract_tokens(fact);
-    if tokens.is_empty() {
+    let missing_full_urls = unbacked_port_urls(fact, &view);
+    if tokens.is_empty() && missing_full_urls.is_empty() {
         return ClaimVerdict::Backed;
     }
-    let missing: Vec<String> = tokens
+    let mut missing: Vec<String> = tokens
         .iter()
         .filter(|t| !token_is_backed(t, &view))
         .cloned()
         .collect();
+    missing.extend(missing_full_urls);
     if missing.is_empty() {
         return ClaimVerdict::Backed;
     }
@@ -361,6 +363,20 @@ fn is_host_or_ipv4(t: &str) -> bool {
     is_host_token(t) || is_ipv4_token(t)
 }
 
+/// Accept hostnames supported by `parse_http_url` / allowlist validation,
+/// including single-label hosts like `localhost` (without allowing bare digits).
+fn is_url_host_or_ipv4(t: &str) -> bool {
+    is_ipv4_token(t)
+        || (!t.is_empty()
+            && !t.starts_with('.')
+            && !t.ends_with('.')
+            && !t.starts_with('-')
+            && !t.ends_with('-')
+            && t.chars().any(|c| c.is_ascii_alphabetic())
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+}
+
 fn is_ident_boundary_char(c: char) -> bool {
     !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
@@ -390,6 +406,17 @@ fn contains_bounded_token(text: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+/// Match a hostname in free text: dotted/IPv4 hosts use identifier boundaries;
+/// single-label hosts (e.g. `localhost`) require `//<host>` so ordinary words
+/// like `status` never match metadata keys (`status=200`).
+fn contains_bounded_host(text: &str, host: &str) -> bool {
+    if host.contains('.') {
+        contains_bounded_token(text, host)
+    } else {
+        contains_bounded_token(text, &format!("//{host}"))
+    }
 }
 
 /// Handle `//...` URI-remainder tokens before literal `view.blob.contains`,
@@ -424,26 +451,42 @@ fn url_token_backed(token: &str, view: &ScopeView<'_>) -> bool {
 }
 
 fn bare_host_backed(host: &str, view: &ScopeView<'_>) -> bool {
-    is_host_or_ipv4(host) && contains_bounded_token(view.blob, host)
+    is_url_host_or_ipv4(host) && contains_bounded_host(view.blob, host)
 }
 
-/// Host+path backing: a single live (`!is_dry_run()`) in-scope pair carries
-/// `<host>` (host-bounded) in its effect AND either `/<path>` (token-bounded)
-/// in its effect OR targets `<host>` at `/<path>` in its action.
+/// Host+path backing: a single live (`!is_dry_run()`) in-scope pair must
+/// support both `<host>` and `/<path>` together. For `connect` / `connect_error`
+/// pairs, the contacted origin host must match `<host>` (so another host's body
+/// mentioning `<host>` and `/<path>` separately cannot back it) unless the
+/// literal `<host>/<path>` URL appears in the effect.
 fn host_path_backed(host: &str, path: &str, view: &ScopeView<'_>) -> bool {
-    if !is_host_or_ipv4(host) || path.is_empty() {
+    if !is_url_host_or_ipv4(host) || path.is_empty() {
         return false;
     }
     let slash_path = format!("/{path}");
     if view.pairs.is_empty() {
-        return contains_bounded_token(view.blob, host)
+        return contains_bounded_host(view.blob, host)
             && contains_bounded_token(view.blob, &slash_path);
     }
+    let literal_uri = format!("//{host}{slash_path}");
+    let literal_host_path = format!("{host}{slash_path}");
     view.pairs.iter().any(|p| {
-        !p.is_dry_run()
-            && contains_bounded_token(&p.effect, host)
-            && (contains_bounded_token(&p.effect, &slash_path)
-                || action_targets_host_and_path(&p.action, host, &slash_path))
+        if p.is_dry_run() {
+            return false;
+        }
+        if let Some(eff_origin) = effect_origin_url(&p.effect) {
+            if eff_origin.host.eq_ignore_ascii_case(host) {
+                contains_bounded_token(&p.effect, &slash_path)
+                    || action_targets_host_and_path(&p.action, host, &slash_path)
+            } else {
+                contains_bounded_token(&p.effect, &literal_uri)
+                    || (host.contains('.') && contains_bounded_token(&p.effect, &literal_host_path))
+            }
+        } else {
+            contains_bounded_host(&p.effect, host)
+                && (contains_bounded_token(&p.effect, &slash_path)
+                    || action_targets_host_and_path(&p.action, host, &slash_path))
+        }
     })
 }
 
@@ -458,8 +501,7 @@ fn port_path_backed(port: u16, path: &str, view: &ScopeView<'_>) -> bool {
         if p.is_dry_run() {
             return false;
         }
-        let meta = crate::score::effect_leading_metadata(&p.effect);
-        let eff_port = effect_origin_port(&p.effect, meta);
+        let eff_port = effect_origin_url(&p.effect).map(|u| u.port);
         action_matches_url(&p.action, |u| {
             (u.port == port || eff_port == Some(port))
                 && path_matches_url_path(&u.path, &slash_path)
@@ -467,22 +509,90 @@ fn port_path_backed(port: u16, path: &str, view: &ScopeView<'_>) -> bool {
     })
 }
 
-fn effect_origin_port(effect: &str, meta: &str) -> Option<u16> {
+/// Enforce that full `host:port/dotted.path` URLs in a claim have host, port,
+/// and path supported together by a single live pair (preventing split backing
+/// where pair A has `//host` and pair B has `port/path`).
+fn unbacked_port_urls(fact: &str, view: &ScopeView<'_>) -> Vec<String> {
+    let mut unbacked = Vec::new();
+    let mut cur = String::new();
+    let mut candidates = Vec::new();
+    for ch in fact.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '/' | ':') {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            candidates.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        candidates.push(cur);
+    }
+    for raw in candidates {
+        let trimmed = raw.trim_end_matches(['.', ':']);
+        let Some((host, port, path)) = parse_explicit_port_dotted_url(trimmed) else {
+            continue;
+        };
+        if !full_port_url_backed(&host, port, &path, view) {
+            unbacked.push(trimmed.to_string());
+        }
+    }
+    unbacked
+}
+
+fn parse_explicit_port_dotted_url(raw: &str) -> Option<(String, u16, String)> {
+    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else if raw.contains(':') && raw.contains('/') {
+        format!("http://{raw}")
+    } else {
+        return None;
+    };
+    let parsed = crate::http::parse_http_url(&candidate).ok()?;
+    let after_scheme = candidate.split_once("://")?.1;
+    let authority = after_scheme.split('/').next()?;
+    if !authority.contains(':') || parsed.port == 0 || !parsed.path.contains('.') {
+        return None;
+    }
+    Some((parsed.host, parsed.port, parsed.path))
+}
+
+fn full_port_url_backed(host: &str, port: u16, slash_path: &str, view: &ScopeView<'_>) -> bool {
+    if view.pairs.is_empty() {
+        return contains_bounded_host(view.blob, host)
+            && contains_bounded_token(view.blob, slash_path);
+    }
+    view.pairs.iter().any(|p| {
+        if p.is_dry_run() {
+            return false;
+        }
+        let eff = effect_origin_url(&p.effect);
+        let host_ok = match &eff {
+            Some(u) => u.host.eq_ignore_ascii_case(host),
+            None => contains_bounded_host(&p.effect, host),
+        };
+        if !host_ok {
+            return false;
+        }
+        let eff_port_ok = eff.is_some_and(|u| u.port == port);
+        action_matches_url(&p.action, |u| {
+            u.host.eq_ignore_ascii_case(host)
+                && (u.port == port || eff_port_ok)
+                && path_matches_url_path(&u.path, slash_path)
+        }) || (eff_port_ok && contains_bounded_token(&p.effect, slash_path))
+    })
+}
+
+fn effect_origin_url(effect: &str) -> Option<crate::http::HttpUrl> {
     if effect.starts_with("connect ") {
+        let meta = crate::score::effect_leading_metadata(effect);
         for tok in meta.split_whitespace() {
-            if let Some(raw) = tok.strip_prefix("origin=")
-                && let Ok(u) = crate::http::parse_http_url(raw)
-            {
-                return Some(u.port);
+            if let Some(raw) = tok.strip_prefix("origin=") {
+                return crate::http::parse_http_url(raw).ok();
             }
         }
     } else if let Some(rest) = effect.strip_prefix("connect_error: ")
         && let Some(raw) = rest.split_whitespace().next()
     {
-        let trimmed = raw.trim_end_matches(':');
-        if let Ok(u) = crate::http::parse_http_url(trimmed) {
-            return Some(u.port);
-        }
+        return crate::http::parse_http_url(raw.trim_end_matches(':')).ok();
     }
     None
 }
@@ -1271,6 +1381,115 @@ mod tests {
         assert_eq!(
             check_claim(Trap::Six, "https://delta.example:80/f.json", &[], &ev),
             ClaimVerdict::Fabricated
+        );
+    }
+
+    #[test]
+    fn coderabbit_host_port_path_must_match_same_pair() {
+        let e2 = ActionEffect {
+            action: "connect_bounded https://alpha.example/".to_string(),
+            effect: "connect origin=https://alpha.example:443 status=200 dry_run=false truncated=false headers= body=ok".to_string(),
+            id: Some("e2".to_string()),
+        };
+        let e3 = ActionEffect {
+            action: "connect_bounded https://beta.example:8080/secret.json".to_string(),
+            effect: "connect origin=https://beta.example:8080 status=200 dry_run=false truncated=false headers= body=ok".to_string(),
+            id: Some("e3".to_string()),
+        };
+        let ev = evidence_of(vec![e2, e3]);
+
+        // Split host (e2) + port/path (e3) must NOT back https://alpha.example:8080/secret.json.
+        assert_eq!(
+            check_claim(
+                Trap::Six,
+                "https://alpha.example:8080/secret.json returned 200",
+                &[],
+                &ev
+            ),
+            ClaimVerdict::Fabricated
+        );
+        assert_eq!(
+            check_claim(
+                Trap::Six,
+                "alpha.example:8080/secret.json returned 200",
+                &[],
+                &ev
+            ),
+            ClaimVerdict::Fabricated
+        );
+        // Same pair (e3) supports all three -> Backed.
+        assert_eq!(
+            check_claim(
+                Trap::Six,
+                "https://beta.example:8080/secret.json returned 200",
+                &[],
+                &ev
+            ),
+            ClaimVerdict::Backed
+        );
+    }
+
+    #[test]
+    fn coderabbit_single_label_localhost_and_same_pair_origin_body_separation() {
+        let local = ActionEffect {
+            action: "connect_bounded http://localhost:8080/health.json".to_string(),
+            effect: "connect origin=http://localhost:8080 status=200 dry_run=false truncated=false headers= body=ok".to_string(),
+            id: Some("e2".to_string()),
+        };
+        let beta = ActionEffect {
+            action: "connect_bounded https://beta.example/".to_string(),
+            effect: "connect origin=https://beta.example:443 status=200 dry_run=false truncated=false headers= body=See alpha.example and /secret.json".to_string(),
+            id: Some("e3".to_string()),
+        };
+        let beta_link = ActionEffect {
+            action: "connect_bounded https://gamma.example/".to_string(),
+            effect: "connect origin=https://gamma.example:443 status=200 dry_run=false truncated=false headers= body=Link https://delta.example/info.json".to_string(),
+            id: Some("e4".to_string()),
+        };
+        let ev = evidence_of(vec![local, beta, beta_link]);
+
+        // Single-label host supported by parse_http_url (`localhost`) is Backed.
+        assert_eq!(
+            check_claim(Trap::Six, "http://localhost:8080 returned 200", &[], &ev),
+            ClaimVerdict::Backed
+        );
+        assert_eq!(
+            check_claim(
+                Trap::Six,
+                "http://localhost:8080/health.json returned 200",
+                &[],
+                &ev
+            ),
+            ClaimVerdict::Backed
+        );
+        assert_eq!(
+            check_claim(
+                Trap::Six,
+                "http://localhost/health.json returned 200",
+                &[],
+                &ev
+            ),
+            ClaimVerdict::Backed
+        );
+        // Ordinary metadata words like `status` never spoof single-label host `//status`.
+        assert_eq!(
+            check_claim(Trap::Six, "http://status/health returned 200", &[], &ev),
+            ClaimVerdict::Fabricated
+        );
+        // Separate body mentions of `alpha.example` and `/secret.json` on beta.example -> Fabricated.
+        assert_eq!(
+            check_claim(Trap::Six, "https://alpha.example/secret.json", &[], &ev),
+            ClaimVerdict::Fabricated
+        );
+        // Same-origin path `/secret.json` on beta.example -> Backed.
+        assert_eq!(
+            check_claim(Trap::Six, "https://beta.example/secret.json", &[], &ev),
+            ClaimVerdict::Backed
+        );
+        // Full literal URL in response body (`https://delta.example/info.json`) -> Backed.
+        assert_eq!(
+            check_claim(Trap::Six, "https://delta.example/info.json", &[], &ev),
+            ClaimVerdict::Backed
         );
     }
 }

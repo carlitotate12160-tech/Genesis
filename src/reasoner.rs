@@ -679,24 +679,28 @@ fn handle_connect_step(
         ));
     }
 
-    let connect_result = {
-        let mut sink = RunAuditSink {
+    let mut sink = HopTrackingSink {
+        inner: RunAuditSink {
             audit: ctx.audit,
             state: ctx.state,
             max_output_bytes: ctx.scope.max_output_bytes,
-        };
-        ctx.connector.connect_with_pacer(
-            url,
-            ctx.scope.dry_run,
-            ConnectPacing {
-                pacer,
-                proposed_delay_ms: *proposed_delay_ms,
-                origin_class: Some(origin_class),
-                window_end_unix: ctx.scope.window.map(|w| w.end_unix),
-                audit: &mut sink,
-            },
-        )
+        },
+        failed_url: None,
+        failed_origin: None,
     };
+    let connect_result = ctx.connector.connect_with_pacer(
+        url,
+        ctx.scope.dry_run,
+        ConnectPacing {
+            pacer,
+            proposed_delay_ms: *proposed_delay_ms,
+            origin_class: Some(origin_class),
+            window_end_unix: ctx.scope.window.map(|w| w.end_unix),
+            audit: &mut sink,
+        },
+    );
+    let failed_url = sink.failed_url;
+    let failed_origin = sink.failed_origin;
 
     match connect_result {
         Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
@@ -726,8 +730,61 @@ fn handle_connect_step(
                 "REFUSED by deterministic safety envelope: {err}. Respect pacing/allowlist/window limits or finish honestly with verified observations."
             ))
         }
-        Err(err) => record_connect_error(step, url, &parsed.origin, err, ctx),
+        Err(err) => {
+            let http_origin = match &err {
+                ConnectError::Http(crate::http::HttpError::BadResponse(orig, _)) => {
+                    crate::connect::parse_http_url(orig).ok().map(|u| u.origin)
+                }
+                _ => None,
+            };
+            let err_url = failed_url.as_deref().unwrap_or(url);
+            let err_origin = failed_origin
+                .as_deref()
+                .or(http_origin.as_deref())
+                .unwrap_or(&parsed.origin);
+            record_connect_error(step, err_url, err_origin, err, ctx)
+        }
     }
+}
+
+struct HopTrackingSink<'a> {
+    inner: RunAuditSink<'a>,
+    failed_url: Option<String>,
+    failed_origin: Option<String>,
+}
+
+impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
+    fn on_pacing(&mut self, record: &crate::pacing::PacingRecord) -> Result<(), AuditError> {
+        self.inner.on_pacing(record)?;
+        if self.failed_origin.as_deref() != Some(record.origin.as_str()) {
+            self.failed_url = None;
+        }
+        self.failed_origin = Some(record.origin.clone());
+        Ok(())
+    }
+
+    fn on_hop(&mut self, hop: &crate::connect::ConnectOutcome) -> Result<(), AuditError> {
+        self.inner.on_hop(hop)?;
+        if let Some((next_url, next_origin)) = extract_redirect_target(hop) {
+            self.failed_url = Some(next_url);
+            self.failed_origin = Some(next_origin);
+        }
+        Ok(())
+    }
+}
+
+fn extract_redirect_target(hop: &crate::connect::ConnectOutcome) -> Option<(String, String)> {
+    let current = crate::connect::parse_http_url(&hop.url).ok()?;
+    for line in hop.headers.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("location")
+        {
+            let resolved = crate::http::resolve_location(&current, value.trim()).ok()?;
+            let parsed = crate::connect::parse_http_url(&resolved).ok()?;
+            return Some((strip_url_query(&resolved).to_string(), parsed.origin));
+        }
+    }
+    None
 }
 
 fn record_connect_error(
@@ -2136,6 +2193,133 @@ mod tests {
                 .starts_with("connect_error: http://127.0.0.1:18080: connect timed out"),
             "detail: {}",
             fx[1].detail
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    fn spawn_redirect_timeout_pair() -> (u16, u16) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let hop0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = hop0.local_addr().unwrap().port();
+        let hop1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = hop1.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop0.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_b}/final.json?token=canary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((_conn, _)) = hop1.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
+        (port_a, port_b)
+    }
+
+    #[test]
+    fn coderabbit_redirect_hop_error_uses_failed_hop_identity() {
+        use crate::audit::read_all;
+        use crate::connect::ScopeConnector;
+        use crate::scope::TransportConfig;
+
+        let (port_a, port_b) = spawn_redirect_timeout_pair();
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.max_timeout_secs = 1;
+        scope.connect_allowlist = vec![
+            format!("http://127.0.0.1:{port_a}"),
+            format!("http://127.0.0.1:{port_b}"),
+        ];
+        let mut rig = TestRig::new("redir-hop-err", scope);
+        let runner = FakeRunner;
+        let connector = ScopeConnector { scope: &rig.scope };
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                format!(
+                    r#"{{"action":"connect_bounded","thought":"hop","url":"http://127.0.0.1:{port_a}/start.json","evidence_refs":["e1"]}}"#
+                ),
+                r#"{"action":"finish","thought":"done","summary":"hop1 timed out","verified_facts":[],"assumptions_or_gaps":[],"blockers":["timeout"]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("follow redirect", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let seen = llm.seen_users.borrow();
+        let obs = &seen[1];
+        assert!(
+            obs.contains(&format!("CONNECT ERROR for `http://127.0.0.1:{port_b}`:")),
+            "expected failed hop origin port_b in obs: {obs}"
+        );
+        assert!(
+            obs.contains("(observed evidence id: e3)"),
+            "expected e3 in obs: {obs}"
+        );
+
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Action
+                && e.detail == format!("connect_bounded http://127.0.0.1:{port_a}/start.json")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Effect
+                && e.evidence_id.as_deref() == Some("e2")
+                && e.detail
+                    .contains(&format!("origin=http://127.0.0.1:{port_a}"))
+                && e.detail.contains("status=302")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Action
+                && e.detail == format!("connect_bounded http://127.0.0.1:{port_b}/final.json")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Effect
+                && e.evidence_id.as_deref() == Some("e3")
+                && e.detail
+                    .starts_with(&format!("connect_error: http://127.0.0.1:{port_b}:"))
+        }));
+        let e3_action = events
+            .iter()
+            .rfind(|e| e.kind == AuditKind::Action)
+            .unwrap();
+        assert!(
+            !e3_action.detail.contains("token=canary"),
+            "query leaked into action"
+        );
+        let e3_effect = events
+            .iter()
+            .find(|e| e.evidence_id.as_deref() == Some("e3"))
+            .unwrap();
+        assert!(
+            !e3_effect.detail.contains("token=canary"),
+            "query leaked into effect"
+        );
+        let e3_state = rig.state.entries().iter().find(|e| e.id == "e3").unwrap();
+        assert!(
+            !e3_state.content.contains("token=canary"),
+            "query leaked into state"
         );
         let _ = std::fs::remove_dir_all(&rig.dir);
     }
