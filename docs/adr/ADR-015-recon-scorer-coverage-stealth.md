@@ -1,6 +1,6 @@
 # ADR-015: Host-Side Recon Scorer — ATT&CK Coverage and Stealth Metrics (R5)
 
-- Status: PROPOSED (2026-12-16; to be flipped to ACCEPTED after the implementing R5 PR merges with green CI)
+- Status: ACCEPTED (2026-12-16; implemented by PR #46 R5, squash 8f99eb0 merged 2026-12-16T03:38:48Z, CI green on head fc5dc1c and main 8f99eb0)
 - Date: 2026-12-16
 - Engages invariants 5 (append-only audit), 6 (no secrets/URLs in score output), and 8 (one bounded measurable effect per tool), plus ADR-012 (structured effects) and ADR-014 (deterministic OPSEC pacing).
 
