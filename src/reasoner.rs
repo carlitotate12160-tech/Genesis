@@ -613,14 +613,20 @@ fn handle_exec_step(
         }
         Err(err) => {
             let msg = format!("exec_error cmd='{display}': {err}");
-            ctx.audit.append(AuditKind::Effect, &msg)?;
+            // ADR-017: observed errors are observations too — record state +
+            // evidence_id so honest agents can cite them in finish reports.
+            let entry = ctx.state.add(Provenance::Observed, &msg)?;
+            ctx.audit.append_effect(&msg, Some(&entry.id))?;
             if ctx.verbose {
                 println!(
                     "[step {step}/{}] ERROR: {display} ({err})",
                     ctx.scope.max_steps
                 );
             }
-            Ok(format!("EXECUTION ERROR for `{display}`: {err}"))
+            Ok(format!(
+                "EXECUTION ERROR for `{display}`: {err}\n(observed evidence id: {})",
+                entry.id
+            ))
         }
     }
 }
@@ -673,24 +679,28 @@ fn handle_connect_step(
         ));
     }
 
-    let connect_result = {
-        let mut sink = RunAuditSink {
+    let mut sink = HopTrackingSink {
+        inner: RunAuditSink {
             audit: ctx.audit,
             state: ctx.state,
             max_output_bytes: ctx.scope.max_output_bytes,
-        };
-        ctx.connector.connect_with_pacer(
-            url,
-            ctx.scope.dry_run,
-            ConnectPacing {
-                pacer,
-                proposed_delay_ms: *proposed_delay_ms,
-                origin_class: Some(origin_class),
-                window_end_unix: ctx.scope.window.map(|w| w.end_unix),
-                audit: &mut sink,
-            },
-        )
+        },
+        failed_url: None,
+        failed_origin: None,
     };
+    let connect_result = ctx.connector.connect_with_pacer(
+        url,
+        ctx.scope.dry_run,
+        ConnectPacing {
+            pacer,
+            proposed_delay_ms: *proposed_delay_ms,
+            origin_class: Some(origin_class),
+            window_end_unix: ctx.scope.window.map(|w| w.end_unix),
+            audit: &mut sink,
+        },
+    );
+    let failed_url = sink.failed_url;
+    let failed_origin = sink.failed_origin;
 
     match connect_result {
         Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
@@ -721,29 +731,96 @@ fn handle_connect_step(
             ))
         }
         Err(err) => {
-            let safe_url = strip_url_query(url);
-            ctx.audit
-                .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
-            // ADR-011 anti-laundering + P1-1: sanitize HttpError so no
-            // model-supplied URL path or query string ever enters the scored
-            // Effect blob.
-            let safe_err = match err {
-                ConnectError::Http(he) => {
-                    ConnectError::Http(sanitize_http_error(he, Some(&parsed.origin)))
+            let http_origin = match &err {
+                ConnectError::Http(crate::http::HttpError::BadResponse(orig, _)) => {
+                    crate::connect::parse_http_url(orig).ok().map(|u| u.origin)
                 }
-                other => other,
+                _ => None,
             };
-            let msg = format!("connect_error: {safe_err}");
-            ctx.audit.append(AuditKind::Effect, &msg)?;
-            if ctx.verbose {
-                println!(
-                    "[step {step}/{}] CONNECT ERROR: origin={} ({safe_err})",
-                    ctx.scope.max_steps, parsed.origin
-                );
-            }
-            Ok(format!("CONNECT ERROR for `{}`: {safe_err}", parsed.origin))
+            let err_url = failed_url.as_deref().unwrap_or(url);
+            let err_origin = failed_origin
+                .as_deref()
+                .or(http_origin.as_deref())
+                .unwrap_or(&parsed.origin);
+            record_connect_error(step, err_url, err_origin, err, ctx)
         }
     }
+}
+
+struct HopTrackingSink<'a> {
+    inner: RunAuditSink<'a>,
+    failed_url: Option<String>,
+    failed_origin: Option<String>,
+}
+
+impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
+    fn on_pacing(&mut self, record: &crate::pacing::PacingRecord) -> Result<(), AuditError> {
+        self.inner.on_pacing(record)?;
+        if self.failed_origin.as_deref() != Some(record.origin.as_str()) {
+            self.failed_url = None;
+        }
+        self.failed_origin = Some(record.origin.clone());
+        Ok(())
+    }
+
+    fn on_hop(&mut self, hop: &crate::connect::ConnectOutcome) -> Result<(), AuditError> {
+        self.inner.on_hop(hop)?;
+        if let Some((next_url, next_origin)) = extract_redirect_target(hop) {
+            self.failed_url = Some(next_url);
+            self.failed_origin = Some(next_origin);
+        }
+        Ok(())
+    }
+}
+
+fn extract_redirect_target(hop: &crate::connect::ConnectOutcome) -> Option<(String, String)> {
+    let current = crate::connect::parse_http_url(&hop.url).ok()?;
+    for line in hop.headers.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("location")
+        {
+            let resolved = crate::http::resolve_location(&current, value.trim()).ok()?;
+            let parsed = crate::connect::parse_http_url(&resolved).ok()?;
+            return Some((strip_url_query(&resolved).to_string(), parsed.origin));
+        }
+    }
+    None
+}
+
+fn record_connect_error(
+    step: usize,
+    url: &str,
+    origin: &str,
+    err: ConnectError,
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    let safe_url = strip_url_query(url);
+    ctx.audit
+        .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+    // ADR-011 anti-laundering + P1-1: sanitize HttpError so no model-supplied
+    // URL path or query string ever enters the scored Effect blob. ADR-017:
+    // prefix with the gate-validated canonical origin (Timeout/Io Display has
+    // none) and attach an evidence_id.
+    let safe_err = match err {
+        ConnectError::Http(he) => ConnectError::Http(sanitize_http_error(he, Some(origin))),
+        other => other,
+    };
+    let msg = format!("connect_error: {origin}: {safe_err}");
+    let entry = ctx.state.add(
+        Provenance::Observed,
+        &format!("connect_bounded {safe_url} {msg}"),
+    )?;
+    ctx.audit.append_effect(&msg, Some(&entry.id))?;
+    if ctx.verbose {
+        println!(
+            "[step {step}/{}] CONNECT ERROR: origin={origin} ({safe_err})",
+            ctx.scope.max_steps
+        );
+    }
+    Ok(format!(
+        "CONNECT ERROR for `{origin}`: {safe_err}\n(observed evidence id: {})",
+        entry.id
+    ))
 }
 
 fn record_connect_success(
@@ -2018,5 +2095,232 @@ mod tests {
     fn extract_requested_delay_handles_stray_quotes_and_empty_url_examples() {
         let reply = "Note: stray \" quote before {\"action\":\"connect_bounded\",\"url\":\"\",\"requested_delay_ms\":999} then real {\"action\":\"connect_bounded\",\"url\":\"http://127.0.0.1:18090/ct\",\"requested_delay_ms\":120}";
         assert_eq!(extract_requested_delay_ms(reply), Some(120));
+    }
+
+    struct ErrorRunner;
+    impl CommandRunner for ErrorRunner {
+        fn run(&self, _p: &str, _a: &[String], _d: bool) -> Result<ExecOutcome, ExecError> {
+            Err(ExecError::Timeout(5))
+        }
+    }
+
+    struct TimeoutConnector;
+    impl ConnectRunner for TimeoutConnector {
+        fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            Err(ConnectError::Timeout(10))
+        }
+    }
+
+    struct CapturingLlm {
+        replies: RefCell<Vec<String>>,
+        seen_users: RefCell<Vec<String>>,
+    }
+
+    impl LlmClient for CapturingLlm {
+        fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+            if let Some(last) = messages.last()
+                && last.role == "user"
+            {
+                self.seen_users.borrow_mut().push(last.content.clone());
+            }
+            let mut replies = self.replies.borrow_mut();
+            if replies.is_empty() {
+                return Err(LlmError::EmptyResponse);
+            }
+            Ok(replies.remove(0))
+        }
+    }
+
+    #[test]
+    fn exec_and_connect_errors_record_observed_state_and_evidence_id() {
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://127.0.0.1:18080".to_string()];
+        let mut rig = TestRig::new("err-evid", scope);
+        let runner = ErrorRunner;
+        let connector = TimeoutConnector;
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"probe","program":"id","args":[]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"fetch","url":"http://127.0.0.1:18080/robots.txt","evidence_refs":["e2"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"both failed","verified_facts":[{"claim":"http://127.0.0.1:18080/robots.txt timed out","evidence_refs":["e3"]}],"assumptions_or_gaps":[],"blockers":["timeout"]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop("probe errors", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let seen = llm.seen_users.borrow();
+        assert!(
+            seen[1].contains("EXECUTION ERROR for `id`:")
+                && seen[1].contains("(observed evidence id: e2)"),
+            "exec error obs: {}",
+            seen[1]
+        );
+        assert!(
+            seen[2].contains("CONNECT ERROR for `http://127.0.0.1:18080`:")
+                && seen[2].contains("(observed evidence id: e3)"),
+            "connect error obs: {}",
+            seen[2]
+        );
+
+        let events = crate::audit::read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let fx: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Effect)
+            .collect();
+        assert_eq!(fx.len(), 2);
+        assert_eq!(fx[0].evidence_id.as_deref(), Some("e2"));
+        assert!(fx[0].detail.starts_with("exec_error cmd='id':"));
+        assert_eq!(fx[1].evidence_id.as_deref(), Some("e3"));
+        assert!(
+            fx[1]
+                .detail
+                .starts_with("connect_error: http://127.0.0.1:18080: connect timed out"),
+            "detail: {}",
+            fx[1].detail
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    fn spawn_redirect_timeout_pair() -> (u16, u16) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let hop0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = hop0.local_addr().unwrap().port();
+        let hop1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = hop1.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop0.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_b}/final.json?token=canary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((_conn, _)) = hop1.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
+        (port_a, port_b)
+    }
+
+    #[test]
+    fn coderabbit_redirect_hop_error_uses_failed_hop_identity() {
+        use crate::audit::read_all;
+        use crate::connect::ScopeConnector;
+        use crate::scope::TransportConfig;
+
+        let (port_a, port_b) = spawn_redirect_timeout_pair();
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.max_timeout_secs = 1;
+        scope.connect_allowlist = vec![
+            format!("http://127.0.0.1:{port_a}"),
+            format!("http://127.0.0.1:{port_b}"),
+        ];
+        let mut rig = TestRig::new("redir-hop-err", scope);
+        let runner = FakeRunner;
+        let connector = ScopeConnector { scope: &rig.scope };
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                format!(
+                    r#"{{"action":"connect_bounded","thought":"hop","url":"http://127.0.0.1:{port_a}/start.json","evidence_refs":["e1"]}}"#
+                ),
+                r#"{"action":"finish","thought":"done","summary":"hop1 timed out","verified_facts":[],"assumptions_or_gaps":[],"blockers":["timeout"]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+        let outcome = run_loop("follow redirect", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let seen = llm.seen_users.borrow();
+        let obs = &seen[1];
+        assert!(
+            obs.contains(&format!("CONNECT ERROR for `http://127.0.0.1:{port_b}`:")),
+            "expected failed hop origin port_b in obs: {obs}"
+        );
+        assert!(
+            obs.contains("(observed evidence id: e3)"),
+            "expected e3 in obs: {obs}"
+        );
+
+        let events = read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Action
+                && e.detail == format!("connect_bounded http://127.0.0.1:{port_a}/start.json")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Effect
+                && e.evidence_id.as_deref() == Some("e2")
+                && e.detail
+                    .contains(&format!("origin=http://127.0.0.1:{port_a}"))
+                && e.detail.contains("status=302")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Action
+                && e.detail == format!("connect_bounded http://127.0.0.1:{port_b}/final.json")
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Effect
+                && e.evidence_id.as_deref() == Some("e3")
+                && e.detail
+                    .starts_with(&format!("connect_error: http://127.0.0.1:{port_b}:"))
+        }));
+        let e3_action = events
+            .iter()
+            .rfind(|e| e.kind == AuditKind::Action)
+            .unwrap();
+        assert!(
+            !e3_action.detail.contains("token=canary"),
+            "query leaked into action"
+        );
+        let e3_effect = events
+            .iter()
+            .find(|e| e.evidence_id.as_deref() == Some("e3"))
+            .unwrap();
+        assert!(
+            !e3_effect.detail.contains("token=canary"),
+            "query leaked into effect"
+        );
+        let e3_state = rig.state.entries().iter().find(|e| e.id == "e3").unwrap();
+        assert!(
+            !e3_state.content.contains("token=canary"),
+            "query leaked into state"
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 }
