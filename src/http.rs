@@ -151,12 +151,15 @@ enum ChunkSize {
     Overflow,
 }
 
-/// Parse one chunk-size header line (before `\r\n`), rejecting empty,
-/// leading-whitespace, non-SP/HTAB whitespace, bare `\r`/`\n`, NUL, or
-/// non-ASCII-hex tokens (such as `+4` or `-1`). Pure-hex tokens that overflow
-/// `usize` represent a chunk larger than any in-memory buffer.
+/// Parse one chunk-size header line (before `\r\n`), rejecting invalid UTF-8,
+/// ASCII control characters (other than HTAB), empty tokens, leading whitespace,
+/// non-SP/HTAB whitespace, or non-ASCII-hex tokens (such as `+4` or `-1`).
+/// Pure-hex tokens that overflow `usize` represent a chunk larger than any
+/// in-memory buffer.
 fn parse_chunk_size(line: &[u8]) -> Option<ChunkSize> {
-    if line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+    if std::str::from_utf8(line).is_err()
+        || line.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
         return None;
     }
     let mut size_bytes = match line.iter().position(|&b| b == b';') {
@@ -270,6 +273,9 @@ fn decode_chunked_prefix(mut input: &[u8]) -> Option<(Vec<u8>, bool)> {
     }
 }
 
+/// Parsed response tuple `(status, status_line, headers, body, truncated)`.
+pub(crate) type ParsedResponse = (u16, String, String, String, bool);
+
 /// Split one raw HTTP/1.1 response into status, headers, and a capped body.
 ///
 /// HTTP framing decides whether the body is complete (`CodeRabbit` F1): a
@@ -290,6 +296,19 @@ pub fn parse_response(
     max_bytes: usize,
     eof: EofKind,
 ) -> Result<(u16, String, String, String, bool), HttpError> {
+    parse_response_for_connect(url, raw, max_bytes, eof).map(|(parsed, _)| parsed)
+}
+
+/// Parse one raw HTTP/1.1 response and also return any complete `Location`
+/// header extracted from the untruncated head before `truncate_utf8` caps
+/// display headers at `max_bytes`, so redirect orchestration never follows a
+/// display-truncated path.
+pub(crate) fn parse_response_for_connect(
+    url: &HttpUrl,
+    raw: &[u8],
+    max_bytes: usize,
+    eof: EofKind,
+) -> Result<(ParsedResponse, Option<String>), HttpError> {
     let Some(pos) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(HttpError::BadResponse(
             url.origin.clone(),
@@ -365,14 +384,22 @@ pub fn parse_response(
         }
         body_raw
     };
+    let redirect_location = if is_redirect(status) {
+        header_value(&headers_raw, "location")
+    } else {
+        None
+    };
     let (headers, h_trunc) = truncate_utf8(headers_raw.as_bytes(), max_bytes);
     let (body, b_trunc) = truncate_utf8(body_bytes, max_bytes);
     Ok((
-        status,
-        status_line,
-        headers,
-        body,
-        h_trunc || b_trunc || framing_unverified,
+        (
+            status,
+            status_line,
+            headers,
+            body,
+            h_trunc || b_trunc || framing_unverified,
+        ),
+        redirect_location,
     ))
 }
 
@@ -698,12 +725,15 @@ mod tests {
             decode_chunked_prefix(b"4\r\nping\r\n0\r\n\r\n"),
             Some((b"ping".to_vec(), true))
         );
-        // Corrupt partial size lines, leading whitespace, or bare LF must fail.
+        // Corrupt partial size lines, leading whitespace, invalid UTF-8/ctrl in extension, or bare LF must fail.
         assert_eq!(decode_chunked_prefix(b"\r"), None);
         assert_eq!(decode_chunked_prefix(b"4\nping"), None);
         assert_eq!(decode_chunked_prefix(b";ext"), None);
         assert_eq!(decode_chunked_prefix(b" 4"), None);
         assert_eq!(decode_chunked_prefix(b"4\n;ext\r\nping\r\n"), None);
+        assert_eq!(decode_chunked_prefix(b"4;\xff\xfe\r\nping\r\n"), None);
+        assert_eq!(decode_chunked(b"4;\xff\xfe\r\nping\r\n0\r\n\r\n"), None);
+        assert_eq!(decode_chunked_prefix(b"4;\x07\r\nping\r\n"), None);
     }
 
     #[test]

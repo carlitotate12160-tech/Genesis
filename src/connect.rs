@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::audit::{AuditError, AuditKind, AuditLog};
 use crate::effect::connect_effect_summary;
 use crate::http::{
-    HttpError, build_request, header_value, is_redirect, parse_response, resolve_location,
+    HttpError, build_request, is_redirect, parse_response_for_connect, resolve_location,
 };
 use crate::pacing::{OffHoursPolicy, OriginClass, Pacer, PacingError, PacingRecord, PacingRequest};
 use crate::scope::Scope;
@@ -388,8 +388,9 @@ pub fn connect_bounded_paced(
             }
             other => other,
         })?;
-        let parsed = parse_response(&current, &raw, scope.max_output_bytes, eof)
-            .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
+        let (parsed, redirect_location) =
+            parse_response_for_connect(&current, &raw, scope.max_output_bytes, eof)
+                .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
         if let Some(p) = active_pacer.as_deref_mut() {
             p.record_response_status(parsed.0);
         }
@@ -397,7 +398,7 @@ pub fn connect_bounded_paced(
             break parsed;
         }
         // Nit 1: a headerless 3xx terminates here regardless of hop count.
-        let Some(location) = header_value(&parsed.2, "location") else {
+        let Some(location) = redirect_location else {
             break parsed;
         };
         // F7: record this completed wire GET before validating/refusing the
@@ -1072,6 +1073,76 @@ mod tests {
             hop1_hits.load(Ordering::SeqCst),
             0,
             "hop 1 must never be dispatched after window expired"
+        );
+    }
+
+    #[test]
+    fn redirect_uses_complete_location_when_display_headers_are_capped() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Hop 1 listener: records the exact path requested.
+        let hop1_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop1_port = hop1_listener.local_addr().unwrap().port();
+        let saw_full_path = Arc::new(AtomicBool::new(false));
+        let saw_full_path_bg = Arc::clone(&saw_full_path);
+        let _bg1 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop1_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /complete/redirect/target HTTP/1.1") {
+                    saw_full_path_bg.store(true, Ordering::SeqCst);
+                }
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = conn.flush();
+            }
+        });
+
+        // Hop 0 listener: 302 with headers exceeding max_output_bytes=64 so display
+        // truncation cuts right through Location, plus a chunked body > 9216 bytes.
+        let hop0_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop0_port = hop0_listener.local_addr().unwrap().port();
+        let _bg0 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = hop0_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nLocation: http://127.0.0.1:{hop1_port}/complete/redirect/target\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let chunk_body = "B".repeat(1024);
+                for _ in 0..12 {
+                    let _ = conn.write_all(b"400\r\n");
+                    let _ = conn.write_all(chunk_body.as_bytes());
+                    let _ = conn.write_all(b"\r\n");
+                }
+                let _ = conn.write_all(b"0\r\n\r\n");
+                let _ = conn.flush();
+            }
+        });
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.max_output_bytes = 64;
+        scope.connect_allowlist = vec![
+            format!("http://127.0.0.1:{hop0_port}"),
+            format!("http://127.0.0.1:{hop1_port}"),
+        ];
+        let out = connect_bounded(
+            &scope,
+            &format!("http://127.0.0.1:{hop0_port}/start"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, "ok");
+        assert!(
+            saw_full_path.load(Ordering::SeqCst),
+            "redirect must follow the complete untruncated Location path"
         );
     }
 }
