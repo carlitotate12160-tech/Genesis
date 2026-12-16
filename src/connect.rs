@@ -382,14 +382,13 @@ pub fn connect_bounded_paced(
             .check_window(crate::scope::now_unix())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
         let request = build_request(&current);
-        let (raw, clean_eof) =
-            transport::http_get(scope, &current, &request).map_err(|e| match e {
-                ConnectError::Http(he) => {
-                    ConnectError::Http(sanitize_http_error(he, Some(&current.origin)))
-                }
-                other => other,
-            })?;
-        let parsed = parse_response(&current, &raw, scope.max_output_bytes, clean_eof)
+        let (raw, eof) = transport::http_get(scope, &current, &request).map_err(|e| match e {
+            ConnectError::Http(he) => {
+                ConnectError::Http(sanitize_http_error(he, Some(&current.origin)))
+            }
+            other => other,
+        })?;
+        let parsed = parse_response(&current, &raw, scope.max_output_bytes, eof)
             .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
         if let Some(p) = active_pacer.as_deref_mut() {
             p.record_response_status(parsed.0);

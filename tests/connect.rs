@@ -938,3 +938,154 @@ fn f7_cli_redirect_refusal_audits_hop0_action_effect_and_hop1_refusal() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// S14 (ADR-016): wire-cap stop returns truncated=true observation, while
+// genuine sub-cap mid-chunk truncation and corrupt framing stay errors.
+// ---------------------------------------------------------------------------
+
+fn one_shot_bytes_server(response: Vec<u8>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(&response);
+            let _ = conn.flush();
+        }
+    });
+    port
+}
+
+#[test]
+fn s14_cap_stop_chunked_returns_truncated_observation_and_subcap_fails() {
+    // 1. Chunked body > 9216-byte wire cap (16 * 1024 = 16 KiB) -> 200, truncated=true.
+    let mut big_chunked =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    for i in 0..16 {
+        let hdr = format!("chunk-{i:02}:");
+        let pad = "A".repeat(1024 - hdr.len());
+        big_chunked.extend_from_slice(b"400\r\n");
+        big_chunked.extend_from_slice(hdr.as_bytes());
+        big_chunked.extend_from_slice(pad.as_bytes());
+        big_chunked.extend_from_slice(b"\r\n");
+    }
+    big_chunked.extend_from_slice(b"0\r\n\r\n");
+
+    let port_big = one_shot_bytes_server(big_chunked);
+    let dir_big = fresh_dir("s14-big-chunked");
+    write_direct_scope(&dir_big, &[&format!("http://127.0.0.1:{port_big}")]);
+    let out = run_connect(&dir_big, &format!("http://127.0.0.1:{port_big}/big"), false);
+    assert!(
+        out.status.success(),
+        "expected cap-stopped chunked response to succeed, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status=200"), "stdout: {stdout}");
+    assert!(stdout.contains("truncated=true"), "stdout: {stdout}");
+    assert!(stdout.contains("chunk-00:"), "stdout: {stdout}");
+
+    // 2. Mid-chunk close BELOW the 9216-byte cap -> refused / BadResponse.
+    let subcap =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n400\r\nonly-64-bytes-of-1024"
+            .to_vec();
+    let port_sub = one_shot_bytes_server(subcap);
+    let dir_sub = fresh_dir("s14-subcap-chunk");
+    write_direct_scope(&dir_sub, &[&format!("http://127.0.0.1:{port_sub}")]);
+    let err_out = run_connect(&dir_sub, &format!("http://127.0.0.1:{port_sub}/cut"), false);
+    assert!(!err_out.status.success(), "sub-cap cut must fail");
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        stderr.contains("incomplete chunked body"),
+        "stderr: {stderr}"
+    );
+    let audit = std::fs::read_to_string(dir_sub.join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""kind":"refusal""#), "audit: {audit}");
+
+    // 3. Corrupt framing padded past the wire cap -> still refused / BadResponse.
+    let mut padded_corrupt =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\npingXY"
+            .to_vec();
+    padded_corrupt.extend(std::iter::repeat_n(b'Z', 12_000));
+    let port_evil = one_shot_bytes_server(padded_corrupt);
+    let dir_evil = fresh_dir("s14-corrupt-padded");
+    write_direct_scope(&dir_evil, &[&format!("http://127.0.0.1:{port_evil}")]);
+    let evil_out = run_connect(
+        &dir_evil,
+        &format!("http://127.0.0.1:{port_evil}/evil"),
+        false,
+    );
+    assert!(
+        !evil_out.status.success(),
+        "corrupt framing padded past cap must still fail"
+    );
+    let evil_stderr = String::from_utf8_lossy(&evil_out.stderr);
+    assert!(
+        evil_stderr.contains("incomplete chunked body"),
+        "evil_stderr: {evil_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_big);
+    let _ = std::fs::remove_dir_all(&dir_sub);
+    let _ = std::fs::remove_dir_all(&dir_evil);
+}
+
+#[test]
+fn s14_dmz_fixture_cap_stop_and_subcap_chunked_in_lab() {
+    let dmz_up = Command::new("docker")
+        .args([
+            "inspect",
+            "--format={{.State.Health.Status}}",
+            "genesis-dmz",
+        ])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy"
+        });
+    if !dmz_up {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but genesis-dmz is not healthy (docker compose -f lab/docker-compose.yml up -d --build)"
+        );
+        eprintln!("genesis-dmz not healthy; skipping S14 DMZ chunked test");
+        return;
+    }
+
+    let dir = fresh_dir("s14-dmz-chunked");
+    let scope = json!({
+        "mode": "lab",
+        "targets": ["genesis-dmz"],
+        "transport": {"kind": "direct"},
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 5,
+        "max_steps": 15,
+        "max_output_bytes": 1024,
+        "dry_run": false,
+        "connect_allowlist": ["http://127.0.0.1:18080"],
+    });
+    std::fs::write(dir.join("scope.json"), scope.to_string()).unwrap();
+
+    let ok_out = run_connect(&dir, "http://127.0.0.1:18080/big-chunked", false);
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(stdout.contains("status=200"), "stdout: {stdout}");
+    assert!(stdout.contains("truncated=true"), "stdout: {stdout}");
+
+    let err_out = run_connect(&dir, "http://127.0.0.1:18080/truncated-chunk", false);
+    assert!(!err_out.status.success());
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        stderr.contains("incomplete chunked body"),
+        "stderr: {stderr}"
+    );
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""kind":"refusal""#), "audit: {audit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

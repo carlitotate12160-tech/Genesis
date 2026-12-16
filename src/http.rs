@@ -130,9 +130,54 @@ pub fn build_request(url: &HttpUrl) -> String {
     )
 }
 
+/// How the underlying transport stream ended for a received HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EofKind {
+    /// Stream ended cleanly (TCP FIN or TLS `close_notify`).
+    Clean,
+    /// Stream ended prematurely after handshake without a clean close (`UnexpectedEof`).
+    Unclean,
+    /// Reader stopped because our own bounded wire cap (`raw.len() >= cap`) was reached.
+    CapStop,
+}
+
 /// First occurrence of `needle` in `haystack`.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+enum ChunkSize {
+    Exact(usize),
+    Overflow,
+}
+
+/// Parse one chunk-size header line (before `\r\n`), rejecting empty,
+/// leading-whitespace, non-SP/HTAB whitespace, bare `\r`/`\n`, NUL, or
+/// non-ASCII-hex tokens (such as `+4` or `-1`). Pure-hex tokens that overflow
+/// `usize` represent a chunk larger than any in-memory buffer.
+fn parse_chunk_size(line: &[u8]) -> Option<ChunkSize> {
+    if line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    let mut size_bytes = match line.iter().position(|&b| b == b';') {
+        Some(i) => &line[..i],
+        None => line,
+    };
+    while let Some(&b) = size_bytes.last() {
+        if b == b' ' || b == b'\t' {
+            size_bytes = &size_bytes[..size_bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if size_bytes.is_empty() || !size_bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let size_str = std::str::from_utf8(size_bytes).ok()?;
+    match usize::from_str_radix(size_str, 16) {
+        Ok(size) => Some(ChunkSize::Exact(size)),
+        Err(_) => Some(ChunkSize::Overflow),
+    }
 }
 
 /// Decode a `Transfer-Encoding: chunked` body; `None` if the stream ends
@@ -141,15 +186,17 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = find_subslice(input, b"\r\n")?;
-        let size_str = std::str::from_utf8(&input[..line_end]).ok()?;
-        let size_str = size_str.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
+        let line = &input[..line_end];
         input = &input[line_end + 2..];
-        if size == 0 {
-            // Final chunk; optional trailers follow, tolerate a missing
-            // terminator (Connection: close).
-            return Some(out);
-        }
+        let size = match parse_chunk_size(line)? {
+            ChunkSize::Exact(0) => {
+                // Final chunk; optional trailers follow, tolerate a missing
+                // terminator (Connection: close).
+                return Some(out);
+            }
+            ChunkSize::Exact(s) => s,
+            ChunkSize::Overflow => return None,
+        };
         // checked_add: a hostile chunk size like FFFFFFFFFFFFFFFF must not
         // overflow `size + 2` and panic the process (slice index / add overflow).
         let end = size.checked_add(2)?;
@@ -157,28 +204,91 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[end..];
+    }
+}
+
+/// Fallible prefix decoder for a `Transfer-Encoding: chunked` stream cut by
+/// our own wire cap (`EofKind::CapStop`).
+///
+/// Returns `None` on actual framing syntax corruption within the received bytes
+/// (non-hex/empty chunk size, invalid CRLF after a complete chunk payload),
+/// and `Some((decoded_prefix, saw_zero_chunk))` when all received bytes are a
+/// syntactically valid chunked prefix so far.
+fn decode_chunked_prefix(mut input: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = find_subslice(input, b"\r\n") else {
+            if input.is_empty() {
+                return Some((out, false));
+            }
+            // Cap cut mid-size-line (possibly right after a trailing `\r`):
+            // validate the partial size token before `;` so corrupt non-hex
+            // bytes cannot be laundered as an incomplete size line, then
+            // discard the partial size line without appending it.
+            let partial = input.strip_suffix(b"\r").unwrap_or(input);
+            if partial.contains(&b'\r') || partial.contains(&b'\n') {
+                return None;
+            }
+            let _ = parse_chunk_size(partial)?;
+            return Some((out, false));
+        };
+        let line = &input[..line_end];
+        input = &input[line_end + 2..];
+        match parse_chunk_size(line)? {
+            ChunkSize::Exact(0) => return Some((out, true)),
+            ChunkSize::Overflow => {
+                // Multi-digit pure hex exceeding `usize::MAX` is strictly
+                // larger than `input.len()`; append the remaining prefix
+                // without computing `size + 2`.
+                out.extend_from_slice(input);
+                return Some((out, false));
+            }
+            ChunkSize::Exact(size) => {
+                if input.len() <= size {
+                    // In-progress chunk cut before its payload (or exact end
+                    // of payload before `\r\n`): never compute `size + 2`.
+                    out.extend_from_slice(input);
+                    return Some((out, false));
+                }
+                if input.len() - size == 1 {
+                    // Cap cut between `\r` and `\n` after a complete payload.
+                    if input[size] != b'\r' {
+                        return None;
+                    }
+                    out.extend_from_slice(&input[..size]);
+                    return Some((out, false));
+                }
+                let end = size + 2;
+                if &input[size..end] != b"\r\n" {
+                    return None;
+                }
+                out.extend_from_slice(&input[..size]);
+                input = &input[end..];
+            }
+        }
     }
 }
 
 /// Split one raw HTTP/1.1 response into status, headers, and a capped body.
 ///
 /// HTTP framing decides whether the body is complete (`CodeRabbit` F1): a
-/// `Content-Length` that is not met before EOF is an error, a chunked body that
-/// ends mid-chunk is an error, and a close-delimited body (no Content-Length,
-/// no chunked) is only proven complete by a clean EOF — on an unclean EOF
-/// (e.g. TLS without `close_notify`) the response is reported `truncated=true`,
-/// never as a silently complete body.
+/// sub-cap `Content-Length` that is not met before EOF is an error, a sub-cap
+/// chunked body that ends mid-chunk is an error, and a close-delimited body
+/// (no Content-Length, no chunked) is only proven complete by `EofKind::Clean`.
+/// When our own wire cap stopped the read (`EofKind::CapStop`, ADR-016),
+/// valid framing prefixes are returned as `truncated=true` observations while
+/// actual framing syntax corruption and missing header/body separators stay
+/// `HttpError::BadResponse`.
 ///
 /// # Errors
 /// Returns `HttpError::BadResponse` on a missing header/body separator, an
-/// unparsable status line, or incomplete body framing (unmet Content-Length,
-/// mid-chunk EOF).
+/// unparsable status line, or incomplete/corrupt body framing.
 pub fn parse_response(
     url: &HttpUrl,
     raw: &[u8],
     max_bytes: usize,
-    clean_eof: bool,
+    eof: EofKind,
 ) -> Result<(u16, String, String, String, bool), HttpError> {
     let Some(pos) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(HttpError::BadResponse(
@@ -207,32 +317,50 @@ pub fn parse_response(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let cl = header_value(&head, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
-    let mut framing_unverified = false;
+    let mut framing_unverified = eof == EofKind::CapStop;
     let chunked: Option<Vec<u8>> = if te.contains("chunked") {
-        Some(decode_chunked(body_raw).ok_or_else(|| {
-            HttpError::BadResponse(
-                url.origin.clone(),
-                "incomplete chunked body (stream ended mid-chunk)".into(),
-            )
-        })?)
+        let decoded = match eof {
+            EofKind::CapStop => {
+                decode_chunked_prefix(body_raw)
+                    .map(|(b, _)| b)
+                    .ok_or_else(|| {
+                        HttpError::BadResponse(
+                            url.origin.clone(),
+                            "incomplete chunked body (corrupt chunked framing before wire cap)"
+                                .into(),
+                        )
+                    })?
+            }
+            EofKind::Clean | EofKind::Unclean => decode_chunked(body_raw).ok_or_else(|| {
+                HttpError::BadResponse(
+                    url.origin.clone(),
+                    "incomplete chunked body (stream ended mid-chunk)".into(),
+                )
+            })?,
+        };
+        Some(decoded)
     } else {
         None
     };
     let body_bytes: &[u8] = if let Some(b) = &chunked {
         b
     } else if let Some(cl) = cl {
-        if body_raw.len() < cl {
-            return Err(HttpError::BadResponse(
-                url.origin.clone(),
-                format!(
-                    "incomplete body: {} of {cl} content-length bytes before EOF",
-                    body_raw.len()
-                ),
-            ));
+        if eof == EofKind::CapStop {
+            &body_raw[..cl.min(body_raw.len())]
+        } else {
+            if body_raw.len() < cl {
+                return Err(HttpError::BadResponse(
+                    url.origin.clone(),
+                    format!(
+                        "incomplete body: {} of {cl} content-length bytes before EOF",
+                        body_raw.len()
+                    ),
+                ));
+            }
+            &body_raw[..cl]
         }
-        &body_raw[..cl]
     } else {
-        if !clean_eof {
+        if eof != EofKind::Clean {
             framing_unverified = true;
         }
         body_raw
@@ -388,17 +516,17 @@ mod tests {
         let u = parse_http_url("http://h.internal/x").unwrap();
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
         let (status, status_line, headers, body, trunc) =
-            parse_response(&u, raw, 4096, true).unwrap();
+            parse_response(&u, raw, 4096, EofKind::Clean).unwrap();
         assert_eq!(status, 200);
         assert_eq!(status_line, "HTTP/1.1 200 OK");
         assert!(headers.contains("Content-Length: 2"));
         assert_eq!(body, "hi");
         assert!(!trunc);
-        assert!(parse_response(&u, b"garbage", 4096, true).is_err());
+        assert!(parse_response(&u, b"garbage", 4096, EofKind::Clean).is_err());
         let long = vec![b'a'; 9000];
         let mut raw2 = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         raw2.extend_from_slice(&long);
-        let (_, _, _, body, trunc) = parse_response(&u, &raw2, 4096, true).unwrap();
+        let (_, _, _, body, trunc) = parse_response(&u, &raw2, 4096, EofKind::Clean).unwrap();
         assert!(trunc);
         assert!(body.len() <= 4200);
     }
@@ -408,20 +536,21 @@ mod tests {
         let u = parse_http_url("http://h.internal/x").unwrap();
         // Content-Length unmet before EOF is an error, clean EOF or not.
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npong";
-        assert!(parse_response(&u, short, 4096, true).is_err());
-        assert!(parse_response(&u, short, 4096, false).is_err());
+        assert!(parse_response(&u, short, 4096, EofKind::Clean).is_err());
+        assert!(parse_response(&u, short, 4096, EofKind::Unclean).is_err());
         // Content-Length met: complete even on an UNCLEAN eof (no close_notify).
         let full = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
-        let (_, _, _, body, trunc) = parse_response(&u, full, 4096, false).unwrap();
+        let (_, _, _, body, trunc) = parse_response(&u, full, 4096, EofKind::Unclean).unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
         // Close-delimited (no Content-Length): clean EOF proves completeness,
         // unclean EOF must be reported truncated, never silently complete.
         let close_delim = b"HTTP/1.1 200 OK\r\n\r\npong";
-        let (_, _, _, body, trunc) = parse_response(&u, close_delim, 4096, true).unwrap();
+        let (_, _, _, body, trunc) = parse_response(&u, close_delim, 4096, EofKind::Clean).unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
-        let (_, _, _, body, trunc) = parse_response(&u, close_delim, 4096, false).unwrap();
+        let (_, _, _, body, trunc) =
+            parse_response(&u, close_delim, 4096, EofKind::Unclean).unwrap();
         assert_eq!(body, "pong");
         assert!(
             trunc,
@@ -430,16 +559,151 @@ mod tests {
         // Chunked: decoded when complete, error when the stream ends mid-chunk.
         let chunked =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n";
-        let (_, _, _, body, trunc) = parse_response(&u, chunked, 4096, false).unwrap();
+        let (_, _, _, body, trunc) = parse_response(&u, chunked, 4096, EofKind::Unclean).unwrap();
+        assert_eq!(body, "pong");
+        assert!(!trunc);
+        let (_, _, _, body, trunc) = parse_response(&u, chunked, 4096, EofKind::Clean).unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
         let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npo";
-        assert!(parse_response(&u, cut, 4096, false).is_err());
+        assert!(parse_response(&u, cut, 4096, EofKind::Unclean).is_err());
+        assert!(parse_response(&u, cut, 4096, EofKind::Clean).is_err());
         // Hostile chunk size at usize::MAX must error, never panic on
         // `size + 2` overflow / out-of-range slicing.
         let evil = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
-        assert!(parse_response(&u, evil, 4096, false).is_err());
+        assert!(parse_response(&u, evil, 4096, EofKind::Unclean).is_err());
         assert!(decode_chunked(b"FFFFFFFFFFFFFFFF\r\npo").is_none());
+    }
+
+    #[test]
+    fn cap_stop_behavior_matrix_adr016() {
+        let u = parse_http_url("http://h.internal/x").unwrap();
+
+        // 1. CapStop + valid chunked prefix -> Ok, status/headers preserved, truncated=true.
+        let chunked_mid_payload =
+            b"HTTP/1.1 200 OK\r\nX-Custom: keep\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n4\r\nwo";
+        let (status, status_line, headers, body, trunc) =
+            parse_response(&u, chunked_mid_payload, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(status_line, "HTTP/1.1 200 OK");
+        assert!(headers.contains("X-Custom: keep"));
+        assert_eq!(body, "hellowo");
+        assert!(trunc);
+
+        // Output cap still applies after chunked decode.
+        let (_, _, _, capped_body, trunc) =
+            parse_response(&u, chunked_mid_payload, 5, EofKind::CapStop).unwrap();
+        assert_eq!(capped_body, "hello\n... [truncated 2 bytes]");
+        assert!(trunc);
+
+        // 2. CapStop before `\r\n\r\n` separator -> still BadResponse.
+        let no_sep = b"HTTP/1.1 200 OK\r\nX-Huge: aaaaa";
+        let err = parse_response(&u, no_sep, 4096, EofKind::CapStop).unwrap_err();
+        assert!(
+            err.to_string().contains("no header/body separator"),
+            "err: {err}"
+        );
+
+        // 3. CapStop + Content-Length (both unmet and met) -> Ok with prefix, truncated=true.
+        let cl_unmet = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nprefix";
+        let (status, _, _, body, trunc) =
+            parse_response(&u, cl_unmet, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "prefix");
+        assert!(trunc);
+
+        let cl_met = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nprefix";
+        let (_, _, _, body, trunc) = parse_response(&u, cl_met, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(body, "pre");
+        assert!(trunc);
+
+        // 4. CapStop + close-delimited -> Ok, truncated=true.
+        let close_delim = b"HTTP/1.1 200 OK\r\n\r\nclose-prefix";
+        let (_, _, _, body, trunc) =
+            parse_response(&u, close_delim, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(body, "close-prefix");
+        assert!(trunc);
+
+        // 5. CapStop + hostile chunk size near/above usize::MAX -> NO panic, Ok, truncated=true.
+        let huge_usize_max =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
+        let (_, _, _, body, trunc) =
+            parse_response(&u, huge_usize_max, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(body, "po");
+        assert!(trunc);
+
+        let huge_overflow =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nabcd";
+        let (_, _, _, body, trunc) =
+            parse_response(&u, huge_overflow, 4096, EofKind::CapStop).unwrap();
+        assert_eq!(body, "abcd");
+        assert!(trunc);
+
+        // 6. CapStop + corrupt framing within received bytes -> BadResponse (no laundering).
+        for corrupt in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\nhello".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+4\r\nping\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n;ext=1\r\nping\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npingXY".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npingX".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\nNOTHEX".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\n4\r\nping\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\n\r\nping\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\r\nping\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 4\r\nping\r\n".as_slice(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\u{00A0}".as_bytes(),
+        ] {
+            assert!(
+                parse_response(&u, corrupt, 4096, EofKind::CapStop).is_err(),
+                "expected BadResponse for corrupt chunked prefix: {:?}",
+                String::from_utf8_lossy(corrupt)
+            );
+        }
+    }
+
+    #[test]
+    fn decode_chunked_prefix_boundary_positions() {
+        // Empty input (cut right after header separator or previous chunk CRLF).
+        assert_eq!(decode_chunked_prefix(b""), Some((Vec::new(), false)));
+        // Mid-size-line (with extension or trailing \r): discarded, not appended.
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r\n1a"),
+            Some((b"ping".to_vec(), false))
+        );
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r\n1a;ext=1"),
+            Some((b"ping".to_vec(), false))
+        );
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r\n1a\r"),
+            Some((b"ping".to_vec(), false))
+        );
+        // Cut at exact payload end before `\r\n` (`input.len() == size`).
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping"),
+            Some((b"ping".to_vec(), false))
+        );
+        // Cut between `\r` and `\n` (`input.len() == size + 1`, `input[size] == b'\r'`).
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r"),
+            Some((b"ping".to_vec(), false))
+        );
+        // Cut right after complete chunk `\r\n`.
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r\n"),
+            Some((b"ping".to_vec(), false))
+        );
+        // Zero-size terminator chunk seen.
+        assert_eq!(
+            decode_chunked_prefix(b"4\r\nping\r\n0\r\n\r\n"),
+            Some((b"ping".to_vec(), true))
+        );
+        // Corrupt partial size lines, leading whitespace, or bare LF must fail.
+        assert_eq!(decode_chunked_prefix(b"\r"), None);
+        assert_eq!(decode_chunked_prefix(b"4\nping"), None);
+        assert_eq!(decode_chunked_prefix(b";ext"), None);
+        assert_eq!(decode_chunked_prefix(b" 4"), None);
+        assert_eq!(decode_chunked_prefix(b"4\n;ext\r\nping\r\n"), None);
     }
 
     #[test]
@@ -449,7 +713,7 @@ mod tests {
         let canary = concat!("qval_", "canary_f1");
         let u = parse_http_url("http://127.0.0.1:18090/probe").unwrap();
         let raw = format!("HTTP/1.1 ERR https://host.invalid/x?q={canary}\r\n\r\n");
-        let err = parse_response(&u, raw.as_bytes(), 4096, true).unwrap_err();
+        let err = parse_response(&u, raw.as_bytes(), 4096, EofKind::Clean).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid status line"), "msg: {msg}");
         assert!(!msg.contains(canary), "leaked raw status line: {msg}");

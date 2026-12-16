@@ -70,6 +70,38 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/big-chunked":
+            # S14 (ADR-016): >9216 bytes of valid chunked body (16 KiB) to hit CapStop.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for i in range(16):
+                    prefix = f"chunk-{i:02d}:".encode("ascii")
+                    payload = prefix + b"A" * (1024 - len(prefix))
+                    self.wfile.write(b"400\r\n" + payload + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            self.close_connection = True
+            return
+        if self.path == "/truncated-chunk":
+            # S14 negative control: closes mid-chunk well below the 9216-byte cap.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(b"400\r\n" + b"X" * 64)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            self.close_connection = True
+            return
         status, payload, ctype = RESPONSES.get(
             self.path,
             (404, {"error": "not_found", "path": self.path}, "application/json"),

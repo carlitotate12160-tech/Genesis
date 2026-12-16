@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::exec::direct_tcpip_command;
-use crate::http::{HttpError, HttpUrl};
+use crate::http::{EofKind, HttpError, HttpUrl};
 use crate::scope::{Scope, TransportConfig};
 
 use super::ConnectError;
@@ -51,15 +51,14 @@ impl Write for PipeStream {
 /// over the ssh pipe (the tunnel carries ciphertext only). All slice6 gates
 /// (scheme, origin allowlist, redirects, caps) are transport-independent and
 /// already applied by the caller.
-/// Returns the raw response bytes plus whether the stream ended with a clean
-/// EOF (TCP FIN, or a TLS `close_notify`); an unclean EOF cannot by itself prove
-/// a close-delimited response is complete, so `parse_response` treats it as
-/// unverifiable framing.
+/// Returns the raw response bytes plus how the stream ended (`EofKind`):
+/// `Clean` (TCP FIN or TLS `close_notify`), `Unclean` (`UnexpectedEof` after
+/// handshake), or `CapStop` (our own wire cap stopped reading).
 pub(super) fn http_get(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
-) -> Result<(Vec<u8>, bool), ConnectError> {
+) -> Result<(Vec<u8>, EofKind), ConnectError> {
     // One shared deadline covers connect AND exchange (`CodeRabbit` F3): the
     // TCP connect time counts against the same `max_timeout_secs` budget.
     let deadline = Instant::now() + Duration::from_secs(scope.max_timeout_secs);
@@ -181,12 +180,12 @@ impl ExchangeJob {
     /// so a hostile origin cannot flood memory; `parse_response` applies the
     /// real output cap and the framing check afterwards.
     ///
-    /// Returns the raw bytes and whether the stream ended with a *clean* EOF
-    /// (TCP FIN, or a TLS `close_notify`). An `UnexpectedEof` after the
-    /// handshake means the peer vanished mid-stream: the bytes may be a
-    /// truncated response, so `parse_response` must not treat them as a proven
-    /// complete close-delimited body (`CodeRabbit` F1).
-    fn run(self) -> Result<(Vec<u8>, bool), ConnectError> {
+    /// Returns the raw bytes and how the stream ended (`EofKind`). A `Clean`
+    /// EOF proves completeness; `Unclean` (`UnexpectedEof` after handshake)
+    /// indicates the peer vanished mid-stream below the cap; `CapStop`
+    /// indicates our own bounded wire cap (`raw.len() >= self.cap`) stopped
+    /// reading (ADR-016).
+    fn run(self) -> Result<(Vec<u8>, EofKind), ConnectError> {
         let use_tls = self.tls.is_some();
         let host = self.host.clone();
         let mut stream: Box<dyn IoStream> = match self.tls {
@@ -212,27 +211,27 @@ impl ExchangeJob {
             });
         }
         let mut raw = Vec::new();
-        let mut clean_eof = false;
         let mut chunk = [0u8; 8192];
-        loop {
+        let eof = loop {
             match stream.read(&mut chunk) {
-                Ok(0) => {
-                    clean_eof = true;
-                    break;
-                }
+                Ok(0) => break EofKind::Clean,
                 Ok(n) => {
                     handshaken = true;
                     raw.extend_from_slice(&chunk[..n]);
                     if raw.len() >= self.cap {
-                        // Stopped by our own cap: framing is not proven complete.
-                        break;
+                        // Stopped by our own wire cap (ADR-016): framing is
+                        // truncated by us, not malformed by the peer.
+                        break EofKind::CapStop;
                     }
                 }
                 // After a completed handshake, some servers close the TCP stream
                 // without a TLS close_notify; that is an UNCLEAN EOF, reported
-                // via clean_eof=false so parse_response can mark close-delimited
-                // responses as unverifiable instead of complete.
-                Err(e) if handshaken && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                // via EofKind::Unclean so parse_response can mark close-delimited
+                // responses as unverifiable instead of complete while keeping
+                // sub-cap framed truncation an error.
+                Err(e) if handshaken && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break EofKind::Unclean;
+                }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -247,7 +246,7 @@ impl ExchangeJob {
                     });
                 }
             }
-        }
+        };
         if raw.is_empty() {
             return Err(HttpError::BadResponse(
                 self.raw_url,
@@ -255,7 +254,7 @@ impl ExchangeJob {
             )
             .into());
         }
-        Ok((raw, clean_eof))
+        Ok((raw, eof))
     }
 }
 
@@ -337,13 +336,13 @@ fn with_stderr_diag(
 /// the shared deadline: on timeout it reaps the ssh child (pipe EOF then
 /// unblocks the worker) and shuts down the Direct socket clone so the worker's
 /// pending I/O ends immediately. The ssh child is reaped on ALL exit paths.
-/// Returns the raw bytes plus whether the stream ended with a clean EOF.
+/// Returns the raw bytes plus how the stream ended (`EofKind`).
 fn exchange(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
     input: ExchangeInput,
-) -> Result<(Vec<u8>, bool), ConnectError> {
+) -> Result<(Vec<u8>, EofKind), ConnectError> {
     let timeout = Duration::from_secs(scope.max_timeout_secs);
     let deadline = input.deadline;
     let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
@@ -649,5 +648,65 @@ Connection: close\r\n\r\nedge-web01 ok",
         let err = connect_bounded(&scope, "http://h.internal/x", false).unwrap_err();
         assert!(matches!(err, ConnectError::TransportUnsupported(_)));
         assert!(err.to_string().contains("direct-tcpip"));
+    }
+
+    #[test]
+    fn connect_bounded_cap_stop_chunked_returns_truncated_and_subcap_errors() {
+        fn one_shot_bytes(response: Vec<u8>) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            thread::spawn(move || {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = conn.read(&mut buf);
+                    let _ = conn.write_all(&response);
+                    let _ = conn.flush();
+                }
+            });
+            port
+        }
+
+        // > 9216-byte wire cap chunked body -> Ok, status=200, truncated=true, body prefix.
+        let mut big =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for i in 0..16 {
+            let hdr = format!("chunk-{i:02}:");
+            let pad = "A".repeat(1024 - hdr.len());
+            big.extend_from_slice(b"400\r\n");
+            big.extend_from_slice(hdr.as_bytes());
+            big.extend_from_slice(pad.as_bytes());
+            big.extend_from_slice(b"\r\n");
+        }
+        big.extend_from_slice(b"0\r\n\r\n");
+
+        let port_big = one_shot_bytes(big);
+        let scope_big = direct_scope(port_big);
+        let out = connect_bounded(
+            &scope_big,
+            &format!("http://127.0.0.1:{port_big}/big"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert!(out.truncated);
+        assert!(out.body.starts_with("chunk-00:"));
+
+        // Sub-cap mid-chunk close -> ConnectError::Http(BadResponse).
+        let subcap =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n400\r\nonly-64"
+                .to_vec();
+        let port_sub = one_shot_bytes(subcap);
+        let scope_sub = direct_scope(port_sub);
+        let err = connect_bounded(
+            &scope_sub,
+            &format!("http://127.0.0.1:{port_sub}/cut"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Http(HttpError::BadResponse(_, _))),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("incomplete chunked body"));
     }
 }
