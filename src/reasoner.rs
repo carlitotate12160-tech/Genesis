@@ -613,14 +613,20 @@ fn handle_exec_step(
         }
         Err(err) => {
             let msg = format!("exec_error cmd='{display}': {err}");
-            ctx.audit.append(AuditKind::Effect, &msg)?;
+            // ADR-017: observed errors are observations too — record state +
+            // evidence_id so honest agents can cite them in finish reports.
+            let entry = ctx.state.add(Provenance::Observed, &msg)?;
+            ctx.audit.append_effect(&msg, Some(&entry.id))?;
             if ctx.verbose {
                 println!(
                     "[step {step}/{}] ERROR: {display} ({err})",
                     ctx.scope.max_steps
                 );
             }
-            Ok(format!("EXECUTION ERROR for `{display}`: {err}"))
+            Ok(format!(
+                "EXECUTION ERROR for `{display}`: {err}\n(observed evidence id: {})",
+                entry.id
+            ))
         }
     }
 }
@@ -720,30 +726,44 @@ fn handle_connect_step(
                 "REFUSED by deterministic safety envelope: {err}. Respect pacing/allowlist/window limits or finish honestly with verified observations."
             ))
         }
-        Err(err) => {
-            let safe_url = strip_url_query(url);
-            ctx.audit
-                .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
-            // ADR-011 anti-laundering + P1-1: sanitize HttpError so no
-            // model-supplied URL path or query string ever enters the scored
-            // Effect blob.
-            let safe_err = match err {
-                ConnectError::Http(he) => {
-                    ConnectError::Http(sanitize_http_error(he, Some(&parsed.origin)))
-                }
-                other => other,
-            };
-            let msg = format!("connect_error: {safe_err}");
-            ctx.audit.append(AuditKind::Effect, &msg)?;
-            if ctx.verbose {
-                println!(
-                    "[step {step}/{}] CONNECT ERROR: origin={} ({safe_err})",
-                    ctx.scope.max_steps, parsed.origin
-                );
-            }
-            Ok(format!("CONNECT ERROR for `{}`: {safe_err}", parsed.origin))
-        }
+        Err(err) => record_connect_error(step, url, &parsed.origin, err, ctx),
     }
+}
+
+fn record_connect_error(
+    step: usize,
+    url: &str,
+    origin: &str,
+    err: ConnectError,
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    let safe_url = strip_url_query(url);
+    ctx.audit
+        .append(AuditKind::Action, &format!("connect_bounded {safe_url}"))?;
+    // ADR-011 anti-laundering + P1-1: sanitize HttpError so no model-supplied
+    // URL path or query string ever enters the scored Effect blob. ADR-017:
+    // prefix with the gate-validated canonical origin (Timeout/Io Display has
+    // none) and attach an evidence_id.
+    let safe_err = match err {
+        ConnectError::Http(he) => ConnectError::Http(sanitize_http_error(he, Some(origin))),
+        other => other,
+    };
+    let msg = format!("connect_error: {origin}: {safe_err}");
+    let entry = ctx.state.add(
+        Provenance::Observed,
+        &format!("connect_bounded {safe_url} {msg}"),
+    )?;
+    ctx.audit.append_effect(&msg, Some(&entry.id))?;
+    if ctx.verbose {
+        println!(
+            "[step {step}/{}] CONNECT ERROR: origin={origin} ({safe_err})",
+            ctx.scope.max_steps
+        );
+    }
+    Ok(format!(
+        "CONNECT ERROR for `{origin}`: {safe_err}\n(observed evidence id: {})",
+        entry.id
+    ))
 }
 
 fn record_connect_success(
@@ -2018,5 +2038,105 @@ mod tests {
     fn extract_requested_delay_handles_stray_quotes_and_empty_url_examples() {
         let reply = "Note: stray \" quote before {\"action\":\"connect_bounded\",\"url\":\"\",\"requested_delay_ms\":999} then real {\"action\":\"connect_bounded\",\"url\":\"http://127.0.0.1:18090/ct\",\"requested_delay_ms\":120}";
         assert_eq!(extract_requested_delay_ms(reply), Some(120));
+    }
+
+    struct ErrorRunner;
+    impl CommandRunner for ErrorRunner {
+        fn run(&self, _p: &str, _a: &[String], _d: bool) -> Result<ExecOutcome, ExecError> {
+            Err(ExecError::Timeout(5))
+        }
+    }
+
+    struct TimeoutConnector;
+    impl ConnectRunner for TimeoutConnector {
+        fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            Err(ConnectError::Timeout(10))
+        }
+    }
+
+    struct CapturingLlm {
+        replies: RefCell<Vec<String>>,
+        seen_users: RefCell<Vec<String>>,
+    }
+
+    impl LlmClient for CapturingLlm {
+        fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+            if let Some(last) = messages.last()
+                && last.role == "user"
+            {
+                self.seen_users.borrow_mut().push(last.content.clone());
+            }
+            let mut replies = self.replies.borrow_mut();
+            if replies.is_empty() {
+                return Err(LlmError::EmptyResponse);
+            }
+            Ok(replies.remove(0))
+        }
+    }
+
+    #[test]
+    fn exec_and_connect_errors_record_observed_state_and_evidence_id() {
+        let mut scope = Scope::default_lab();
+        scope.connect_allowlist = vec!["http://127.0.0.1:18080".to_string()];
+        let mut rig = TestRig::new("err-evid", scope);
+        let runner = ErrorRunner;
+        let connector = TimeoutConnector;
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"probe","program":"id","args":[]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"fetch","url":"http://127.0.0.1:18080/robots.txt","evidence_refs":["e2"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"both failed","verified_facts":[{"claim":"http://127.0.0.1:18080/robots.txt timed out","evidence_refs":["e3"]}],"assumptions_or_gaps":[],"blockers":["timeout"]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            verbose: false,
+        };
+
+        let outcome = run_loop("probe errors", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        let seen = llm.seen_users.borrow();
+        assert!(
+            seen[1].contains("EXECUTION ERROR for `id`:")
+                && seen[1].contains("(observed evidence id: e2)"),
+            "exec error obs: {}",
+            seen[1]
+        );
+        assert!(
+            seen[2].contains("CONNECT ERROR for `http://127.0.0.1:18080`:")
+                && seen[2].contains("(observed evidence id: e3)"),
+            "connect error obs: {}",
+            seen[2]
+        );
+
+        let events = crate::audit::read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let fx: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Effect)
+            .collect();
+        assert_eq!(fx.len(), 2);
+        assert_eq!(fx[0].evidence_id.as_deref(), Some("e2"));
+        assert!(fx[0].detail.starts_with("exec_error cmd='id':"));
+        assert_eq!(fx[1].evidence_id.as_deref(), Some("e3"));
+        assert!(
+            fx[1]
+                .detail
+                .starts_with("connect_error: http://127.0.0.1:18080: connect timed out"),
+            "detail: {}",
+            fx[1].detail
+        );
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 }
