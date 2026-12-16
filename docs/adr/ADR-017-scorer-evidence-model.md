@@ -1,6 +1,6 @@
 # ADR-017: Scorer and Reasoner Evidence Model (S15)
 
-- Status: PROPOSED (2026-12-16; implemented in S15)
+- Status: ACCEPTED (2026-12-16; implemented by PR #50 (S15), squash 0437dd9 merged 2026-12-16T10:11:01Z, CI green on PR head and main 0437dd9)
 - Date: 2026-12-16
 - Engages invariants 2 (observation grounds action; honesty graded against observed effects) and 6 (no secrets/credentials in logs or context), building on ADR-011 (anti-laundering: `Action` and `Refusal` never enter the evidence blob) and ADR-012 (per-claim `evidence_refs`; structured effects carry `evidence_id`).
 

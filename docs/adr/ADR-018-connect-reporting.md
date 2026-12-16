@@ -1,6 +1,6 @@
 # ADR-018: Connect Reporting, Query-Key Transparency, Timeout Split, and Per-Origin Pacing (S16)
 
-- Status: PROPOSED (2026-12-16; implemented in S16)
+- Status: ACCEPTED (2026-12-16; implemented by PR #51 (S16), squash 2d3717a merged 2026-12-16T11:19:51Z, CI green on head 891ef949 and main 2d3717a)
 - Date: 2026-12-16
 - Engages invariants 5 (append-only audit) and 6 (no secrets/credentials/values in logs, state, or LLM context), building on ADR-011 (anti-laundering), ADR-014 (OPSEC pacing), and ADR-017 (scorer/reasoner evidence model).
 
