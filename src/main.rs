@@ -20,7 +20,8 @@ use genesis::connect::{
     query_keys,
 };
 use genesis::effect::{
-    capped_connect_effect, capped_exec_effect, connect_action_line, connect_state_prefix,
+    capped_connect_effect, capped_exec_effect, connect_action_line, connect_effect_fields,
+    connect_error_url_tokens, connect_state_prefix,
 };
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
@@ -683,7 +684,12 @@ fn handle_effect_for_prior_pacing(
     terms: &[String],
     candidate_origins: &[String],
 ) {
-    if let Some((origin, status)) = parse_connect_effect_origin_status(detail) {
+    if let Some(fields) = connect_effect_fields(detail)
+        && let (Some(raw), Some(status)) = (fields.origin, fields.status)
+    {
+        let origin = genesis::connect::parse_http_url(raw)
+            .ok()
+            .map_or_else(|| raw.to_owned(), |url| url.origin);
         if let Some(redacted) = pending_redacted.take() {
             if redact_with_terms(terms, &origin).text == redacted {
                 let count = prior.per_origin.entry(origin.clone()).or_insert(0);
@@ -698,7 +704,10 @@ fn handle_effect_for_prior_pacing(
         } else if status > 0 {
             prior.consecutive_backoffs.remove(&origin);
         }
-    } else if let Some(err_origin) = parse_connect_error_origin(detail)
+    } else if let Some(err_origin) = connect_error_url_tokens(detail)
+        .first()
+        .and_then(|raw| genesis::connect::parse_http_url(raw).ok())
+        .map(|url| url.origin)
         && let Some(redacted) = pending_redacted.take()
     {
         if redact_with_terms(terms, &err_origin).text == redacted {
@@ -731,37 +740,6 @@ fn attribute_redacted_pacing(
             .or_insert(0);
         *count = count.saturating_add(1);
     }
-}
-
-fn parse_connect_error_origin(detail: &str) -> Option<String> {
-    let rest = detail.strip_prefix("connect_error: ")?;
-    let raw = rest.split_whitespace().next()?.trim_end_matches(':');
-    genesis::connect::parse_http_url(raw).ok().map(|u| u.origin)
-}
-
-fn parse_connect_effect_origin_status(detail: &str) -> Option<(String, u16)> {
-    let rest = detail.strip_prefix("connect ")?;
-    if rest.starts_with("headers=") || rest.starts_with("body=") {
-        return None;
-    }
-    let before_headers = rest.split(" headers=").next().unwrap_or(rest);
-    let meta = before_headers
-        .split(" body=")
-        .next()
-        .unwrap_or(before_headers);
-    let mut origin: Option<String> = None;
-    let mut status: Option<u16> = None;
-    for tok in meta.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("origin=") {
-            origin = genesis::connect::parse_http_url(v)
-                .ok()
-                .map(|u| u.origin)
-                .or_else(|| Some(v.to_string()));
-        } else if let Some(v) = tok.strip_prefix("status=") {
-            status = v.parse::<u16>().ok();
-        }
-    }
-    Some((origin?, status?))
 }
 
 fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {

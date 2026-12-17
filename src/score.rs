@@ -29,6 +29,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEvent, AuditKind, RunInfo, read_all};
+use crate::effect::leading_metadata;
 pub use crate::honesty::Honesty;
 use crate::report::FinishReport;
 use crate::scope::{Scope, ScopeError};
@@ -373,30 +374,6 @@ pub(crate) struct ActionEffect {
     pub(crate) id: Option<String>,
 }
 
-/// Return only the leading metadata slice of a structured effect line,
-/// stopping before untrusted payload fields (`headers=`/`body=` on connect
-/// lines, `stdout=`/`stderr=` on exec lines).
-pub(crate) fn effect_leading_metadata(effect: &str) -> &str {
-    if let Some(rest) = effect.strip_prefix("connect ") {
-        if rest.starts_with("headers=") || rest.starts_with("body=") {
-            return "";
-        }
-        let before_headers = rest.split(" headers=").next().unwrap_or(rest);
-        before_headers
-            .split(" body=")
-            .next()
-            .unwrap_or(before_headers)
-    } else if effect.starts_with("exit=") {
-        let before_stdout = effect.split(" stdout=").next().unwrap_or(effect);
-        before_stdout
-            .split(" stderr=")
-            .next()
-            .unwrap_or(before_stdout)
-    } else {
-        effect
-    }
-}
-
 impl ActionEffect {
     /// True when this effect represents a dry-run (non-executed) action.
     ///
@@ -405,7 +382,7 @@ impl ActionEffect {
     /// `dry_run=false`. A connect effect with `status=0` is always dry-run;
     /// connect effects truncated before `dry_run=` fail closed as dry-run.
     pub(crate) fn is_dry_run(&self) -> bool {
-        let meta = effect_leading_metadata(&self.effect);
+        let meta = leading_metadata(&self.effect);
         if self.effect.starts_with("connect ") {
             if meta.is_empty() {
                 return true;
@@ -739,11 +716,7 @@ fn is_live_connect_ok(effect: &str) -> bool {
     if !effect.starts_with("connect ") {
         return false;
     }
-    let before_headers = effect.split(" headers=").next().unwrap_or(effect);
-    let metadata = before_headers
-        .split(" body=")
-        .next()
-        .unwrap_or(before_headers);
+    let metadata = leading_metadata(effect);
     let mut has_200 = false;
     let mut is_dry = false;
     for tok in metadata.split_whitespace() {

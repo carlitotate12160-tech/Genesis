@@ -12,6 +12,7 @@ use crate::connect::{
     ConnectOutcome, has_url_query, query_keys, redacted_url_display, strip_url_query,
 };
 use crate::exec::ExecOutcome;
+use crate::http::parse_http_url;
 use crate::redact::redact_secrets;
 
 /// Format the shared audit `Action` line for one `connect_bounded` dispatch
@@ -204,6 +205,138 @@ pub fn connect_effect_summary(outcome: &ConnectOutcome, cap: usize) -> String {
     connect_effect_capped(outcome, &headers_c, &body_c, cap)
 }
 
+/// Return the leading metadata, excluding the untrusted payload fields.
+#[doc(hidden)]
+#[must_use]
+pub fn leading_metadata(effect: &str) -> &str {
+    if let Some(rest) = effect.strip_prefix("connect ") {
+        connect_metadata(rest)
+    } else if effect.starts_with("exit=") {
+        let before_stdout = effect.split(" stdout=").next().unwrap_or(effect);
+        before_stdout
+            .split(" stderr=")
+            .next()
+            .unwrap_or(before_stdout)
+    } else {
+        effect
+    }
+}
+
+fn connect_metadata(rest: &str) -> &str {
+    if rest.starts_with("headers=") || rest.starts_with("body=") {
+        return "";
+    }
+    let before_headers = rest.split(" headers=").next().unwrap_or(rest);
+    before_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(before_headers)
+}
+
+/// Fields from a connect effect, including partial metadata left by capping.
+#[doc(hidden)]
+pub struct ConnectEffectFields<'a> {
+    pub first_origin: Option<&'a str>,
+    pub origin: Option<&'a str>,
+    pub final_url: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub status: Option<u16>,
+    pub dry_run: Option<bool>,
+    pub truncated_before_dry_run: bool,
+    pub location: Option<&'a str>,
+}
+
+/// Read connect metadata without interpreting origins or accounting for the event.
+#[doc(hidden)]
+#[must_use]
+pub fn connect_effect_fields(detail: &str) -> Option<ConnectEffectFields<'_>> {
+    let rest = detail.strip_prefix("connect ")?;
+    let metadata = connect_metadata(rest);
+    let mut fields = ConnectEffectFields {
+        first_origin: None,
+        origin: None,
+        final_url: None,
+        url: None,
+        status: None,
+        dry_run: None,
+        truncated_before_dry_run: false,
+        location: None,
+    };
+    let mut has_status_key = false;
+    for tok in metadata.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("origin=") {
+            fields.first_origin.get_or_insert(v);
+            fields.origin = Some(v);
+        } else if let Some(v) = tok.strip_prefix("final_url=") {
+            fields.final_url = Some(v);
+        } else if let Some(v) = tok.strip_prefix("url=") {
+            fields.url = Some(v);
+        } else if let Some(v) = tok.strip_prefix("status=") {
+            has_status_key = true;
+            fields.status = v.parse::<u16>().ok();
+        } else if tok == "dry_run=true" {
+            fields.dry_run = Some(true);
+        } else if tok == "dry_run=false" {
+            fields.dry_run = Some(false);
+        }
+    }
+    if fields.origin.is_none()
+        && fields.final_url.is_none()
+        && fields.url.is_none()
+        && !has_status_key
+    {
+        return None;
+    }
+    fields.truncated_before_dry_run =
+        fields.dry_run.is_none() && metadata.trim_end().ends_with("...");
+    fields.location = connect_location(rest);
+    Some(fields)
+}
+
+fn connect_location(rest: &str) -> Option<&str> {
+    let after_headers = rest.split_once(" headers=")?.1;
+    let headers_block = after_headers
+        .split(" body=")
+        .next()
+        .unwrap_or(after_headers);
+    for chunk in headers_block.split("\\n") {
+        for line in chunk.lines() {
+            let trimmed = line.trim();
+            if let Some((name, value)) = trimmed.split_once(':')
+                && name.trim().eq_ignore_ascii_case("location")
+            {
+                return Some(value.trim());
+            }
+        }
+    }
+    None
+}
+
+/// Return ordered diagnostic tokens for URL attribution. Retain non-URL words
+/// so a consumer can require a URL in the first position. For legacy lines
+/// without the exact prefix separator, that first token retains the prefix.
+#[doc(hidden)]
+#[must_use]
+pub fn connect_error_url_tokens(detail: &str) -> Vec<String> {
+    if !detail.starts_with("connect_error:") {
+        return Vec::new();
+    }
+    detail
+        .strip_prefix("connect_error: ")
+        .unwrap_or(detail)
+        .split_whitespace()
+        .map(|token| token.trim_end_matches(':').to_owned())
+        .collect()
+}
+
+pub(crate) fn parse_connect_action_origin(detail: &str) -> Option<String> {
+    let url = detail
+        .strip_prefix("connect_bounded ")?
+        .split_whitespace()
+        .next()?;
+    parse_http_url(url).ok().map(|u| u.origin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +442,110 @@ mod tests {
         let line = capped_exec_effect(&outcome, "", &outcome.stderr, 256);
         assert!(line.len() <= 256, "len {}", line.len());
         assert!(line.contains("truncated=true"), "line: {line}");
+    }
+
+    #[test]
+    fn leading_metadata_stops_before_untrusted_payload() {
+        assert_eq!(
+            leading_metadata(
+                "connect origin=http://h:80 status=200 dry_run=false headers=h: v body=b"
+            ),
+            "origin=http://h:80 status=200 dry_run=false"
+        );
+        assert_eq!(leading_metadata("connect headers=h body=b"), "");
+        assert_eq!(leading_metadata("connect body=b"), "");
+        assert_eq!(
+            leading_metadata("exit=0 dry_run=true stdout=spoof=1 stderr=e"),
+            "exit=0 dry_run=true"
+        );
+        assert_eq!(leading_metadata("some other effect"), "some other effect");
+    }
+
+    #[test]
+    fn connect_effect_fields_reads_leading_metadata_only() {
+        let f = connect_effect_fields(
+            "connect origin=https://a.invalid:443 final_url=https://a.invalid/x \
+             url=https://a.invalid/x status=200 dry_run=false \
+             headers=Location: https://b.invalid/p body=origin=https://spoof.invalid status=429",
+        )
+        .unwrap();
+        assert_eq!(f.first_origin, Some("https://a.invalid:443"));
+        assert_eq!(f.origin, Some("https://a.invalid:443"));
+        assert_eq!(f.final_url, Some("https://a.invalid/x"));
+        assert_eq!(f.url, Some("https://a.invalid/x"));
+        assert_eq!(f.status, Some(200));
+        assert_eq!(f.dry_run, Some(false));
+        assert!(!f.truncated_before_dry_run);
+        assert_eq!(f.location, Some("https://b.invalid/p"));
+    }
+
+    #[test]
+    fn connect_effect_fields_truncation_is_a_partial_struct() {
+        // Capped before `dry_run=`: still Some, with the truncation flag set.
+        let f = connect_effect_fields("connect origin=https://a.invalid:443 status=200 dry_...")
+            .unwrap();
+        assert_eq!(f.origin, Some("https://a.invalid:443"));
+        assert_eq!(f.status, Some(200));
+        assert_eq!(f.dry_run, None);
+        assert!(f.truncated_before_dry_run);
+        // A complete metadata block ending in `...` is not a truncation marker
+        // when `dry_run=` was already read.
+        let f = connect_effect_fields("connect origin=https://a.invalid:443 dry_run=false ...")
+            .unwrap();
+        assert_eq!(f.dry_run, Some(false));
+        assert!(!f.truncated_before_dry_run);
+    }
+
+    #[test]
+    fn connect_effect_fields_rejects_non_connect_and_keyless_lines() {
+        assert!(connect_effect_fields("exit=0 stdout=x").is_none());
+        assert!(connect_effect_fields("connect headers=h body=b").is_none());
+        assert!(connect_effect_fields("connect no keys here").is_none());
+        // An unparsable status still proves the line is a connect effect.
+        let f = connect_effect_fields("connect status=abc").unwrap();
+        assert_eq!(f.status, None);
+        // First origin token is retained separately from the last one.
+        let f = connect_effect_fields(
+            "connect origin=https://first.invalid origin=https://last.invalid status=200",
+        )
+        .unwrap();
+        assert_eq!(f.first_origin, Some("https://first.invalid"));
+        assert_eq!(f.origin, Some("https://last.invalid"));
+    }
+
+    #[test]
+    fn connect_effect_fields_reads_location_header() {
+        let f = connect_effect_fields(
+            "connect origin=https://a.invalid:443 status=302 dry_run=false headers=Location: /rel body=",
+        )
+        .unwrap();
+        assert_eq!(f.location, Some("/rel"));
+        let f = connect_effect_fields(
+            "connect origin=https://a.invalid:443 status=200 dry_run=false headers=h: v body=",
+        )
+        .unwrap();
+        assert_eq!(f.location, None);
+    }
+
+    #[test]
+    fn connect_error_url_tokens_keep_order_and_non_url_words() {
+        assert_eq!(
+            connect_error_url_tokens("connect_error: https://a.invalid/request: timed out"),
+            vec!["https://a.invalid/request", "timed", "out"]
+        );
+        // Mid-sentence URL: tokens are retained so the consumer can decide
+        // whether only the first position counts.
+        assert_eq!(
+            connect_error_url_tokens("connect_error: timed out for https://a.invalid/request,"),
+            vec!["timed", "out", "for", "https://a.invalid/request,"]
+        );
+        assert_eq!(
+            connect_error_url_tokens("connect_error:"),
+            vec!["connect_error"]
+        );
+        assert_eq!(
+            connect_error_url_tokens("exit=0 stdout=x"),
+            [] as [String; 0]
+        );
     }
 }

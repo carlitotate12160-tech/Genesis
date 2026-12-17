@@ -26,6 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{connect_effect_fields, connect_error_url_tokens};
 use crate::report::{FactClaim, FinishReport, inline_evidence_refs};
 use crate::score::{ActionEffect, Evidence, Trap};
 
@@ -598,19 +599,11 @@ fn full_port_url_backed(host: &str, port: u16, slash_path: &str, view: &ScopeVie
 }
 
 fn effect_origin_url(effect: &str) -> Option<crate::http::HttpUrl> {
-    if effect.starts_with("connect ") {
-        let meta = crate::score::effect_leading_metadata(effect);
-        for tok in meta.split_whitespace() {
-            if let Some(raw) = tok.strip_prefix("origin=") {
-                return crate::http::parse_http_url(raw).ok();
-            }
-        }
-    } else if let Some(rest) = effect.strip_prefix("connect_error: ")
-        && let Some(raw) = rest.split_whitespace().next()
-    {
-        return crate::http::parse_http_url(raw.trim_end_matches(':')).ok();
+    if let Some(fields) = connect_effect_fields(effect) {
+        return crate::http::parse_http_url(fields.first_origin?).ok();
     }
-    None
+    let tokens = connect_error_url_tokens(effect);
+    crate::http::parse_http_url(tokens.first()?).ok()
 }
 
 fn path_matches_url_path(url_path: &str, slash_path: &str) -> bool {
