@@ -153,13 +153,18 @@ pub fn redact_terms(terms: &[String], input: &str) -> Redaction {
         while let Some(rel) = lower[from..].find(term.as_str()) {
             let at = from + rel;
             let end = at + term.len();
-            from = end;
             // `protected` is sorted and disjoint, so `partition_point` checks
             // overlap in O(log P) instead of O(P).
             let idx = protected.partition_point(|&(_, pe)| pe <= at);
-            if protected.get(idx).is_some_and(|&(ps, _)| ps < end) {
+            if let Some(&(ps, pe)) = protected.get(idx)
+                && ps < end
+            {
+                // Resume right after the protected span so a match straddling
+                // its closing `]` cannot skip an adjacent real occurrence.
+                from = pe;
                 continue;
             }
+            from = end;
             spans.push((at, end, TARGET_PLACEHOLDER.to_string()));
         }
     }
@@ -1283,5 +1288,11 @@ mod tests {
         );
         assert_eq!(spoof.count, 1);
         assert!(!spoof.text.contains("example-invalid"));
+
+        // A match straddling the closing `]` of a protected placeholder must
+        // resume scanning at `pe`, not `end`, so an adjacent occurrence still scrubs.
+        let straddle = redact_terms(&["target]t".to_string()], "[REDACTED:target]target]t");
+        assert_eq!(straddle.count, 1, "text={}", straddle.text);
+        assert_eq!(straddle.text, "[REDACTED:target][REDACTED:target]");
     }
 }

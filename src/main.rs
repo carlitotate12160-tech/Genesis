@@ -26,7 +26,7 @@ use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
 use genesis::pacing::{Pacer, PriorPacingCounts, parse_pacing_audit_line};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
-use genesis::redact::{RedactingLlm, redact_secrets};
+use genesis::redact::{RedactingLlm, redact_secrets, redact_with_terms};
 use genesis::registry::Registry;
 use genesis::scope::Scope;
 use genesis::score::{format_score_line, score_run_dir, score_runs_under};
@@ -458,7 +458,7 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     let mut pacer = match &scope.pacing {
         Some(cfg) => Some(Pacer::from_counts(
             cfg,
-            reconstruct_prior_pacing(audit.path())?,
+            reconstruct_prior_pacing_for_scope(audit.path(), &scope)?,
         )),
         None => None,
     };
@@ -586,11 +586,40 @@ fn acquire_pacing_lock(
 
 /// Reconstruct persistent CLI pacing counts from the current segment of
 /// `audit.jsonl` so repeated `genesis connect` calls share one rate-limit
-/// budget and backoff state (ADR-014).
+/// budget and backoff state (ADR-014), recovering canonical origin keys even
+/// when `genesis run` scrubbed scope target labels from `pacing` lines (ADR-021).
 ///
 /// Fails closed (propagates `AuditError`) if `audit.jsonl` is corrupt or
 /// unreadable, rather than resetting the budget to zero (P1-2 adversarial fix).
-fn reconstruct_prior_pacing(audit_path: &Path) -> Result<PriorPacingCounts, AuditError> {
+fn reconstruct_prior_pacing_for_scope(
+    audit_path: &Path,
+    scope: &Scope,
+) -> Result<PriorPacingCounts, AuditError> {
+    let candidates = scope_allowlist_origins(scope);
+    reconstruct_prior_pacing_with_terms(audit_path, &scope.targets, &candidates)
+}
+
+fn scope_allowlist_origins(scope: &Scope) -> Vec<String> {
+    let mut origins = Vec::new();
+    for raw in scope
+        .connect_allowlist
+        .iter()
+        .chain(scope.osint_allowlist.iter())
+    {
+        if let Ok(parsed) = genesis::connect::parse_http_url(raw)
+            && !origins.contains(&parsed.origin)
+        {
+            origins.push(parsed.origin);
+        }
+    }
+    origins
+}
+
+fn reconstruct_prior_pacing_with_terms(
+    audit_path: &Path,
+    terms: &[String],
+    candidate_origins: &[String],
+) -> Result<PriorPacingCounts, AuditError> {
     let events = read_audit_all(audit_path)?;
     let start = events
         .iter()
@@ -600,25 +629,109 @@ fn reconstruct_prior_pacing(audit_path: &Path) -> Result<PriorPacingCounts, Audi
         })
         .unwrap_or(0);
     let mut prior = PriorPacingCounts::default();
+    let mut pending_redacted: Option<String> = None;
     for ev in &events[start..] {
-        if ev.kind == AuditKind::Decision
-            && let Some((origin, false)) = parse_pacing_audit_line(&ev.detail)
-        {
-            prior.total = prior.total.saturating_add(1);
-            let count = prior.per_origin.entry(origin).or_insert(0);
-            *count = count.saturating_add(1);
-        } else if ev.kind == AuditKind::Effect
-            && let Some((origin, status)) = parse_connect_effect_origin_status(&ev.detail)
-        {
-            if status == 429 || (500..600).contains(&status) {
-                let count = prior.consecutive_backoffs.entry(origin).or_insert(0);
-                *count = count.saturating_add(1);
-            } else if status > 0 {
-                prior.consecutive_backoffs.remove(&origin);
+        match ev.kind {
+            AuditKind::Decision => {
+                if let Some((origin, false)) = parse_pacing_audit_line(&ev.detail) {
+                    if let Some(prev) = pending_redacted.take() {
+                        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+                    }
+                    prior.total = prior.total.saturating_add(1);
+                    if origin.contains("[REDACTED:target]")
+                        || genesis::connect::parse_http_url(&origin).is_err()
+                    {
+                        pending_redacted = Some(origin);
+                    } else {
+                        let count = prior.per_origin.entry(origin).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
+                }
             }
+            AuditKind::Effect => {
+                handle_effect_for_prior_pacing(
+                    &ev.detail,
+                    &mut prior,
+                    &mut pending_redacted,
+                    terms,
+                    candidate_origins,
+                );
+            }
+            AuditKind::Proposal | AuditKind::Refusal | AuditKind::Error => {
+                if let Some(prev) = pending_redacted.take() {
+                    attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+                }
+            }
+            AuditKind::Action | AuditKind::Report => {}
         }
     }
+    if let Some(prev) = pending_redacted.take() {
+        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+    }
     Ok(prior)
+}
+
+fn handle_effect_for_prior_pacing(
+    detail: &str,
+    prior: &mut PriorPacingCounts,
+    pending_redacted: &mut Option<String>,
+    terms: &[String],
+    candidate_origins: &[String],
+) {
+    if let Some((origin, status)) = parse_connect_effect_origin_status(detail) {
+        if let Some(redacted) = pending_redacted.take() {
+            if redact_with_terms(terms, &origin).text == redacted {
+                let count = prior.per_origin.entry(origin.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            } else {
+                attribute_redacted_pacing(prior, &redacted, terms, candidate_origins);
+            }
+        }
+        if status == 429 || (500..600).contains(&status) {
+            let count = prior.consecutive_backoffs.entry(origin).or_insert(0);
+            *count = count.saturating_add(1);
+        } else if status > 0 {
+            prior.consecutive_backoffs.remove(&origin);
+        }
+    } else if let Some(err_origin) = parse_connect_error_origin(detail)
+        && let Some(redacted) = pending_redacted.take()
+    {
+        if redact_with_terms(terms, &err_origin).text == redacted {
+            let count = prior.per_origin.entry(err_origin).or_insert(0);
+            *count = count.saturating_add(1);
+        } else {
+            attribute_redacted_pacing(prior, &redacted, terms, candidate_origins);
+        }
+    }
+}
+
+fn attribute_redacted_pacing(
+    prior: &mut PriorPacingCounts,
+    redacted_origin: &str,
+    terms: &[String],
+    candidate_origins: &[String],
+) {
+    let mut matched = false;
+    for cand in candidate_origins {
+        if redact_with_terms(terms, cand).text == redacted_origin {
+            let count = prior.per_origin.entry(cand.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            matched = true;
+        }
+    }
+    if !matched {
+        let count = prior
+            .per_origin
+            .entry(redacted_origin.to_string())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+}
+
+fn parse_connect_error_origin(detail: &str) -> Option<String> {
+    let rest = detail.strip_prefix("connect_error: ")?;
+    let raw = rest.split_whitespace().next()?.trim_end_matches(':');
+    genesis::connect::parse_http_url(raw).ok().map(|u| u.origin)
 }
 
 fn parse_connect_effect_origin_status(detail: &str) -> Option<(String, u16)> {
@@ -731,7 +844,7 @@ mod tests {
         ];
         std::fs::write(&audit_path, audit_lines.join("\n") + "\n").unwrap();
 
-        let prior = reconstruct_prior_pacing(&audit_path).unwrap();
+        let prior = reconstruct_prior_pacing_with_terms(&audit_path, &[], &[]).unwrap();
         assert_eq!(prior.total, 2);
         assert_eq!(prior.per_origin.get("http://a.invalid:80"), Some(&1));
         assert_eq!(prior.per_origin.get("http://b.invalid:80"), Some(&1));
@@ -740,6 +853,35 @@ mod tests {
             Some(&1)
         );
         assert_eq!(prior.consecutive_backoffs.get("http://b.invalid:80"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconstruct_prior_pacing_recovers_target_redacted_origin_from_effect_and_allowlist() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-reconstruct-redacted-pacing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("audit.jsonl");
+
+        let audit_lines = [
+            r#"{"seq":1,"ts_unix":20,"kind":"decision","detail":"run started target=[REDACTED:target]","run":{"target":"[REDACTED:target]","max_steps":5,"goal":"g","provider":"p","model":"m"}}"#,
+            // Redacted pacing admission paired with an Effect carrying the canonical origin.
+            r#"{"seq":2,"ts_unix":21,"kind":"decision","detail":"pacing origin=http://[REDACTED:target]:18080 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/5 origin_budget=1/2 dry_run=false [redacted x1]"}"#,
+            r#"{"seq":3,"ts_unix":21,"kind":"effect","detail":"connect origin=http://localhost:18080 status=200 dry_run=false truncated=false headers= body=ok"}"#,
+            // Trailing redacted pacing admission with no Effect yet (must fall back to allowlist match).
+            r#"{"seq":4,"ts_unix":22,"kind":"decision","detail":"pacing origin=http://[REDACTED:target]:18080 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/5 origin_budget=2/2 dry_run=false [redacted x1]"}"#,
+        ];
+        std::fs::write(&audit_path, audit_lines.join("\n") + "\n").unwrap();
+
+        let terms = vec!["localhost".to_string()];
+        let candidates = vec!["http://localhost:18080".to_string()];
+        let prior = reconstruct_prior_pacing_with_terms(&audit_path, &terms, &candidates).unwrap();
+        assert_eq!(prior.total, 2);
+        assert_eq!(prior.per_origin.get("http://localhost:18080"), Some(&2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

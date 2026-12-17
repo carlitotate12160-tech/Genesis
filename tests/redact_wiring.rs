@@ -571,13 +571,13 @@ fn cli_run_negative_control_scrubs_target_label_from_non_evidence_audit_events()
         .env("GENESIS_LLM_API_KEY", dummy_key)
         .output()
         .unwrap();
-    server.join().unwrap();
     assert!(
         out.status.success(),
         "genesis run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    server.join().unwrap();
 
     let events = read_audit_all(&run_dir.join("audit.jsonl")).unwrap();
     assert!(events.len() >= 4, "events={events:?}");
@@ -610,6 +610,65 @@ fn cli_run_negative_control_scrubs_target_label_from_non_evidence_audit_events()
         }
     }
     assert_eq!(seen, (true, true, true, true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_connect_enforces_per_origin_budget_after_target_redacted_pacing_line() {
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-cli-redacted-pacing-budget-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Target label `localhost` overlaps the allowlisted origin `http://localhost:18080`,
+    // and per-origin budget is 1 while total budget is 5.
+    let scope_json = r#"{"mode":"lab","targets":["localhost"],"transport":{"kind":"direct"},"command_policy":"non_destructive","connect_allowlist":["http://localhost:18080"],"pacing":{"max_requests":5,"max_requests_per_origin":1,"min_delay_ms":1,"max_delay_ms":2,"pareto_alpha":1.5,"burst_size":2,"burst_cooldown_multiplier":1.0,"backoff_factor":2.0,"seed":1},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}"#;
+    std::fs::write(dir.join("scope.json"), scope_json).unwrap();
+
+    // Simulate `genesis run` having logged a target-redacted pacing admission
+    // (even without a paired Effect) in the active run segment.
+    let mut audit =
+        AuditLog::open_with_terms(&dir.join("audit.jsonl"), &["localhost".to_string()]).unwrap();
+    audit
+        .append_run_started(&genesis::audit::RunInfo {
+            target: "localhost".into(),
+            max_steps: 5,
+            goal: "check http://localhost:18080".into(),
+            provider: "custom".into(),
+            model: "mock".into(),
+            scenario: None,
+            scope_sha256: None,
+        })
+        .unwrap();
+    audit
+        .append(
+            AuditKind::Decision,
+            "pacing origin=http://localhost:18080 class=connect actual_delay_ms=1 enforced_delay_ms=1 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/5 origin_budget=1/1 dry_run=false",
+        )
+        .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "connect",
+            dir.to_str().unwrap(),
+            "http://localhost:18080/health",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected origin budget exhaustion refusal, got stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("origin") && stderr.contains("budget"),
+        "expected per-origin budget refusal in stderr: {stderr}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

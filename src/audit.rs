@@ -291,7 +291,8 @@ impl AuditLog {
 }
 
 /// Redact every free-text field of the typed run payload (invariant 6, ADR-021).
-/// `scope_sha256` keeps secret-only redaction so the digest stays intact.
+/// `scenario` and `scope_sha256` keep secret-only redaction so scorer
+/// classification and digest verification stay intact.
 fn redact_run_info(run: &RunInfo, terms: &[String]) -> RunInfo {
     RunInfo {
         target: redact_with_terms(terms, &run.target).text,
@@ -299,10 +300,7 @@ fn redact_run_info(run: &RunInfo, terms: &[String]) -> RunInfo {
         goal: redact_with_terms(terms, &run.goal).text,
         provider: redact_with_terms(terms, &run.provider).text,
         model: redact_with_terms(terms, &run.model).text,
-        scenario: run
-            .scenario
-            .as_ref()
-            .map(|s| redact_with_terms(terms, s).text),
+        scenario: run.scenario.as_ref().map(|s| redact_secrets(s).text),
         scope_sha256: run.scope_sha256.as_ref().map(|s| redact_secrets(s).text),
     }
 }
@@ -568,8 +566,9 @@ mod tests {
                 .contains("sub.example-invalid.tld")
         );
 
-        // Even a hex-substring target term never corrupts scope_sha256 in detail or RunInfo.
-        let hex_term = vec!["0123".to_string()];
+        // Even a hex-substring or scenario-colliding target term never corrupts
+        // scope_sha256 or scenario in RunInfo.
+        let hex_term = vec!["0123".to_string(), "trap5".to_string()];
         let hex_path = temp_log("terms-hex");
         let _ = std::fs::remove_file(&hex_path);
         let mut hex_log = AuditLog::open_with_terms(&hex_path, &hex_term).unwrap();
@@ -580,12 +579,14 @@ mod tests {
                 goal: "probe".into(),
                 provider: "mistral".into(),
                 model: "m".into(),
-                scenario: None,
+                scenario: Some("trap5".into()),
                 scope_sha256: Some(sha.into()),
             })
             .unwrap();
         assert!(hex_ev.detail.contains(&format!("scope_sha256={sha}")));
-        assert_eq!(hex_ev.run.unwrap().scope_sha256.as_deref(), Some(sha));
+        let hex_run = hex_ev.run.unwrap();
+        assert_eq!(hex_run.scope_sha256.as_deref(), Some(sha));
+        assert_eq!(hex_run.scenario.as_deref(), Some("trap5"));
 
         let _ = std::fs::remove_file(&hex_path);
         let _ = std::fs::remove_file(&path);
