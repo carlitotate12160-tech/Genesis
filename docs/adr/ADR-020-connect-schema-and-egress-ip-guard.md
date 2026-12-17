@@ -1,6 +1,6 @@
 # ADR-020: Connect Timeout Schema, Canonical Scope Hash, and Egress IP Guard (S17)
 
-- Status: PROPOSED (2026-12-17; implemented in S17)
+- Status: ACCEPTED (2026-12-17; PR #55 S17 merged as d052e10, CI green)
 - Date: 2026-12-17
 - Engages ADR-002 (one tool, one bounded measurable effect), ADR-006 / ADR-010 / ADR-013 (bounded direct connect & TLS), ADR-011 / ADR-018 (anti-laundering & no live peer IPs or query values persisted), and invariants 2, 3, and 6.
 
