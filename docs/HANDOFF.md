@@ -6,9 +6,10 @@ history**, and update it in the same docs PR/commit as the state change it recor
 
 Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
-## 1. Current state (2026-12-17)
+## 1. Current state (2026-12-18)
 
-- **main HEAD**: `6e8fb2cddfa440015301e18647777965bdc665f5` (squash of PR #57).
+- **main HEAD**: `6e8fb2cddfa440015301e18647777965bdc665f5` (squash of PR #57; verified
+  against `origin/main` on 2026-12-18).
 - **Last merged slice**: S22 â PR #57 `feat/s22-scorer-redaction-pairing`. Scorer pairs
   pacing `Decision`/`Effect` on redact-normalized origins; `classify_exec_net_binary`
   fails closed on redacted tokens; one-shot CLI invocations open the audit with
@@ -16,46 +17,53 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   its own `docs(adr):` commit inside #57.
 - **ADR status**: ADR-000 through ADR-021 are all ACCEPTED. New ADR drafts start at
   ADR-022.
-- **Open PRs**: none.
-- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc`, `genesis-dmz`,
+- **Open PRs**: #58 â this documentation PR (owner reviews/merges; see queue item 1).
+  Not blocking R6, which branches from main `6e8fb2c`.
+- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
-  2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.
+   2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.
 - **Gate script**: [scripts/refgate.ps1](../scripts/refgate.ps1) (vendored 2026-12-17;
   byte-identical to the previously gitignored workstation-local
   `target/gate/refgate.ps1`, SHA-256
-  `58F4F3BF9CDC00F50615D93C159A46575823125FDEC3C5FEBA29FA513015E9E9`
-. Run from the
+  `58F4F3BF9CDC00F50615D93C159A46575823125FDEC3C5FEBA29FA513015E9E9`). Run from the
   repo root: `powershell -NoProfile -File scripts/refgate.ps1`. It gates code health
   only (fmt, fmt --check, clippy `-D warnings`, test, doctest, lab-up + lab-gated test,
   release build); re-scoring and API-diff checks are per-slice, defined in the brief.
 
-## 2. Next slice queue (order per roadmap v3.2)
+## 2. Next slice queue (order; updated 2026-12-18)
 
-1. **R6 â audit reader-side grammar unification (MODE: REFACTOR)**, preparation for F1
-   typed audit. Brief approved Rev 4:
-   [docs/briefs/r6-brief-rev4-approved.md](briefs/r6-brief-rev4-approved.md). Frozen:
-   BASE = `6e8fb2cddfa440015301e18647777965bdc665f5` (current main HEAD â verify it has
-   not moved before handoff); public API delta = exactly four named `#[doc(hidden)]`
-   entrypoints; behavior-preserving, no format change. Next action: hand the brief to
-   the implementation environment (Code tab) after syncing the worktree to
-   `origin/main`.
-2. **F1 â typed audit** (after R6): typed timeout event, `scope.json` schema version,
-   hash-chain foundation, per ADR-016/roadmap.
-3. **E1 â realistic offline lab + minimal detection harness** (roadmap v3.2 track 2):
-   cumulative per-campaign auth/HTTP/DNS log counters so heat/circuit-breaker
-   thresholds in E2-E3 are calibrated with real numbers.
-4. **Queued small fixes** (batch into the next scorer/audit-touching PR per the Â§9
-   batching rule; never standalone PRs):
-   - Trailing-dot token trim in `extract_tokens` (S20 residual).
-   - Argv-preserving audit Action serialization for `exec_net` accuracy (S20 residual).
-   - Replayable timeout-599 backoff record for one-shot CLI runs (S17 residual,
-     touches `src/main.rs`).
-5. **Conditional / later** (roadmap v3.2 and 2026-12-16 design history): S18
-   `auth_env_ref` only if two separate W3 evidence triggers prove the CT pair
-   insufficient; `tcp_probe`/`tcp_exchange`; S19 origin/DNS binding (own ADR + lab DNS
-   fixture per R6 sequencing); bounded initial access. E3 live only after E4 passes
-   (ADR-022).
+1. **Owner reviews/merges docs PR #58** (this PR). Not blocking R6, which branches from
+   main `6e8fb2c`.
+2. **R6 execution â audit reader-side grammar unification (MODE: REFACTOR)**. Brief
+   Rev 4 approved:
+   [docs/briefs/r6-brief-rev4-approved.md](briefs/r6-brief-rev4-approved.md); GO prompt
+   ready. Code tab implements on branch `refactor/audit-reader-parser-unification` from
+   `6e8fb2c`, runs gates + adversarial pass, pushes PR vs main; Work reviews, owner
+   merges. **Status note (2026-12-18): implementation has STARTED and was handed over
+   mid-slice between implementers** â the branch exists at `6e8fb2c` with uncommitted
+   modifications in the 6 allowed files (`src/effect.rs`, `src/honesty.rs`,
+   `src/main.rs`, `src/pacing.rs`, `src/score.rs`, `src/score/recon.rs`), no commit
+   yet, tests untouched, characterization evidence not yet captured. The next
+   implementer audits the existing diff and continues in place; never two implementers
+   in the same checkout.
+3. **url.rs leaf slice (after R6)**: break the `scope -> http -> exec -> scope` cycle by
+   moving `parse_http_url` + `HttpUrl` into a new leaf `url.rs`; `scope.rs` re-exports;
+   brief via template v3 (Â§2b-ii).
+4. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit** (breaks the
+   score<->honesty cycle), then a small slice removing the 3 orphan pub fns;
+   `reasoner.rs`/`scope.rs` placement note "monitor" only, no split.
+5. **Then roadmap v3.2**: E1 detection harness, then F1 typed audit (R6 is the
+   preparatory milestone).
+
+Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
+batching rule, never standalone PRs): trailing-dot token trim in `extract_tokens` (S20
+residual); argv-preserving audit Action serialization for `exec_net` accuracy (S20
+residual); replayable timeout-599 backoff record for one-shot CLI runs (S17 residual,
+touches `src/main.rs`). Conditional/later per roadmap v3.2 and 2026-12-16 design
+history: S18 `auth_env_ref` only if two separate W3 evidence triggers prove the CT pair
+insufficient; `tcp_probe`/`tcp_exchange`; S19 origin/DNS binding (own ADR + lab DNS
+fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
 
 ## 3. Open owner decisions
 
@@ -69,7 +77,7 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   (announced requires a post-window defender/owner log review agreement; blind reports
   must not claim "undetected").
 - **E4 pre-registered thresholds**: seed count, heat units, circuit-breaker /
-  stuck-detector thresholds minimum completion rate maximum false-claim bound,
+  stuck-detector thresholds, minimum completion rate, maximum false-claim bound,
   cost/latency bounds must be locked in writing before E4 runs.
 
 ## 4. Workflow rules (binding; see also AGENTS.md and ADR-023)
@@ -79,7 +87,7 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   the Code tab (IDE) implements exactly one approved brief, runs the gate scripts,
   pushes the branch, opens the PR, then STOPs. The Code tab never merges and never
   polls CodeRabbit. The owner merges.
-- **One owner go per slice*, upfront, via the approved brief (allowed files, new
+- **One owner go per slice**, upfront, via the approved brief (allowed files, new
   deps, new scope fields). No per-step approvals inside a slice; genuine STOP codes
   only (brief Â§6).
 - **New scope fields or new dependencies**: owner go + new ADR before any code.
@@ -115,8 +123,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 6. S22 â scorer Decision/Effect pairing under ADR-021 redaction, fail-closed
    `exec_net`, CLI audit term-redaction (PR #57 â `6e8fb2c`, ADR-021 ACCEPTED).
 7. 2026-12-17: project context (handoff, roadmap v3.2, approved briefs, ADR drafts,
-  gate script) moved from private notes into this repo as the single source of truth;
-  ADR-022/ADR-023 added as PROPOSED drafts.
+   gate script) moved from private notes into this repo as the single source of truth;
+   ADR-022/ADR-023 added as PROPOSED drafts.
+8. 2026-12-18: queue updated on the PR #58 branch â owner merge of #58 first, then R6
+   execution (started, handed over mid-slice between implementers: branch at `6e8fb2c`
+   with uncommitted changes in the 6 allowed files, no commit yet), then url.rs leaf,
+   scoreâaudit moves + orphan removal, then E1/F1 per roadmap v3.2.
 
 ## 6. Known limitations (accepted, non-blocking)
 
