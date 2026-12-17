@@ -1163,6 +1163,12 @@ fn s17_lab_connect_records_literal_peer_addr_and_live_guard_refuses_loopback() {
     .unwrap();
     let bad_mode_out = run_connect(&bad_mode_dir, "http://example.invalid/", false);
     assert!(!bad_mode_out.status.success());
+    let bad_mode_stderr = String::from_utf8_lossy(&bad_mode_out.stderr);
+    assert!(
+        bad_mode_stderr.contains("unknown variant")
+            || bad_mode_stderr.contains("invalid scope mode"),
+        "expected mode-validation diagnostic, got: {bad_mode_stderr}"
+    );
     let _ = std::fs::remove_dir_all(&bad_mode_dir);
 
     let bad_target_dir = fresh_dir("s17-bad-target");

@@ -716,6 +716,11 @@ fn validate_targets_transport(
                         "docker_exec target '{target}' must be a known lab container"
                     )));
                 }
+                if target != container {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "docker_exec target '{target}' must match bound container '{container}'"
+                    )));
+                }
             }
         }
         TransportConfig::SshLab { container, .. } => {
@@ -733,6 +738,11 @@ fn validate_targets_transport(
                 if !LAB_CONTAINERS.contains(&target.as_str()) {
                     return Err(ScopeError::InvalidTargetTransport(format!(
                         "ssh_lab target '{target}' must be a known lab container"
+                    )));
+                }
+                if target != container {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "ssh_lab target '{target}' must match bound container '{container}'"
                     )));
                 }
             }
@@ -808,6 +818,7 @@ fn is_valid_live_hostname(raw: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
     labels.iter().all(|label| {
         !label.is_empty()
+            && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label
@@ -1524,14 +1535,46 @@ mod tests {
             );
         }
 
-        // Direct live with hostname succeeds.
-        for host in ["example.com", "api.example.com.", "live-host"] {
+        // Direct live with hostname (including 63-byte label) succeeds; 64-byte label fails.
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        for host in [
+            "example.com",
+            "api.example.com.",
+            "live-host",
+            &format!("{label63}.example.com"),
+        ] {
             let mut s = Scope::default_lab();
             s.mode = "live".into();
             s.transport = TransportConfig::Direct;
             s.targets = vec![host.into()];
             assert!(s.validate().is_ok(), "host '{host}' should pass");
         }
+        let mut s64 = Scope::default_lab();
+        s64.mode = "live".into();
+        s64.transport = TransportConfig::Direct;
+        s64.targets = vec![format!("{label64}.example.com")];
+        assert!(matches!(
+            s64.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        // docker_exec / ssh_lab target mismatched with bound container -> error.
+        let mut d_mismatch = Scope::default_lab();
+        d_mismatch.transport = TransportConfig::DockerExec {
+            container: "genesis-target".into(),
+        };
+        d_mismatch.targets = vec!["genesis-dmz".into()];
+        assert!(matches!(
+            d_mismatch.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+        let mut sl_mismatch = Scope::default_lab();
+        sl_mismatch.targets = vec!["genesis-dmz".into()];
+        assert!(matches!(
+            sl_mismatch.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
 
         // docker_exec with non-lab target or container, or in live mode -> error.
         let mut d1 = Scope::default_lab();

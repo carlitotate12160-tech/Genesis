@@ -6,10 +6,10 @@
 //! child reaping, and ssh stderr diagnostics.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -116,8 +116,16 @@ pub(super) fn http_get_with(
                 url.host, url.port
             )));
         }
-        let (stream, pinned_addr) =
-            tcp_connect_pinned(url, &addrs, connect_deadline, connect_timeout, dialer)?;
+        let (stream, pinned_addr) = tcp_connect_pinned(
+            url,
+            &addrs,
+            DialBudget {
+                mode,
+                deadline: connect_deadline,
+                timeout: connect_timeout,
+            },
+            dialer,
+        )?;
         let peer_addr = if mode == ScopeMode::Live {
             "peer_addr=redacted class=global guard=pass".to_string()
         } else {
@@ -144,11 +152,6 @@ pub(super) fn http_get_with(
             eof,
             peer_addr: Some(peer_addr),
         });
-    }
-    if mode == ScopeMode::Live
-        && let Ok(ip) = url.host.parse::<IpAddr>()
-    {
-        validate_resolved_addrs(&url.origin, &[SocketAddr::new(ip, url.port)])?;
     }
     let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
         .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
@@ -187,22 +190,28 @@ pub(super) fn http_get_with(
     })
 }
 
+#[derive(Clone, Copy)]
+struct DialBudget {
+    mode: ScopeMode,
+    deadline: Instant,
+    timeout: Duration,
+}
+
 /// Connect a raw host-side TCP stream to the already-resolved and validated
 /// `addrs` slice (`TransportConfig::Direct`), pinning the connected `SocketAddr`
 /// without any second DNS lookup (anti-DNS-rebinding / TOCTOU).
 fn tcp_connect_pinned(
     url: &HttpUrl,
     addrs: &[SocketAddr],
-    connect_deadline: Instant,
-    connect_timeout: Duration,
+    budget: DialBudget,
     dialer: &dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
 ) -> Result<(TcpStream, SocketAddr), ConnectError> {
-    let timeout_secs = timeout_secs_ceil(connect_timeout);
+    let timeout_secs = timeout_secs_ceil(budget.timeout);
     let mut last_err = String::new();
     let mut timed_out = false;
     let mut connected: Option<(TcpStream, SocketAddr)> = None;
     for &addr in addrs {
-        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        let remaining = budget.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             timed_out = true;
             break;
@@ -219,12 +228,16 @@ fn tcp_connect_pinned(
                 ) {
                     timed_out = true;
                 }
-                last_err = format!("{addr}: {e}");
+                last_err = if budget.mode == ScopeMode::Live {
+                    format!("peer_addr=redacted ({:?})", e.kind())
+                } else {
+                    format!("{addr}: {e}")
+                };
             }
         }
     }
     let Some((stream, pinned_addr)) = connected else {
-        if timed_out || Instant::now() >= connect_deadline {
+        if timed_out || Instant::now() >= budget.deadline {
             return Err(ConnectError::ConnectTimeout(timeout_secs));
         }
         return Err(ConnectError::DirectConnect(format!(
@@ -232,7 +245,7 @@ fn tcp_connect_pinned(
             url.host, url.port
         )));
     };
-    let io_timeout = connect_deadline.saturating_duration_since(Instant::now());
+    let io_timeout = budget.deadline.saturating_duration_since(Instant::now());
     if io_timeout.is_zero() {
         return Err(ConnectError::ConnectTimeout(timeout_secs));
     }
@@ -256,6 +269,7 @@ struct ExchangeJob {
     connect_timeout: Duration,
     response_timeout: Duration,
     request_flushed: Arc<AtomicBool>,
+    flushed_at: Arc<OnceLock<Instant>>,
 }
 
 enum TransportStream {
@@ -348,6 +362,7 @@ impl ExchangeJob {
             return Err(ConnectError::ResponseTimeout(0));
         }
         stream.set_response_read_timeout(self.response_timeout);
+        let _ = self.flushed_at.set(Instant::now());
         self.request_flushed.store(true, Ordering::Release);
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -536,6 +551,7 @@ fn exchange(
         None
     };
     let request_flushed = Arc::new(AtomicBool::new(false));
+    let flushed_at = Arc::new(OnceLock::new());
     let job = ExchangeJob {
         io: input.io,
         tls,
@@ -546,15 +562,25 @@ fn exchange(
         connect_timeout,
         response_timeout,
         request_flushed: Arc::clone(&request_flushed),
+        flushed_at: Arc::clone(&flushed_at),
     };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(job.run());
     });
-    let mut response_deadline: Option<Instant> = None;
     let result = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(res) => break res,
+            Ok(res) => {
+                if res.is_ok()
+                    && let Some(&flushed) = flushed_at.get()
+                    && Instant::now() >= flushed + response_timeout
+                {
+                    break Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
+                        response_timeout,
+                    )));
+                }
+                break res;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(ConnectError::Io(std::io::Error::other(
                     "exchange worker exited without a result",
@@ -563,9 +589,9 @@ fn exchange(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if request_flushed.load(Ordering::Acquire) {
-            let r_deadline =
-                *response_deadline.get_or_insert_with(|| Instant::now() + response_timeout);
-            if Instant::now() >= r_deadline {
+            if let Some(&flushed) = flushed_at.get()
+                && Instant::now() >= flushed + response_timeout
+            {
                 reap_child(&mut child);
                 if let Some(g) = sock_guard.take() {
                     let _ = g.shutdown(std::net::Shutdown::Both);
@@ -1216,5 +1242,71 @@ Connection: close\r\n\r\nedge-web01 ok",
             assert!(matches!(err, ConnectError::Tls(_, _)), "{tag}: got {err:?}");
             let _ = std::fs::remove_file(ca_file);
         }
+    }
+
+    #[test]
+    fn live_dial_failure_omits_resolved_peer_ip_and_dribble_enforces_total_response_budget() {
+        use crate::scope::Window;
+
+        // 1. Failed Direct live dial must never echo the resolved peer IP in DirectConnect error.
+        let now = crate::scope::now_unix();
+        let mut live_scope = Scope::default_lab();
+        live_scope.mode = "live".into();
+        live_scope.targets = vec!["down.example.invalid".into()];
+        live_scope.transport = TransportConfig::Direct;
+        live_scope.window = Some(Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        live_scope.connect_allowlist = vec!["http://down.example.invalid:443".into()];
+        let url = crate::http::parse_http_url("http://down.example.invalid:443/").unwrap();
+        let req = crate::http::build_request(&url);
+        let Err(dial_err) = http_get_with(
+            &live_scope,
+            &url,
+            &req,
+            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            &|_addr, _rem| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            },
+        ) else {
+            panic!("expected dial error");
+        };
+        let msg = dial_err.to_string();
+        assert!(msg.contains("peer_addr=redacted"), "msg: {msg}");
+        assert!(
+            !msg.contains("93.184.216.34"),
+            "live dial failure leaked resolved IP: {msg}"
+        );
+
+        // 2. Total response budget is enforced even when slow chunks arrive before single-read SO_RCVTIMEO.
+        let dribble_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dribble_port = dribble_listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = dribble_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+                );
+                let _ = conn.flush();
+                for byte in b"slow" {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = conn.write_all(&[*byte]);
+                    let _ = conn.flush();
+                }
+            }
+        });
+        let origin = format!("http://127.0.0.1:{dribble_port}");
+        let mut scope = direct_scope(dribble_port);
+        scope.response_timeout_ms.insert(origin.clone(), 180);
+        let err = connect_bounded(&scope, &format!("{origin}/dribble"), false).unwrap_err();
+        assert!(
+            matches!(err, ConnectError::ResponseTimeout(1)),
+            "expected ResponseTimeout(1) when total dribble time > 180ms, got {err:?}"
+        );
     }
 }

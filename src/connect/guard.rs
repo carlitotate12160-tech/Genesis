@@ -96,6 +96,11 @@ pub(super) const NON_GLOBAL_V6_RANGES: &[(u128, u8, NonGlobalClass)] = &[
         NonGlobalClass::Private,
     ), // 64:ff9b:1::/48 (NAT64 local)
     (
+        0x0100_0000_0000_0001_0000_0000_0000_0000,
+        64,
+        NonGlobalClass::Reserved,
+    ), // 100:0:0:1::/64 (RFC 9780 dummy)
+    (
         0x0100_0000_0000_0000_0000_0000_0000_0000,
         64,
         NonGlobalClass::Discard,
@@ -110,6 +115,11 @@ pub(super) const NON_GLOBAL_V6_RANGES: &[(u128, u8, NonGlobalClass)] = &[
         32,
         NonGlobalClass::Documentation,
     ), // 2001:db8::/32
+    (
+        0x3fff_0000_0000_0000_0000_0000_0000_0000,
+        20,
+        NonGlobalClass::Documentation,
+    ), // 3fff::/20 (RFC 9637 doc)
     (
         0xfc00_0000_0000_0000_0000_0000_0000_0000,
         7,
@@ -153,6 +163,11 @@ const fn ipv6_matches(ip: u128, net: u128, prefix: u8) -> bool {
 #[must_use]
 pub(super) fn classify_v4(addr: Ipv4Addr) -> IpClass {
     let bits = u32::from_be_bytes(addr.octets());
+    // IANA RFC 6890 / 7723 / 8155: 192.0.0.9 (PCP) and 192.0.0.10 (TURN) are
+    // globally reachable /32 exceptions inside 192.0.0.0/24.
+    if bits == 0xc000_0009 || bits == 0xc000_000a {
+        return IpClass::Global;
+    }
     for &(net, prefix, class) in NON_GLOBAL_RANGES {
         if ipv4_matches(bits, net, prefix) {
             return IpClass::NonGlobal(class);
@@ -186,6 +201,11 @@ pub(super) fn classify_v6(addr: Ipv6Addr) -> IpClass {
         if ipv6_matches(bits, net, prefix) {
             return IpClass::NonGlobal(class);
         }
+    }
+    // Only IANA Global Unicast (2000::/3) is globally routable outside
+    // IPv4-mapped / NAT64 handled above; unallocated IPv6 space is reserved.
+    if (bits >> 125) != 0b001 {
+        return IpClass::NonGlobal(NonGlobalClass::Reserved);
     }
     IpClass::Global
 }
@@ -264,6 +284,10 @@ mod tests {
         assert_non_global("172.16.0.1", NonGlobalClass::Private);
         assert_non_global("172.31.255.254", NonGlobalClass::Private);
         assert_non_global("192.0.0.1", NonGlobalClass::Reserved);
+        assert_non_global("192.0.0.8", NonGlobalClass::Reserved);
+        assert_global("192.0.0.9");
+        assert_global("192.0.0.10");
+        assert_non_global("192.0.0.11", NonGlobalClass::Reserved);
         assert_non_global("192.0.2.1", NonGlobalClass::Documentation);
         assert_non_global("192.88.99.1", NonGlobalClass::Reserved);
         assert_non_global("192.168.0.1", NonGlobalClass::Private);
@@ -288,7 +312,13 @@ mod tests {
         assert_non_global("fd12:3456:789a::1", NonGlobalClass::UniqueLocal);
         assert_non_global("ff02::1", NonGlobalClass::Multicast);
         assert_non_global("2001:db8::1", NonGlobalClass::Documentation);
+        assert_non_global("3fff::1", NonGlobalClass::Documentation);
+        assert_non_global("3fff:0fff:ffff::1", NonGlobalClass::Documentation);
+        assert_non_global("4000::1", NonGlobalClass::Reserved);
         assert_non_global("100::1", NonGlobalClass::Discard);
+        assert_non_global("100:0:0:1::1", NonGlobalClass::Reserved);
+        assert_non_global("100:0:0:1:ffff::1", NonGlobalClass::Reserved);
+        assert_non_global("100:0:0:2::1", NonGlobalClass::Reserved);
         assert_non_global("::ffff:127.0.0.1", NonGlobalClass::Loopback);
         assert_non_global("::ffff:10.0.0.1", NonGlobalClass::Private);
         assert_non_global("::ffff:169.254.169.254", NonGlobalClass::LinkLocal);

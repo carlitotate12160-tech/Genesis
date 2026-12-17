@@ -41,5 +41,6 @@ W2 live runs and the post-S16 egress audit surfaced five schema and egress-contr
 ## Consequences
 
 - `Direct` live connections and redirects are deterministically protected against SSRF/LAN/IMDS/DNS-rebinding without constraining LLM reasoning or leaking live peer IPs into logs or state.
-- `connect_timeout_ms` and per-origin `response_timeout_ms` are configurable per run with full backward compatibility for existing `scope.json` and `audit.jsonl` files.
+- **Compatibility & scope migration**: Timeout fields (`connect_timeout_ms`, `response_timeout_ms`) default cleanly for older `scope.json` files, and older `audit.jsonl` logs omit `scope_sha256` / `peer_addr` without breaking scoring. However, `Scope::load` / `Scope::validate` now reject previously unvalidated scopes with unknown `mode` values (outside `"lab"`/`"live"`), IP-literal targets on `Direct` live scopes, or `docker_exec`/`ssh_lab` scopes using `mode: "live"`, non-lab containers, or targets mismatched with the bound container.
+- Plain `http://` over `ssh -W` continues to use the response budget per ADR-018 because the local child pipe buffers the write without a remote channel-open signal (`connect_timeout_ms` covers TCP dial and TLS handshake).
 - Every `genesis run` segment binds to its deterministic scope configuration via `RunInfo::scope_sha256`.
