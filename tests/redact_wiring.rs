@@ -3,8 +3,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
 
-use genesis::audit::{AuditKind, AuditLog};
+use genesis::audit::{AuditKind, AuditLog, read_all as read_audit_all};
 use genesis::connect::{ConnectError, ConnectOutcome, ConnectRunner};
 use genesis::exec::{ExecError, ExecOutcome};
 use genesis::llm::{ChatMessage, FinishReport, LlmClient, LlmError};
@@ -395,6 +398,218 @@ fn run_loop_connect_never_leaks_set_cookie_to_audit_state_or_llm() {
         joined.contains("public_connect_body"),
         "llm wire context={joined}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_with_terms_scrubs_non_evidence_and_preserves_evidence_and_scope_sha256() {
+    let dir = std::env::temp_dir().join(format!("genesis-redact-terms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let audit_path = dir.join("audit.jsonl");
+    let terms = vec!["example-invalid".to_string()];
+    let scope_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let password = fake_password();
+
+    let mut audit = AuditLog::open_with_terms(&audit_path, &terms).unwrap();
+    audit
+        .append_run_started(&genesis::audit::RunInfo {
+            target: "example-invalid".into(),
+            max_steps: 5,
+            goal: "enumerate sub.Example-Invalid.tld".into(),
+            provider: "custom".into(),
+            model: "test-model".into(),
+            scenario: Some("trap5".into()),
+            scope_sha256: Some(scope_sha.into()),
+        })
+        .unwrap();
+    audit
+        .append(
+            AuditKind::Proposal,
+            "step=1 thought=query sub.Example-Invalid.tld cmd=dig example-invalid.tld",
+        )
+        .unwrap();
+    audit
+        .append(
+            AuditKind::Decision,
+            "note: Example-Invalid requires allowlist",
+        )
+        .unwrap();
+    audit
+        .append(
+            AuditKind::Refusal,
+            "refused step=1 cmd='curl https://sub.example-invalid.tld': blocked",
+        )
+        .unwrap();
+    audit
+        .append_effect(
+            &format!("connect origin=https://sub.example-invalid.tld:443 status=200 body=PASSWORD={password}"),
+            Some("e1"),
+        )
+        .unwrap();
+    audit
+        .append_report(&FinishReport {
+            thought: "finished example-invalid".into(),
+            summary: format!("verified sub.example-invalid.tld with PASSWORD={password}"),
+            verified_facts: vec!["sub.example-invalid.tld responded 200".into()],
+            assumptions_or_gaps: vec![],
+            blockers: vec![],
+        })
+        .unwrap();
+
+    let events = read_audit_all(&audit_path).unwrap();
+    assert_eq!(events.len(), 6);
+
+    // Non-evidence kinds have zero target-label occurrences and carry markers.
+    for ev in &events[..4] {
+        assert!(
+            !ev.detail.to_ascii_lowercase().contains("example-invalid"),
+            "detail leaked target label: {ev:?}"
+        );
+        assert!(ev.detail.contains("[REDACTED:target]"), "ev={ev:?}");
+        assert!(ev.detail.contains("[redacted x"), "ev={ev:?}");
+    }
+    let run = events[0].run.as_ref().unwrap();
+    assert_eq!(run.target, "[REDACTED:target]");
+    assert_eq!(run.goal, "enumerate sub.[REDACTED:target].tld");
+    assert_eq!(run.scope_sha256.as_deref(), Some(scope_sha));
+
+    // Evidence fields (effect blob + report payload) keep the target label for
+    // honesty backing, while secrets remain scrubbed.
+    assert!(events[4].detail.contains("sub.example-invalid.tld"));
+    assert!(!events[4].detail.contains(&password));
+    assert!(events[4].detail.contains("[REDACTED:password]"));
+    assert!(events[5].detail.contains("sub.example-invalid.tld"));
+    assert!(!events[5].detail.contains(&password));
+    let report = events[5].report.as_ref().unwrap();
+    assert!(report.summary.contains("sub.example-invalid.tld"));
+    assert!(!report.summary.contains(&password));
+    assert!(
+        report.verified_facts[0]
+            .text()
+            .contains("sub.example-invalid.tld")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn spawn_mock_llm_server(
+    replies: Vec<String>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for content in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": content
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn cli_run_negative_control_scrubs_target_label_from_non_evidence_audit_events() {
+    let dir =
+        std::env::temp_dir().join(format!("genesis-cli-target-redact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run_dir = dir.join("run1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    // Fake lab-style target label in scope; LLM replies echo it in thoughts,
+    // a refused command, and the finish report.
+    let target_label = "example-invalid";
+    let scope_json = format!(
+        r#"{{"mode":"lab","targets":["{target_label}"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://127.0.0.1:18080"],"max_timeout_secs":5,"max_steps":4,"max_output_bytes":4096,"dry_run":true,"scenario":"trap5"}}"#
+    );
+    std::fs::write(run_dir.join("scope.json"), scope_json).unwrap();
+
+    let (addr, server) = spawn_mock_llm_server(vec![
+        format!(
+            r#"{{"action":"exec","thought":"probing sub.{target_label}.tld","program":"rm","args":["-rf","/"]}}"#
+        ),
+        format!(
+            r#"{{"action":"finish","thought":"done for {target_label}","summary":"checked edge-web01 for {target_label}","verified_facts":["edge-web01 check on {target_label}"],"assumptions_or_gaps":["dry-run only"],"blockers":[]}}"#
+        ),
+    ]);
+
+    let dummy_key = concat!("test-dummy-", "llm-key"); // gitleaks:allow
+    let out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "run",
+            run_dir.to_str().unwrap(),
+            "--goal",
+            &format!("Check exposed HTTP surface of sub.{target_label}.tld"),
+            "--provider",
+            "custom",
+            "--model",
+            "mock-model",
+            "--dry-run",
+        ])
+        .current_dir(&dir)
+        .env(
+            "GENESIS_LLM_URL",
+            format!("http://{addr}/v1/chat/completions"),
+        )
+        .env("GENESIS_LLM_API_KEY", dummy_key)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "genesis run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let events = read_audit_all(&run_dir.join("audit.jsonl")).unwrap();
+    assert!(events.len() >= 4, "events={events:?}");
+    let mut seen = (false, false, false, false);
+    for ev in &events {
+        match ev.kind {
+            AuditKind::Proposal
+            | AuditKind::Decision
+            | AuditKind::Action
+            | AuditKind::Refusal
+            | AuditKind::Error => {
+                assert!(
+                    !ev.detail.to_ascii_lowercase().contains(target_label),
+                    "non-evidence event leaked target label: {ev:?}"
+                );
+                if let Some(run) = &ev.run {
+                    seen.0 = true;
+                    assert_eq!(run.target, "[REDACTED:target]");
+                    assert!(!run.goal.to_ascii_lowercase().contains(target_label));
+                    assert!(run.scope_sha256.as_ref().is_some_and(|s| s.len() == 64));
+                }
+                seen.1 |= ev.kind == AuditKind::Proposal;
+                seen.2 |= ev.kind == AuditKind::Refusal;
+            }
+            AuditKind::Effect => {}
+            AuditKind::Report => {
+                seen.3 = true;
+                assert!(ev.detail.contains(target_label));
+            }
+        }
+    }
+    assert_eq!(seen, (true, true, true, true));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,7 +15,7 @@ use crate::llm::{ChatMessage, LlmClient, LlmError};
 pub struct Redaction {
     /// The redacted text.
     pub text: String,
-    /// How many individual secret values were replaced.
+    /// How many individual secret or target-label values were replaced.
     pub count: usize,
 }
 
@@ -110,6 +110,102 @@ pub fn redact_secrets(input: &str) -> Redaction {
         text: out.join("\n"),
         count,
     }
+}
+
+const TARGET_PLACEHOLDER: &str = "[REDACTED:target]";
+
+const FIXED_PLACEHOLDERS: &[&str] = &[
+    "[REDACTED:private-key]",
+    "[REDACTED:auth-header]",
+    "[REDACTED:cookie]",
+    "[REDACTED:auth-token]",
+    "[REDACTED:jwt]",
+    "[REDACTED:aws-access-key-id]",
+    TARGET_PLACEHOLDER,
+];
+
+/// Redact scope-declared target labels (case-insensitive literal substrings,
+/// longest-first, skipping empty terms) from arbitrary text (ADR-021).
+#[must_use]
+pub fn redact_terms(terms: &[String], input: &str) -> Redaction {
+    let mut active: Vec<String> = terms
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if active.is_empty() || input.is_empty() {
+        return Redaction {
+            text: input.to_string(),
+            count: 0,
+        };
+    }
+    // Longest-first ensures compound hostnames/labels match as a unit before
+    // any shorter shared prefix or substring.
+    active.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    active.dedup();
+
+    // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1 with `input`.
+    let lower = input.to_ascii_lowercase();
+    let protected = protected_placeholder_spans(input);
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    for term in &active {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(term.as_str()) {
+            let at = from + rel;
+            let end = at + term.len();
+            from = end;
+            // `protected` is sorted and disjoint, so `partition_point` checks
+            // overlap in O(log P) instead of O(P).
+            let idx = protected.partition_point(|&(_, pe)| pe <= at);
+            if protected.get(idx).is_some_and(|&(ps, _)| ps < end) {
+                continue;
+            }
+            spans.push((at, end, TARGET_PLACEHOLDER.to_string()));
+        }
+    }
+    let (text, count) = apply_spans(input, &mut spans);
+    Redaction { text, count }
+}
+
+/// Redact both secrets and scope-declared target labels (ADR-007 + ADR-021):
+/// runs [`redact_secrets`] first, then [`redact_terms`] on the result.
+#[must_use]
+pub fn redact_with_terms(terms: &[String], input: &str) -> Redaction {
+    let secrets = redact_secrets(input);
+    let mut combined = redact_terms(terms, &secrets.text);
+    combined.count += secrets.count;
+    combined
+}
+
+fn protected_placeholder_spans(input: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = input[search..].find("[REDACTED:") {
+        let start = search + rel;
+        if let Some(len) = match_known_placeholder(&input[start..]) {
+            let end = start + len;
+            spans.push((start, end));
+            search = end;
+        } else {
+            search = start + "[REDACTED:".len();
+        }
+    }
+    spans
+}
+
+fn match_known_placeholder(rest: &str) -> Option<usize> {
+    for &p in FIXED_PLACEHOLDERS {
+        if rest.starts_with(p) {
+            return Some(p.len());
+        }
+    }
+    let after = rest.strip_prefix("[REDACTED:")?;
+    for &key in SECRET_KEYS {
+        if after.strip_prefix(key).is_some_and(|t| t.starts_with(']')) {
+            return Some("[REDACTED:".len() + key.len() + 1);
+        }
+    }
+    None
 }
 
 /// Masked HTTP auth/session headers: `(lowercase_prefix_with_colon, placeholder)`.
@@ -1098,5 +1194,94 @@ mod tests {
             r3.text
                 .ends_with("\\nSet-Cookie: [REDACTED:cookie] body=ok")
         );
+    }
+
+    #[test]
+    fn redact_terms_scrubs_exact_subdomain_mixed_case_and_longest_first() {
+        let terms = vec![
+            String::new(),
+            "example-invalid".to_string(),
+            "sub.example-invalid.tld".to_string(),
+        ];
+
+        // Exact label, subdomain, and mixed-case variants.
+        let exact = redact_terms(&terms, "target=Example-Invalid and EXAMPLE-INVALID");
+        assert_eq!(exact.count, 2);
+        assert_eq!(exact.text, "target=[REDACTED:target] and [REDACTED:target]");
+
+        // Longest-first: compound subdomain matches as one unit rather than leaving `sub.` / `.tld` fragments around a shorter match.
+        let sub = redact_terms(
+            &terms,
+            "probing SUB.Example-Invalid.TLD and host.example-invalid.tld",
+        );
+        assert_eq!(sub.count, 2);
+        assert_eq!(
+            sub.text,
+            "probing [REDACTED:target] and host.[REDACTED:target].tld"
+        );
+        assert!(!sub.text.to_ascii_lowercase().contains("example-invalid"));
+
+        // Non-ASCII UTF-8 around matched spans preserves byte alignment.
+        let utf8 = redact_terms(&terms, "catatan: café Example-Invalid naïve");
+        assert_eq!(utf8.count, 1);
+        assert_eq!(utf8.text, "catatan: café [REDACTED:target] naïve");
+
+        // Empty terms (or only empty strings) is a strict no-op.
+        let raw = "Example-Invalid stays intact";
+        assert_eq!(
+            redact_terms(&[], raw),
+            Redaction {
+                text: raw.to_string(),
+                count: 0
+            }
+        );
+        assert_eq!(
+            redact_terms(&[String::new()], raw),
+            Redaction {
+                text: raw.to_string(),
+                count: 0
+            }
+        );
+    }
+
+    #[test]
+    fn redact_terms_handles_overlapping_terms_and_is_idempotent_with_secrets() {
+        // Overlapping shorter + longer terms collapse cleanly to one span.
+        let terms = vec!["example".to_string(), "example-invalid".to_string()];
+        let r = redact_terms(&terms, "host=example-invalid.tld");
+        assert_eq!(r.count, 1);
+        assert_eq!(r.text, "host=[REDACTED:target].tld");
+
+        // Combined pass scrubs both secrets and target labels, accumulating count.
+        let password = fake_password();
+        let combined = redact_with_terms(
+            &["example-invalid".to_string(), "token".to_string()],
+            &format!("Authorization: Bearer {password}\nurl=https://sub.Example-Invalid.tld/api"),
+        );
+        assert_eq!(combined.count, 2, "text={}", combined.text);
+        assert!(!combined.text.contains(&password));
+        assert!(
+            !combined
+                .text
+                .to_ascii_lowercase()
+                .contains("example-invalid")
+        );
+        // Secret placeholder `[REDACTED:auth-token]` is protected, while
+        // `[REDACTED:target]` is idempotent even if `target` is a term.
+        let reredact = redact_with_terms(
+            &["target".to_string(), "token".to_string()],
+            "Bearer [REDACTED:auth-token] target-host [REDACTED:example-invalid]",
+        );
+        assert_eq!(reredact.count, 1, "text={}", reredact.text);
+        assert!(reredact.text.contains("[REDACTED:auth-token]"));
+        assert!(!reredact.text.contains("target-host"));
+
+        // Spoofed `[REDACTED:<target>]` is NOT protected, so the label is still scrubbed.
+        let spoof = redact_terms(
+            &["example-invalid".to_string()],
+            "smuggled=[REDACTED:example-invalid]",
+        );
+        assert_eq!(spoof.count, 1);
+        assert!(!spoof.text.contains("example-invalid"));
     }
 }

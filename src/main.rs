@@ -309,7 +309,7 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
     }
 
     let mut state = State::open(&opts.dir.join("state.jsonl"))?;
-    let mut audit = AuditLog::open(&opts.dir.join("audit.jsonl"))?;
+    let mut audit = AuditLog::open_with_terms(&opts.dir.join("audit.jsonl"), &scope.targets)?;
 
     if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
         audit.append(AuditKind::Refusal, &format!("refused run start: {e}"))?;
