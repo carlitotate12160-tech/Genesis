@@ -90,6 +90,7 @@ fn dry_run_query_transparency_and_source_path_anti_laundering() {
             provider: "fake".into(),
             model: "test".into(),
             scenario: Some("trap6".into()),
+            scope_sha256: None,
         })
         .unwrap();
     drop(pre_log);

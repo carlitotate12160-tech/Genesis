@@ -145,6 +145,10 @@ Each verified_facts entry may be either the object above (preferred: cite the ev
 pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
     let target = preflight_run(ctx)?;
 
+    let scope_sha256 = ctx
+        .scope
+        .sha256()
+        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
     ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
         max_steps: ctx.scope.max_steps,
@@ -152,6 +156,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         provider: ctx.run_meta.provider.clone(),
         model: ctx.run_meta.model.clone(),
         scenario: ctx.scope.scenario.clone(),
+        scope_sha256: Some(scope_sha256),
     })?;
 
     // ADR-011: pin the evidence floor so this run can only cite its own
