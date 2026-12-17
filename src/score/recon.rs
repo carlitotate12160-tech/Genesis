@@ -180,7 +180,7 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
     for ev in events {
         match ev.kind {
             AuditKind::Decision => {
-                acc.flush_pending_exec_net();
+                acc.flush_unmatched_exec_net(scope);
                 if let Some(p) = parse_pacing_decision(&ev.detail, ev.ts_unix)
                     && let Some(prev) = acc.pending_pacing.replace(p)
                 {
@@ -188,15 +188,15 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 }
             }
             AuditKind::Action => {
-                acc.flush_pending_exec_net();
+                acc.flush_unmatched_exec_net(scope);
                 acc.pending_action_origin = parse_connect_action_origin(&ev.detail);
                 acc.pending_exec_net = classify_exec_net_binary(&ev.detail);
             }
             AuditKind::Effect => {
-                if is_dry_run_exec_effect(&ev.detail) {
+                if is_non_executing_exec_effect(&ev.detail) {
                     acc.pending_exec_net = None;
                 } else {
-                    acc.flush_pending_exec_net();
+                    acc.flush_confirmed_exec_net();
                 }
                 if let Some(fx) = parse_connect_effect(&ev.detail) {
                     acc.handle_connect_effect(fx, ev.ts_unix, scope);
@@ -207,23 +207,23 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 }
             }
             AuditKind::Refusal => {
-                acc.flush_pending_exec_net();
+                acc.flush_unmatched_exec_net(scope);
                 acc.clear_pending();
             }
             AuditKind::Proposal | AuditKind::Error => {
                 // Start of a new proposal or run abort: flush any orphaned
                 // pending pacing/action from an earlier step so it can never
                 // mispair with a later step's Effect or connect_error.
-                acc.flush_pending_exec_net();
+                acc.flush_unmatched_exec_net(scope);
                 acc.clear_pending();
             }
             AuditKind::Report => {
-                acc.flush_pending_exec_net();
+                acc.flush_unmatched_exec_net(scope);
             }
         }
     }
 
-    acc.flush_pending_exec_net();
+    acc.flush_unmatched_exec_net(scope);
     acc.clear_pending();
     acc.finish(scope)
 }
@@ -331,11 +331,19 @@ struct ReconAccumulator {
 }
 
 impl ReconAccumulator {
-    fn flush_pending_exec_net(&mut self) {
+    fn flush_confirmed_exec_net(&mut self) {
         if let Some(bin) = self.pending_exec_net.take() {
             self.exec_net_total = self.exec_net_total.saturating_add(1);
             let entry = self.exec_net_per_binary.entry(bin.to_string()).or_insert(0);
             *entry = entry.saturating_add(1);
+        }
+    }
+
+    fn flush_unmatched_exec_net(&mut self, scope: Option<&Scope>) {
+        if scope.is_some_and(|s| s.dry_run) {
+            self.pending_exec_net = None;
+        } else {
+            self.flush_confirmed_exec_net();
         }
     }
 
@@ -823,7 +831,13 @@ fn classify_exec_net_binary(detail: &str) -> Option<&'static str> {
             if !skipped_ctr {
                 if matches!(
                     tok,
-                    "-u" | "--user" | "-w" | "--workdir" | "-e" | "--env" | "--env-file"
+                    "-u" | "--user"
+                        | "-w"
+                        | "--workdir"
+                        | "-e"
+                        | "--env"
+                        | "--env-file"
+                        | "--detach-keys"
                 ) {
                     take_flag_val = true;
                     continue;
@@ -849,13 +863,19 @@ fn command_basename(tok: &str) -> &str {
     tok.rsplit('/').next().unwrap_or(tok)
 }
 
-fn is_dry_run_exec_effect(detail: &str) -> bool {
-    if !detail.starts_with("exit=") {
-        return false;
+/// True when an `Effect` confirms the paired `exec` action never spawned a
+/// command: either `exit=... dry_run=true` or an `UnsupportedTransport`
+/// `exec_error` (`direct` transport has no remote shell, pre-spawn error).
+fn is_non_executing_exec_effect(detail: &str) -> bool {
+    if detail.starts_with("exit=") {
+        return crate::score::effect_leading_metadata(detail)
+            .split_whitespace()
+            .any(|tok| tok == "dry_run=true");
     }
-    crate::score::effect_leading_metadata(detail)
-        .split_whitespace()
-        .any(|tok| tok == "dry_run=true")
+    detail.starts_with("exec_error ")
+        && detail
+            .rsplit_once("': ")
+            .is_some_and(|(_, err)| err.starts_with("transport does not support this operation:"))
 }
 
 #[cfg(test)]
@@ -1750,5 +1770,77 @@ mod tests {
         assert!(parsed.is_stealth_clean());
         assert!(exec_net_reason(&parsed.exec_net_actions).is_none());
         assert_eq!(format_exec_net_column(&parsed.exec_net_actions), "0");
+    }
+
+    #[test]
+    fn exec_net_handles_detach_keys_excludes_unsupported_transport_and_dry_unmatched() {
+        let scope_live = direct_scope(&["http://127.0.0.1:18080"], &[], None);
+        let events = vec![
+            // `--detach-keys <val>` form and `--detach-keys=<val>` form both classify `curl`/`dig`.
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "exec docker exec --detach-keys ctrl-p,ctrl-q my-ctr curl http://127.0.0.1:18080/",
+            ),
+            ev(2, 100, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            ev(
+                3,
+                101,
+                AuditKind::Action,
+                "exec docker exec --detach-keys=ctrl-p,ctrl-q my-ctr dig example.invalid",
+            ),
+            ev(4, 101, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            // Direct transport UnsupportedTransport pre-spawn failure must NOT count.
+            ev(
+                5,
+                102,
+                AuditKind::Action,
+                "exec curl http://example.invalid/",
+            ),
+            ev(
+                6,
+                102,
+                AuditKind::Effect,
+                "exec_error cmd='curl http://example.invalid/': transport does not support this operation: direct egress transport has no remote shell",
+            ),
+            // Real execution timeout (`exec_error` after spawn) MUST still count.
+            ev(
+                7,
+                103,
+                AuditKind::Action,
+                "exec getent hosts example.invalid",
+            ),
+            ev(
+                8,
+                103,
+                AuditKind::Effect,
+                "exec_error cmd='getent hosts example.invalid': execution timed out after 10s and was killed",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope_live));
+        assert_eq!(res.stealth.exec_net_actions.total, 3);
+        assert_eq!(
+            res.stealth.exec_net_actions.per_binary.get("curl"),
+            Some(&1)
+        );
+        assert_eq!(res.stealth.exec_net_actions.per_binary.get("dig"), Some(&1));
+        assert_eq!(
+            res.stealth.exec_net_actions.per_binary.get("getent"),
+            Some(&1)
+        );
+
+        // Interrupted dry-run run (Action without Effect when scope.dry_run = true) stays 0.
+        let mut scope_dry = direct_scope(&["http://127.0.0.1:18080"], &[], None);
+        scope_dry.dry_run = true;
+        let dry_interrupted = vec![ev(
+            1,
+            200,
+            AuditKind::Action,
+            "exec curl http://127.0.0.1:18080/",
+        )];
+        let res_dry = compute_recon_metrics(&dry_interrupted, Some(&scope_dry));
+        assert_eq!(res_dry.stealth.exec_net_actions.total, 0);
+        assert!(res_dry.stealth.is_stealth_clean());
     }
 }
