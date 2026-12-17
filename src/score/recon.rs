@@ -5,7 +5,7 @@
 //! zero network I/O, zero filesystem I/O, zero external dependencies.
 //!
 //! Output structs and column formatters carry only technique IDs, counts,
-//! limits, and boolean flags — never URLs, origins, paths, or secrets
+//! limits, and boolean flags â€” never URLs, origins, paths, or secrets
 //! (invariant 6).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{AuditEvent, AuditKind};
 use crate::http::parse_http_url;
 use crate::pacing::{OriginClass, parse_pacing_audit_line};
+use crate::redact::redact_terms;
 use crate::scope::Scope;
 
 /// Static host-side ATT&CK mapping keyed by `OriginClass` (ADR-015).
@@ -53,6 +54,10 @@ const NETWORK_EXEC_BINARIES: &[&str] = &[
     "resolvectl",
     "avahi-resolve",
 ];
+
+/// Sentinel binary name for `exec` actions whose program-position token was
+/// term-redacted by ADR-021 redaction (ADR-019 fail-closed counting).
+const REDACTED_EXEC_PROGRAM: &str = "<redacted-program>";
 
 /// Host-side count of executed network-capable `exec` actions in one run
 /// segment (ADR-019: classification for scoring only, NOT a blocklist).
@@ -105,7 +110,7 @@ impl BudgetStatus {
 /// Host-side stealth and OPSEC pacing compliance metrics for one run segment
 /// (ADR-015, measuring ADR-014 enforcement).
 ///
-/// Carries counts, limits, and boolean flags only — never URLs, origins,
+/// Carries counts, limits, and boolean flags only â€” never URLs, origins,
 /// paths, or secrets (invariant 6).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StealthMetrics {
@@ -367,7 +372,9 @@ impl ReconAccumulator {
         let paired_pacing = match self.pending_pacing.take() {
             Some(p)
                 if fx.dry_run.is_none_or(|d| d == p.dry_run)
-                    && candidate_origin.is_none_or(|o| o == p.origin) =>
+                    && candidate_origin.is_none_or(|o| {
+                        pairing_origin(o, scope) == pairing_origin(&p.origin, scope)
+                    }) =>
             {
                 Some(p)
             }
@@ -423,7 +430,12 @@ impl ReconAccumulator {
         // redirect destination; `had_redirect` lets us pair the destination's
         // pending pacing record once instead of double-counting hop 0.
         let paired_pacing = match self.pending_pacing.take() {
-            Some(p) if had_redirect || action_origin.as_deref().is_none_or(|o| o == p.origin) => {
+            Some(p)
+                if had_redirect
+                    || action_origin.as_deref().is_none_or(|o| {
+                        pairing_origin(o, scope) == pairing_origin(&p.origin, scope)
+                    }) =>
+            {
                 Some(p)
             }
             Some(p) => {
@@ -683,6 +695,17 @@ fn parse_connect_action_origin(detail: &str) -> Option<String> {
     parse_http_url(url).ok().map(|u| u.origin)
 }
 
+/// Normalize an origin for pacing-`Decision` <-> connect-`Effect` pairing.
+/// `Decision`/`Action` lines are written with target labels term-redacted
+/// (ADR-021) while `Effect` lines keep the real origin, so both sides are
+/// compared in redacted form; without a scope the origin passes through.
+fn pairing_origin(origin: &str, scope: Option<&Scope>) -> String {
+    match scope {
+        Some(s) => redact_terms(&s.targets, origin).text,
+        None => origin.to_string(),
+    }
+}
+
 fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
     let rest = detail.strip_prefix("connect ")?;
     if rest.starts_with("headers=") || rest.starts_with("body=") {
@@ -855,6 +878,12 @@ fn classify_exec_net_binary(detail: &str) -> Option<&'static str> {
     } else {
         first
     };
+    // ADR-021: if the program-position token was term-redacted (a target label
+    // colliding with the binary name), fail closed and count it as a redacted
+    // network exec instead of letting it slip past the ADR-019 contract.
+    if bin.contains("[REDACTED:") {
+        return Some(REDACTED_EXEC_PROGRAM);
+    }
     let base = command_basename(bin);
     NETWORK_EXEC_BINARIES.iter().copied().find(|&b| b == base)
 }
@@ -1842,5 +1871,118 @@ mod tests {
         let res_dry = compute_recon_metrics(&dry_interrupted, Some(&scope_dry));
         assert_eq!(res_dry.stealth.exec_net_actions.total, 0);
         assert!(res_dry.stealth.is_stealth_clean());
+    }
+
+    #[test]
+    fn pacing_decision_pairs_with_effect_when_origin_term_redacted() {
+        // ADR-021: `Decision` pacing lines are term-redacted while `Effect`
+        // lines keep the real origin; pairing must normalize both sides or the
+        // request is double-counted (flush_pacing + Effect Live) and split
+        // across two per-origin buckets.
+        let real = "https://example-invalid.tld:443";
+        let mut scope = direct_scope(&[real], &[], Some(test_pacing(8, 8, 3)));
+        scope.targets = vec!["example-invalid".to_string()];
+        let redacted = redact_terms(&scope.targets, real).text;
+        assert_ne!(redacted, real);
+
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                &format!(
+                    "pacing origin={redacted} class=connect actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false"
+                ),
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Effect,
+                &format!(
+                    "connect origin={real} status=200 dry_run=false truncated=false headers= body=ok"
+                ),
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.stealth.live_requests, 1);
+        assert_eq!(res.stealth.distinct_origins, 1);
+        assert_eq!(res.stealth.max_per_origin_requests, 1);
+        assert!(!res.stealth.budget.over_origin);
+    }
+
+    #[test]
+    fn connect_error_pairs_with_redacted_pacing_origin() {
+        let real = "https://example-invalid.tld:443";
+        let mut scope = direct_scope(&[real], &[], Some(test_pacing(8, 8, 3)));
+        scope.targets = vec!["example-invalid".to_string()];
+        let redacted = redact_terms(&scope.targets, real).text;
+
+        // A failed (non-dry-run) connect after a redacted pacing Decision must
+        // pair once, not flush the pacing record AND count a live request.
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                &format!(
+                    "pacing origin={redacted} class=connect actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false"
+                ),
+            ),
+            ev(
+                2,
+                101,
+                AuditKind::Effect,
+                "connect_error: origin=https://example-invalid.tld:443 error=connection refused",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.stealth.live_requests, 1);
+        assert_eq!(res.stealth.distinct_origins, 1);
+    }
+
+    #[test]
+    fn exec_net_counts_redacted_program_token_fail_closed() {
+        // ADR-021 redaction can replace the program-position token when a
+        // target label collides with a binary name; ADR-019 requires the
+        // exec-egress count to fail closed instead of skipping the action.
+        assert_eq!(
+            classify_exec_net_binary("exec [REDACTED:target] https://example.invalid/"),
+            Some(REDACTED_EXEC_PROGRAM)
+        );
+        assert_eq!(
+            classify_exec_net_binary("docker exec my-ctr [REDACTED:target] -v"),
+            Some(REDACTED_EXEC_PROGRAM)
+        );
+        // Non-redacted classification is unchanged.
+        assert_eq!(
+            classify_exec_net_binary("exec curl http://example.invalid/"),
+            Some("curl")
+        );
+        assert_eq!(classify_exec_net_binary("exec cat /etc/hosts"), None);
+
+        // Full path: redacted program token surfaces in exec_net_actions.
+        let scope = direct_scope(&["http://127.0.0.1:18080"], &[], None);
+        let events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Action,
+                "exec [REDACTED:target] https://example.invalid/",
+            ),
+            ev(2, 100, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        assert_eq!(res.stealth.exec_net_actions.total, 1);
+        assert_eq!(
+            res.stealth
+                .exec_net_actions
+                .per_binary
+                .get(REDACTED_EXEC_PROGRAM),
+            Some(&1)
+        );
+        assert_eq!(
+            format_exec_net_column(&res.stealth.exec_net_actions),
+            "1(<redacted-program>=1)"
+        );
     }
 }

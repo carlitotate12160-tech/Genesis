@@ -92,7 +92,7 @@ fn init_run_dir(dir: &Path, dry_run: bool) -> anyhow::Result<Scope> {
     let mut scope = Scope::default_lab();
     scope.dry_run = dry_run;
     scope.save(&dir.join("scope.json"))?;
-    let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
     let _state = State::open(&dir.join("state.jsonl"))?;
     audit.append(
         AuditKind::Decision,
@@ -110,7 +110,12 @@ fn cmd_observe(args: &[String]) -> anyhow::Result<ExitCode> {
         .get(1)
         .ok_or_else(|| anyhow::anyhow!("missing content"))?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
-    let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    // ADR-021: term-redact target labels in one-shot CLI audit lines when the
+    // run dir carries a scope; fall back to plain open for bare directories.
+    let mut audit = match Scope::load(&dir.join("scope.json")) {
+        Ok(s) => AuditLog::open_with_terms(&dir.join("audit.jsonl"), &s.targets)?,
+        Err(_) => AuditLog::open(&dir.join("audit.jsonl"))?,
+    };
     let entry = state.add(Provenance::Observed, content)?;
     audit.append(
         AuditKind::Action,
@@ -143,7 +148,7 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
     }
 
     if let Err(e) = scope.check_command(program, &cmd_args) {
-        let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+        let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
         audit.append(
             AuditKind::Refusal,
             &format!("refused command {program}: {e}"),
@@ -152,7 +157,7 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
     }
 
     if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
-        let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+        let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
         audit.append(
             AuditKind::Refusal,
             &format!("refused command {program}: {e}"),
@@ -176,7 +181,7 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
     let outcome = match executor.run(program, &cmd_args, effective_dry_run) {
         Ok(o) => o,
         Err(e) => {
-            let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+            let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
             audit.append(
                 AuditKind::Refusal,
                 &format!("refused command {program}: {e}"),
@@ -186,7 +191,7 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
     };
 
     let mut state = State::open(&dir.join("state.jsonl"))?;
-    let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
     // Invariant 6: redact raw output BEFORE embedding it, so summary prefixes
     // (out=, stdout=) cannot move auth headers or key=value pairs away from the
     // line starts the redactor matches on. The final pass stays as defense in
@@ -449,7 +454,7 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
     } else {
         None
     };
-    let mut audit = AuditLog::open(&dir.join("audit.jsonl"))?;
+    let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
     let mut state = State::open(&dir.join("state.jsonl"))?;
     if let Err(e) = scope.check_window(genesis::scope::now_unix()) {
         audit.append(AuditKind::Refusal, &format!("refused connect_bounded: {e}"))?;
