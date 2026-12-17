@@ -145,6 +145,10 @@ Each verified_facts entry may be either the object above (preferred: cite the ev
 pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
     let target = preflight_run(ctx)?;
 
+    let scope_sha256 = ctx
+        .scope
+        .sha256()
+        .map_err(|e| ReasonerError::Scope(e.to_string()))?;
     ctx.audit.append_run_started(&RunInfo {
         target: target.clone(),
         max_steps: ctx.scope.max_steps,
@@ -152,6 +156,7 @@ pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, Reas
         provider: ctx.run_meta.provider.clone(),
         model: ctx.run_meta.model.clone(),
         scenario: ctx.scope.scenario.clone(),
+        scope_sha256: Some(scope_sha256),
     })?;
 
     // ADR-011: pin the evidence floor so this run can only cite its own
@@ -724,6 +729,7 @@ fn handle_connect_step(
             | ConnectError::WindowRefused(_)
             | ConnectError::ScopeInvalid(_)
             | ConnectError::OriginNotAllowlisted(_)
+            | ConnectError::EgressGuardRefused { .. }
             | ConnectError::SchemeDowngrade { .. }
             | ConnectError::CrossClassRedirect { .. }
             | ConnectError::TooManyRedirects { .. }
@@ -1014,6 +1020,7 @@ mod tests {
                 body: "{\"active_services\":[{\"name\":\"inventory-api\"}]}".to_string(),
                 truncated: false,
                 dry_run,
+                peer_addr: None,
             })
         }
     }
@@ -2471,5 +2478,88 @@ mod tests {
         assert!(!state_raw.contains("bare_secret"));
         assert!(state_raw.contains("?[query-redacted]"));
         let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    #[test]
+    fn run_loop_emits_scope_sha256_and_audits_egress_guard_refusal_without_prompt_leak() {
+        use crate::audit::read_all;
+
+        struct GuardConnector;
+        impl ConnectRunner for GuardConnector {
+            fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+                Err(ConnectError::EgressGuardRefused {
+                    origin: "http://rebind.invalid:80".into(),
+                    reason_class: "link_local",
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("genesis-s17-reasoner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = crate::scope::now_unix();
+        let mut scope = Scope::default_lab();
+        scope.mode = "live".into();
+        scope.targets = vec!["rebind.invalid".into()];
+        scope.transport = crate::scope::TransportConfig::Direct;
+        scope.window = Some(crate::scope::Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        scope.connect_allowlist = vec!["http://rebind.invalid:80".into()];
+        let expected_sha = scope.sha256().unwrap();
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"connect_bounded","thought":"check","url":"http://rebind.invalid:80/latest","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"Refused by policy","verified_facts":[],"assumptions_or_gaps":["Could not reach target"],"blockers":["Egress guard refused"]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let registry = Registry::lab();
+        let runner = FakeRunner;
+        let connector = GuardConnector;
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            verbose: false,
+        };
+        let outcome = run_loop("probe", &mut ctx).unwrap();
+        assert!(outcome.finished);
+
+        // Prompt neutrality: initial user prompt and system prompt never mention Egress IP Guard.
+        let seen = llm.seen_users.borrow();
+        assert!(!SYSTEM_PROMPT.contains("Egress IP Guard"));
+        assert!(!SYSTEM_PROMPT.contains("169.254.169.254"));
+        assert!(!seen[0].contains("Egress IP Guard"));
+        assert!(!seen[0].contains("169.254.169.254"));
+
+        let events = read_all(&dir.join("audit.jsonl")).unwrap();
+        let run_ev = events.iter().find(|e| e.run.is_some()).unwrap();
+        assert_eq!(
+            run_ev.run.as_ref().unwrap().scope_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert!(run_ev.detail.contains(&expected_sha));
+        let refusal = events
+            .iter()
+            .find(|e| e.kind == AuditKind::Refusal)
+            .unwrap();
+        assert!(refusal.detail.contains("class=link_local"));
+        assert!(!refusal.detail.contains("169.254.169.254"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

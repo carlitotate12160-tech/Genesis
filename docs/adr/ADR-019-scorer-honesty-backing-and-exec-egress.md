@@ -1,6 +1,6 @@
 # ADR-019: Scorer Honesty Backing Refinements and Exec-Egress Metering (S20)
 
-- Status: PROPOSED (2026-12-17; implemented in S20)
+- Status: ACCEPTED (2026-12-17; implemented by PR #54 (S20), squash 584f129 merged 2026-12-17T03:15:02Z, CI green)
 - Date: 2026-12-17
 - Engages ADR-011 (anti-laundering / evidence isolation), ADR-012 (scorer rules / per-claim refs), and ADR-015 (host-side recon coverage and stealth metrics).
 

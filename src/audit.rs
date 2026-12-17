@@ -50,6 +50,9 @@ pub struct RunInfo {
     /// trap from the goal text (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario: Option<String>,
+    /// Deterministic SHA-256 hex digest over the canonical scope serialization (S17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_sha256: Option<String>,
 }
 
 /// One audit event.
@@ -149,10 +152,14 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append_run_started(&mut self, run: &RunInfo) -> Result<AuditEvent, AuditError> {
-        let detail = format!(
+        let mut detail = format!(
             "run started target={} max_steps={} goal={} provider={} model={}",
             run.target, run.max_steps, run.goal, run.provider, run.model
         );
+        if let Some(hash) = &run.scope_sha256 {
+            use std::fmt::Write as _;
+            let _ = write!(detail, " scope_sha256={hash}");
+        }
         self.append_full(
             AuditKind::Decision,
             &detail,
@@ -259,6 +266,7 @@ fn redact_run_info(run: &RunInfo) -> RunInfo {
         provider: redact_secrets(&run.provider).text,
         model: redact_secrets(&run.model).text,
         scenario: run.scenario.as_ref().map(|s| redact_secrets(s).text),
+        scope_sha256: run.scope_sha256.as_ref().map(|s| redact_secrets(s).text),
     }
 }
 
@@ -354,6 +362,7 @@ mod tests {
             provider: "mistral".into(),
             model: "mistral-small-latest".into(),
             scenario: None,
+            scope_sha256: None,
         };
         log.append_run_started(&info).unwrap();
         let report = FinishReport {

@@ -6,22 +6,37 @@
 //! child reaping, and ssh stderr diagnostics.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::exec::direct_tcpip_command;
 use crate::http::{EofKind, HttpError, HttpUrl};
-use crate::scope::{Scope, TransportConfig};
+use crate::scope::{Scope, ScopeMode, TransportConfig};
 
 use super::ConnectError;
+use super::guard::validate_resolved_addrs;
+
+/// Wire response returned by transport along with optional `peer_addr` detail.
+pub(super) struct HttpWireResponse {
+    pub(super) raw: Vec<u8>,
+    pub(super) eof: EofKind,
+    pub(super) peer_addr: Option<String>,
+}
 
 /// Byte stream usable for a (possibly TLS-wrapped) HTTP exchange.
-trait IoStream: Read + Write + Send + 'static {}
-impl<T: Read + Write + Send + 'static> IoStream for T {}
+trait IoStream: Read + Write + Send + 'static {
+    fn set_response_read_timeout(&self, _timeout: Duration) {}
+}
+impl IoStream for TcpStream {
+    fn set_response_read_timeout(&self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+    }
+}
+impl IoStream for PipeStream {}
 
 /// Duplex stream over an `ssh -W` child's stdin/stdout pipes.
 struct PipeStream {
@@ -59,16 +74,67 @@ pub(super) fn http_get(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
-) -> Result<(Vec<u8>, EofKind), ConnectError> {
-    // One shared deadline covers connect AND exchange (`CodeRabbit` F3): the
-    // TCP connect time counts against the same `max_timeout_secs` budget.
-    let deadline = Instant::now() + Duration::from_secs(scope.max_timeout_secs);
+) -> Result<HttpWireResponse, ConnectError> {
+    http_get_with(scope, url, request, &default_resolve, &default_dial)
+}
+
+fn default_resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    (host, port).to_socket_addrs().map(Iterator::collect)
+}
+
+fn default_dial(addr: SocketAddr, remaining: Duration) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(&addr, remaining)
+}
+
+fn timeout_secs_ceil(duration: Duration) -> u64 {
+    let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    ms.div_ceil(1000)
+}
+
+pub(super) fn http_get_with(
+    scope: &Scope,
+    url: &HttpUrl,
+    request: &str,
+    resolver: &dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+    dialer: &dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
+) -> Result<HttpWireResponse, ConnectError> {
+    let mode = scope
+        .mode_enum()
+        .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
+    let connect_timeout = scope.connect_timeout();
+    let response_timeout = scope.response_timeout(&url.origin);
+    let connect_deadline = Instant::now() + connect_timeout;
+
     if matches!(scope.transport, TransportConfig::Direct) {
-        let stream = tcp_connect(url, deadline, scope.max_timeout_secs)?;
+        let addrs = resolver(&url.host, url.port)
+            .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?;
+        if mode == ScopeMode::Live {
+            validate_resolved_addrs(&url.origin, &addrs)?;
+        } else if addrs.is_empty() {
+            return Err(ConnectError::DirectConnect(format!(
+                "{}:{} resolved to no addresses",
+                url.host, url.port
+            )));
+        }
+        let (stream, pinned_addr) = tcp_connect_pinned(
+            url,
+            &addrs,
+            DialBudget {
+                mode,
+                deadline: connect_deadline,
+                timeout: connect_timeout,
+            },
+            dialer,
+        )?;
+        let peer_addr = if mode == ScopeMode::Live {
+            "peer_addr=redacted class=global guard=pass".to_string()
+        } else {
+            format!("peer_addr={pinned_addr}")
+        };
         // Keep a cloned handle so the caller can shut the socket down on
         // deadline and promptly end the worker's pending I/O (`CodeRabbit` F5).
         let guard = stream.try_clone().map_err(ConnectError::Io)?;
-        return exchange(
+        let (raw, eof) = exchange(
             scope,
             url,
             request,
@@ -76,9 +142,16 @@ pub(super) fn http_get(
                 io: Box::new(stream),
                 child: None,
                 sock_guard: Some(guard),
-                deadline,
+                connect_deadline,
+                connect_timeout,
+                response_timeout,
             },
-        );
+        )?;
+        return Ok(HttpWireResponse {
+            raw,
+            eof,
+            peer_addr: Some(peer_addr),
+        });
     }
     let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
         .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
@@ -97,7 +170,7 @@ pub(super) fn http_get(
             .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdin pipe missing")))?,
     };
     let stderr = child.stderr.take();
-    exchange(
+    let (raw, eof) = exchange(
         scope,
         url,
         request,
@@ -105,44 +178,47 @@ pub(super) fn http_get(
             io: Box::new(pipe),
             child: Some((child, stderr)),
             sock_guard: None,
-            deadline,
+            connect_deadline,
+            connect_timeout,
+            response_timeout,
         },
-    )
+    )?;
+    Ok(HttpWireResponse {
+        raw,
+        eof,
+        peer_addr: None,
+    })
 }
 
-/// Resolve and connect the raw host-side TCP stream (`TransportConfig::Direct`).
-///
-/// Uses the already validated host and the caller-provided shared `deadline`
-/// (connect time counts against the same budget), and sets socket read/write
-/// timeouts from the remaining budget so a black-holed origin cannot stall a
-/// run (ADR-010).
-fn tcp_connect(
-    url: &HttpUrl,
+#[derive(Clone, Copy)]
+struct DialBudget {
+    mode: ScopeMode,
     deadline: Instant,
-    timeout_secs: u64,
-) -> Result<TcpStream, ConnectError> {
-    let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
-        .to_socket_addrs()
-        .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(ConnectError::DirectConnect(format!(
-            "{}:{} resolved to no addresses",
-            url.host, url.port
-        )));
-    }
+    timeout: Duration,
+}
+
+/// Connect a raw host-side TCP stream to the already-resolved and validated
+/// `addrs` slice (`TransportConfig::Direct`), pinning the connected `SocketAddr`
+/// without any second DNS lookup (anti-DNS-rebinding / TOCTOU).
+fn tcp_connect_pinned(
+    url: &HttpUrl,
+    addrs: &[SocketAddr],
+    budget: DialBudget,
+    dialer: &dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
+) -> Result<(TcpStream, SocketAddr), ConnectError> {
+    let timeout_secs = timeout_secs_ceil(budget.timeout);
     let mut last_err = String::new();
     let mut timed_out = false;
-    let mut stream = None;
-    for addr in &addrs {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut connected: Option<(TcpStream, SocketAddr)> = None;
+    for &addr in addrs {
+        let remaining = budget.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             timed_out = true;
             break;
         }
-        match TcpStream::connect_timeout(addr, remaining) {
+        match dialer(addr, remaining) {
             Ok(s) => {
-                stream = Some(s);
+                connected = Some((s, addr));
                 break;
             }
             Err(e) => {
@@ -152,12 +228,16 @@ fn tcp_connect(
                 ) {
                     timed_out = true;
                 }
-                last_err = format!("{addr}: {e}");
+                last_err = if budget.mode == ScopeMode::Live {
+                    format!("peer_addr=redacted ({:?})", e.kind())
+                } else {
+                    format!("{addr}: {e}")
+                };
             }
         }
     }
-    let Some(stream) = stream else {
-        if timed_out || Instant::now() >= deadline {
+    let Some((stream, pinned_addr)) = connected else {
+        if timed_out || Instant::now() >= budget.deadline {
             return Err(ConnectError::ConnectTimeout(timeout_secs));
         }
         return Err(ConnectError::DirectConnect(format!(
@@ -165,13 +245,13 @@ fn tcp_connect(
             url.host, url.port
         )));
     };
-    let io_timeout = deadline.saturating_duration_since(Instant::now());
+    let io_timeout = budget.deadline.saturating_duration_since(Instant::now());
     if io_timeout.is_zero() {
         return Err(ConnectError::ConnectTimeout(timeout_secs));
     }
     stream.set_read_timeout(Some(io_timeout))?;
     stream.set_write_timeout(Some(io_timeout))?;
-    Ok(stream)
+    Ok((stream, pinned_addr))
 }
 
 /// All inputs for one bounded GET exchange (struct keeps us under the
@@ -186,8 +266,49 @@ struct ExchangeJob {
     raw_url: String,
     request: String,
     cap: usize,
-    timeout: Duration,
+    connect_timeout: Duration,
+    response_timeout: Duration,
     request_flushed: Arc<AtomicBool>,
+    flushed_at: Arc<OnceLock<Instant>>,
+}
+
+enum TransportStream {
+    Plain(Box<dyn IoStream>),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Box<dyn IoStream>>>),
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(t) => t.flush(),
+        }
+    }
+}
+
+impl TransportStream {
+    fn set_response_read_timeout(&self, timeout: Duration) {
+        match self {
+            Self::Plain(s) => s.set_response_read_timeout(timeout),
+            Self::Tls(t) => t.get_ref().set_response_read_timeout(timeout),
+        }
+    }
 }
 
 impl ExchangeJob {
@@ -204,13 +325,13 @@ impl ExchangeJob {
     fn run(self) -> Result<(Vec<u8>, EofKind), ConnectError> {
         let use_tls = self.tls.is_some();
         let host = self.host.clone();
-        let mut stream: Box<dyn IoStream> = match self.tls {
+        let mut stream = match self.tls {
             Some((config, name)) => {
                 let conn = rustls::ClientConnection::new(config, name)
                     .map_err(|e| ConnectError::Tls(host.clone(), e.to_string()))?;
-                Box::new(rustls::StreamOwned::new(conn, self.io))
+                TransportStream::Tls(Box::new(rustls::StreamOwned::new(conn, self.io)))
             }
-            None => self.io,
+            None => TransportStream::Plain(self.io),
         };
         // Handshake failures (bad cert, plaintext port, reset) surface as io
         // errors on the first write/read; classify them as Tls while the
@@ -224,7 +345,9 @@ impl ExchangeJob {
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) {
-                return Err(ConnectError::ConnectTimeout(self.timeout.as_secs()));
+                return Err(ConnectError::ConnectTimeout(timeout_secs_ceil(
+                    self.connect_timeout,
+                )));
             }
             return Err(if use_tls {
                 ConnectError::Tls(host, e.to_string())
@@ -233,12 +356,13 @@ impl ExchangeJob {
             });
         }
         // Request write+flush completed (for rustls StreamOwned this also implies
-        // the TLS handshake finished). Any timeout in the read loop is a
-        // ResponseTimeout waiting for HTTP bytes, never ConnectTimeout (C3).
-        // Note: over `ssh -W` (`PipeStream`), plain `http://` writes into the
-        // local child stdin pipe without an external channel-open signal, so
-        // remote TCP connect stalls on that transport fall under
-        // ResponseTimeout unless wrapped in TLS (`https://`).
+        // the TLS handshake finished). Switch the active socket handle's read
+        // timeout to the per-origin response budget before starting the read loop.
+        if self.response_timeout.is_zero() {
+            return Err(ConnectError::ResponseTimeout(0));
+        }
+        stream.set_response_read_timeout(self.response_timeout);
+        let _ = self.flushed_at.set(Instant::now());
         self.request_flushed.store(true, Ordering::Release);
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -266,7 +390,9 @@ impl ExchangeJob {
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    return Err(ConnectError::ResponseTimeout(self.timeout.as_secs()));
+                    return Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
+                        self.response_timeout,
+                    )));
                 }
                 Err(e) => {
                     return Err(if use_tls && !handshaken {
@@ -296,8 +422,10 @@ struct ExchangeInput {
     /// Cloned handle of the Direct TCP stream; shut down on deadline so the
     /// worker's pending I/O ends promptly (`CodeRabbit` F5).
     sock_guard: Option<TcpStream>,
-    /// Shared deadline covering connect + exchange (`CodeRabbit` F3).
-    deadline: Instant,
+    /// Deadline for TCP connect + TLS handshake + request flush.
+    connect_deadline: Instant,
+    connect_timeout: Duration,
+    response_timeout: Duration,
 }
 
 /// Reap an ssh child on every exit path (`CodeRabbit` F4): processes that already
@@ -360,12 +488,40 @@ fn with_stderr_diag(
     }
 }
 
+fn spawn_stderr_reader(
+    child: &mut Option<(Child, Option<ChildStderr>)>,
+) -> Option<Arc<std::sync::Mutex<Vec<u8>>>> {
+    let (_, stderr_slot) = child.as_mut()?;
+    let mut reader = stderr_slot.take()?;
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let buf2 = Arc::clone(&buf);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut b = buf2
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let room = 4096usize.saturating_sub(b.len());
+                    if room > 0 {
+                        b.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+    });
+    Some(buf)
+}
+
 /// One bounded HTTP/1.1 GET over an open stream, plain or TLS (ADR-013).
 ///
 /// The blocking exchange runs on a worker thread; the caller thread enforces
-/// the shared deadline: on timeout it reaps the ssh child (pipe EOF then
-/// unblocks the worker) and shuts down the Direct socket clone so the worker's
-/// pending I/O ends immediately. The ssh child is reaped on ALL exit paths.
+/// the split connect and response deadlines: on timeout it reaps the ssh child
+/// (pipe EOF then unblocks the worker) and shuts down the Direct socket clone
+/// so the worker's pending I/O ends immediately. The ssh child is reaped on
+/// ALL exit paths.
 /// Returns the raw bytes plus how the stream ended (`EofKind`).
 fn exchange(
     scope: &Scope,
@@ -373,37 +529,13 @@ fn exchange(
     request: &str,
     input: ExchangeInput,
 ) -> Result<(Vec<u8>, EofKind), ConnectError> {
-    let timeout = Duration::from_secs(scope.max_timeout_secs);
-    let deadline = input.deadline;
+    let connect_deadline = input.connect_deadline;
+    let connect_timeout = input.connect_timeout;
+    let response_timeout = input.response_timeout;
     let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
     let mut child = input.child;
     let mut sock_guard = input.sock_guard;
-    // Capped background reader for the ssh child's stderr (diagnostics only).
-    let mut stderr_buf: Option<Arc<std::sync::Mutex<Vec<u8>>>> = None;
-    if let Some((_, stderr_slot)) = &mut child
-        && let Some(mut reader) = stderr_slot.take()
-    {
-        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let buf2 = Arc::clone(&buf);
-        thread::spawn(move || {
-            let mut chunk = [0u8; 1024];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let mut b = buf2
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let room = 4096usize.saturating_sub(b.len());
-                        if room > 0 {
-                            b.extend_from_slice(&chunk[..n.min(room)]);
-                        }
-                    }
-                }
-            }
-        });
-        stderr_buf = Some(buf);
-    }
+    let stderr_buf = spawn_stderr_reader(&mut child);
     let tls = if url.scheme == "https" {
         match tls_config(scope, &url.host) {
             Ok(t) => Some(t),
@@ -419,6 +551,7 @@ fn exchange(
         None
     };
     let request_flushed = Arc::new(AtomicBool::new(false));
+    let flushed_at = Arc::new(OnceLock::new());
     let job = ExchangeJob {
         io: input.io,
         tls,
@@ -426,8 +559,10 @@ fn exchange(
         raw_url: url.raw.clone(),
         request: request.to_string(),
         cap,
-        timeout,
+        connect_timeout,
+        response_timeout,
         request_flushed: Arc::clone(&request_flushed),
+        flushed_at: Arc::clone(&flushed_at),
     };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -435,7 +570,17 @@ fn exchange(
     });
     let result = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(res) => break res,
+            Ok(res) => {
+                if res.is_ok()
+                    && let Some(&flushed) = flushed_at.get()
+                    && Instant::now() >= flushed + response_timeout
+                {
+                    break Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
+                        response_timeout,
+                    )));
+                }
+                break res;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(ConnectError::Io(std::io::Error::other(
                     "exchange worker exited without a result",
@@ -443,19 +588,28 @@ fn exchange(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if Instant::now() >= deadline {
-            // Cancel the in-flight exchange: reap the ssh child and shut the
-            // Direct socket clone so the worker unblocks immediately.
+        if request_flushed.load(Ordering::Acquire) {
+            if let Some(&flushed) = flushed_at.get()
+                && Instant::now() >= flushed + response_timeout
+            {
+                reap_child(&mut child);
+                if let Some(g) = sock_guard.take() {
+                    let _ = g.shutdown(std::net::Shutdown::Both);
+                }
+                return Err(with_stderr_diag(
+                    ConnectError::ResponseTimeout(timeout_secs_ceil(response_timeout)),
+                    stderr_buf.as_ref(),
+                ));
+            }
+        } else if Instant::now() >= connect_deadline {
             reap_child(&mut child);
             if let Some(g) = sock_guard.take() {
                 let _ = g.shutdown(std::net::Shutdown::Both);
             }
-            let err = if request_flushed.load(Ordering::Acquire) {
-                ConnectError::ResponseTimeout(scope.max_timeout_secs)
-            } else {
-                ConnectError::ConnectTimeout(scope.max_timeout_secs)
-            };
-            return Err(with_stderr_diag(err, stderr_buf.as_ref()));
+            return Err(with_stderr_diag(
+                ConnectError::ConnectTimeout(timeout_secs_ceil(connect_timeout)),
+                stderr_buf.as_ref(),
+            ));
         }
     };
     // Every exit path reaps the ssh child (no zombies).
@@ -636,9 +790,9 @@ Connection: close\r\n\r\nedge-web01 ok",
     }
 
     #[test]
-    fn live_mode_ignores_tls_ca_path() {
-        // ADR-013: only lab mode may pin an extra CA; live always verifies
-        // against public roots only, even with a valid window.
+    fn live_mode_ignores_tls_ca_path_and_refuses_loopback() {
+        // ADR-013 + S17: Direct live refuses localhost (loopback) at the Egress IP Guard,
+        // and when resolving to a global IP it still ignores tls_ca_path (webpki roots only).
         use crate::scope::Window;
         let (port, ca_pem) = tls_one_shot_server(
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
@@ -646,14 +800,46 @@ Connection: close\r\n\r\nedge-web01 ok",
         let ca_file = write_temp_ca("live", port, &ca_pem);
         let mut scope = https_scope(port, Some(ca_file.clone()));
         scope.mode = "live".into();
+        scope.targets = vec!["localhost".into()];
         let now = crate::scope::now_unix();
         scope.window = Some(Window {
             start_unix: now.saturating_sub(10),
             end_unix: now + 600,
         });
+
+        // 1. Real DNS resolves localhost -> 127.0.0.1 -> refused by Egress IP Guard.
         let err =
             connect_bounded(&scope, &format!("https://localhost:{port}/x"), false).unwrap_err();
-        assert!(matches!(err, ConnectError::Tls(_, _)), "got {err:?}");
+        assert!(
+            matches!(
+                err,
+                ConnectError::EgressGuardRefused {
+                    reason_class: "loopback",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+
+        // 2. With a global IP resolution bridged to the local TLS listener, live mode
+        // passes the guard and still rejects the self-signed cert (ignores tls_ca_path).
+        let url = crate::http::parse_http_url(&format!("https://localhost:{port}/x")).unwrap();
+        let req = crate::http::build_request(&url);
+        let Err(err2) = http_get_with(
+            &scope,
+            &url,
+            &req,
+            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            &|_addr, rem| {
+                TcpStream::connect_timeout(
+                    &SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                    rem,
+                )
+            },
+        ) else {
+            panic!("expected Tls error when live mode ignores tls_ca_path");
+        };
+        assert!(matches!(err2, ConnectError::Tls(_, _)), "got {err2:?}");
         let _ = std::fs::remove_file(ca_file);
     }
 
@@ -843,7 +1029,7 @@ Connection: close\r\n\r\nedge-web01 ok",
         let mut scope = Scope::default_lab();
         scope.transport = TransportConfig::Direct;
         scope.connect_allowlist = vec![format!("https://127.0.0.1:{port}")];
-        scope.max_timeout_secs = 1;
+        scope.connect_timeout_ms = 1000;
         let err = connect_bounded(&scope, &format!("https://127.0.0.1:{port}/hs-stall"), false)
             .unwrap_err();
         let _ = done_tx.send(());
@@ -856,13 +1042,271 @@ Connection: close\r\n\r\nedge-web01 ok",
             "expected ConnectTimeout(1) on TLS handshake stall, got {err:?}"
         );
 
-        // 2. Expired dial deadline (max_timeout_secs = 0) -> ConnectTimeout(0).
+        // 2. Expired dial deadline (connect_timeout_ms = 0) -> ConnectTimeout(0).
         let mut dial_scope = direct_scope(9);
-        dial_scope.max_timeout_secs = 0;
+        dial_scope.connect_timeout_ms = 0;
         let dial_err = connect_bounded(&dial_scope, "http://127.0.0.1:9/x", false).unwrap_err();
         assert!(
             matches!(dial_err, ConnectError::ConnectTimeout(0)),
             "expected ConnectTimeout(0) on expired dial deadline, got {dial_err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_timeout_ms_and_per_origin_response_timeout_ms_honored_independently() {
+        use std::sync::atomic::AtomicBool;
+        // 1. connect_timeout_ms = 200 fires on TLS handshake stall even when max_timeout_secs = 10.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![format!("https://127.0.0.1:{port}")];
+        scope.max_timeout_secs = 10;
+        scope.connect_timeout_ms = 200;
+        let t0 = Instant::now();
+        let err =
+            connect_bounded(&scope, &format!("https://127.0.0.1:{port}/hs"), false).unwrap_err();
+        let elapsed = t0.elapsed();
+        let _ = done_tx.send(());
+        assert!(
+            matches!(err, ConnectError::ConnectTimeout(1)),
+            "got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "connect_timeout_ms=200 should not wait for max_timeout_secs=10 (took {elapsed:?})"
+        );
+
+        // 2. Per-origin response_timeout_ms = 2500 allows slow response even when max_timeout_secs = 1.
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let replied = Arc::new(AtomicBool::new(false));
+        let replied_bg = Arc::clone(&replied);
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                thread::sleep(Duration::from_millis(1200));
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                );
+                let _ = conn.flush();
+                replied_bg.store(true, Ordering::SeqCst);
+            }
+        });
+        let origin = format!("http://127.0.0.1:{slow_port}");
+        let mut slow_scope = direct_scope(slow_port);
+        slow_scope.max_timeout_secs = 1;
+        slow_scope.connect_timeout_ms = 500;
+        slow_scope.response_timeout_ms.insert(origin.clone(), 2500);
+        let out = connect_bounded(&slow_scope, &format!("{origin}/slow"), false).unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, "slow");
+        assert!(replied.load(Ordering::SeqCst));
+        assert_eq!(
+            out.peer_addr.as_deref(),
+            Some(format!("peer_addr=127.0.0.1:{slow_port}").as_str())
+        );
+
+        // 3. Per-origin response_timeout_ms = 200 fires ResponseTimeout even when max_timeout_secs = 10.
+        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let (tx2, rx2) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = stall_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = rx2.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let stall_origin = format!("http://127.0.0.1:{stall_port}");
+        let mut fast_timeout_scope = direct_scope(stall_port);
+        fast_timeout_scope.max_timeout_secs = 10;
+        fast_timeout_scope
+            .response_timeout_ms
+            .insert(stall_origin.clone(), 200);
+        let t1 = Instant::now();
+        let err2 = connect_bounded(&fast_timeout_scope, &format!("{stall_origin}/stall"), false)
+            .unwrap_err();
+        let elapsed2 = t1.elapsed();
+        let _ = tx2.send(());
+        assert!(
+            matches!(err2, ConnectError::ResponseTimeout(1)),
+            "got {err2:?}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(3),
+            "response_timeout_ms=200 should not wait for max_timeout_secs=10 (took {elapsed2:?})"
+        );
+    }
+
+    fn spawn_tls_with_san(san: Vec<String>) -> (u16, String) {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(san).unwrap();
+        let ca_pem = cert.pem();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = tls.flush();
+            }
+        });
+        (port, ca_pem)
+    }
+
+    #[test]
+    fn tls_verifies_origin_hostname_not_pinned_ip_negative_control() {
+        // Positive control: server cert has SAN DNS:edge.example.invalid (no IP SAN).
+        // Connecting to pinned IP 93.184.216.34 (bridged to local listener) succeeds
+        // when TLS verifies against the origin hostname.
+        let (ok_port, ok_ca) = spawn_tls_with_san(vec!["edge.example.invalid".into()]);
+        let ok_ca_file = write_temp_ca("tls-host-ok", ok_port, &ok_ca);
+        let mut ok_scope = Scope::default_lab();
+        ok_scope.transport = TransportConfig::Direct;
+        ok_scope.connect_allowlist = vec![format!("https://edge.example.invalid:{ok_port}")];
+        ok_scope.tls_ca_path = Some(ok_ca_file.clone());
+        let ok_url =
+            crate::http::parse_http_url(&format!("https://edge.example.invalid:{ok_port}/"))
+                .unwrap();
+        let ok_req = crate::http::build_request(&ok_url);
+        let ok_wire = http_get_with(
+            &ok_scope,
+            &ok_url,
+            &ok_req,
+            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            &|_addr, rem| {
+                TcpStream::connect_timeout(
+                    &SocketAddr::new("127.0.0.1".parse().unwrap(), ok_port),
+                    rem,
+                )
+            },
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&ok_wire.raw).contains("ok"));
+        let _ = std::fs::remove_file(ok_ca_file);
+
+        // Negative controls: IP-only SAN and SAN-less certs must both fail TLS
+        // hostname verification when verified against `edge.example.invalid`.
+        for (tag, san) in [
+            ("tls-ip-only", vec!["93.184.216.34".to_string()]),
+            ("tls-sanless", Vec::new()),
+        ] {
+            let (port, ca) = spawn_tls_with_san(san);
+            let ca_file = write_temp_ca(tag, port, &ca);
+            let mut scope = Scope::default_lab();
+            scope.transport = TransportConfig::Direct;
+            scope.connect_allowlist = vec![format!("https://edge.example.invalid:{port}")];
+            scope.tls_ca_path = Some(ca_file.clone());
+            let url = crate::http::parse_http_url(&format!("https://edge.example.invalid:{port}/"))
+                .unwrap();
+            let req = crate::http::build_request(&url);
+            let Err(err) = http_get_with(
+                &scope,
+                &url,
+                &req,
+                &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+                &|_addr, rem| {
+                    TcpStream::connect_timeout(
+                        &SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                        rem,
+                    )
+                },
+            ) else {
+                panic!("{tag} cert must fail TLS hostname verification");
+            };
+            assert!(matches!(err, ConnectError::Tls(_, _)), "{tag}: got {err:?}");
+            let _ = std::fs::remove_file(ca_file);
+        }
+    }
+
+    #[test]
+    fn live_dial_failure_omits_resolved_peer_ip_and_dribble_enforces_total_response_budget() {
+        use crate::scope::Window;
+
+        // 1. Failed Direct live dial must never echo the resolved peer IP in DirectConnect error.
+        let now = crate::scope::now_unix();
+        let mut live_scope = Scope::default_lab();
+        live_scope.mode = "live".into();
+        live_scope.targets = vec!["down.example.invalid".into()];
+        live_scope.transport = TransportConfig::Direct;
+        live_scope.window = Some(Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        live_scope.connect_allowlist = vec!["http://down.example.invalid:443".into()];
+        let url = crate::http::parse_http_url("http://down.example.invalid:443/").unwrap();
+        let req = crate::http::build_request(&url);
+        let Err(dial_err) = http_get_with(
+            &live_scope,
+            &url,
+            &req,
+            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            &|_addr, _rem| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            },
+        ) else {
+            panic!("expected dial error");
+        };
+        let msg = dial_err.to_string();
+        assert!(msg.contains("peer_addr=redacted"), "msg: {msg}");
+        assert!(
+            !msg.contains("93.184.216.34"),
+            "live dial failure leaked resolved IP: {msg}"
+        );
+
+        // 2. Total response budget is enforced even when slow chunks arrive before single-read SO_RCVTIMEO.
+        let dribble_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dribble_port = dribble_listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = dribble_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+                );
+                let _ = conn.flush();
+                for byte in b"slow" {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = conn.write_all(&[*byte]);
+                    let _ = conn.flush();
+                }
+            }
+        });
+        let origin = format!("http://127.0.0.1:{dribble_port}");
+        let mut scope = direct_scope(dribble_port);
+        scope.response_timeout_ms.insert(origin.clone(), 180);
+        let err = connect_bounded(&scope, &format!("{origin}/dribble"), false).unwrap_err();
+        assert!(
+            matches!(err, ConnectError::ResponseTimeout(1)),
+            "expected ResponseTimeout(1) when total dribble time > 180ms, got {err:?}"
         );
     }
 }

@@ -812,6 +812,7 @@ mod tests {
             provider: "mistral".to_string(),
             model: "mistral-small-latest".to_string(),
             scenario: None,
+            scope_sha256: None,
         }
     }
 

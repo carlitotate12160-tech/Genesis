@@ -144,6 +144,7 @@ impl ConnectRunner for FakeConnector {
             body: "ok".to_string(),
             truncated: false,
             dry_run,
+            peer_addr: None,
         })
     }
 }
@@ -308,6 +309,7 @@ impl ConnectRunner for CookieConnector {
             body: "public_connect_body".to_string(),
             truncated: false,
             dry_run,
+            peer_addr: None,
         })
     }
 }

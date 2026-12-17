@@ -4,9 +4,12 @@
 //! reasoner can propose actions, never widen targets, change transport, or
 //! override the non-destructive command boundary.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,10 +81,54 @@ pub enum CommandPolicy {
 /// `max_output_bytes`, even for a misconfigured tiny value (PR #36 review).
 pub const MIN_EFFECT_CAP_BYTES: usize = 256;
 
+/// Default TCP + TLS connect timeout in milliseconds (S17 / R1).
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
+/// Known offline dirty-lab container names (`lab/docker-compose.yml`).
+pub const LAB_CONTAINERS: &[&str] = &[
+    "genesis-target",
+    "genesis-internal-svc",
+    "genesis-dmz",
+    "genesis-osint-sim",
+];
+
+/// Closed run mode controlling lab-only allowances vs live-host guards (S17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeMode {
+    Lab,
+    Live,
+}
+
+impl ScopeMode {
+    /// Canonical lowercase string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lab => "lab",
+            Self::Live => "live",
+        }
+    }
+
+    /// Parse a closed mode string.
+    ///
+    /// # Errors
+    /// Returns `ScopeError::InvalidMode` on any value other than `"lab"` or `"live"`.
+    pub fn parse(raw: &str) -> Result<Self, ScopeError> {
+        match raw {
+            "lab" => Ok(Self::Lab),
+            "live" => Ok(Self::Live),
+            other => Err(ScopeError::InvalidMode(other.to_string())),
+        }
+    }
+}
+
 /// Deterministic scope configuration for a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scope {
-    /// Run mode. `"lab"` means only the offline lab target is reachable.
+    /// Run mode (`"lab"` or `"live"`). Deserialized via the closed [`ScopeMode`]
+    /// enum so unknown values fail at parse time while preserving the string field.
+    #[serde(deserialize_with = "deserialize_closed_mode")]
     pub mode: String,
     /// Allowed target names. The executor target is bound from scope, never the LLM.
     pub targets: Vec<String>,
@@ -133,8 +180,17 @@ pub struct Scope {
     /// into prompts (same oracle-leak boundary as `connect_allowlist`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_path: Option<String>,
-    /// Hard per-command timeout in seconds.
+    /// Hard per-command timeout in seconds (also default response timeout for
+    /// `connect_bounded` when an origin has no `response_timeout_ms` entry).
     pub max_timeout_secs: u64,
+    /// TCP + TLS connect timeout in milliseconds for `connect_bounded` (default 5000, S17).
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Optional per-origin HTTP response timeout overrides in milliseconds
+    /// (canonical `scheme://host:port` -> ms, S17). Origins not present fall
+    /// back to `max_timeout_secs`.
+    #[serde(default)]
+    pub response_timeout_ms: BTreeMap<String, u64>,
     /// Maximum reasoning iterations per `genesis run`.
     pub max_steps: usize,
     /// Maximum captured bytes per stdout/stderr stream before truncation.
@@ -175,6 +231,16 @@ pub enum ScopeError {
     WindowRequired,
     #[error("outside owner authorization window: now={now} window={start}..{end}")]
     OutsideWindow { now: u64, start: u64, end: u64 },
+    #[error("invalid scope mode '{0}' (expected 'lab' or 'live')")]
+    InvalidMode(String),
+    #[error("invalid target/transport consistency: {0}")]
+    InvalidTargetTransport(String),
+    #[error(
+        "invalid canonical origin in scope.response_timeout_ms[{index}] (expected scheme://host:port)"
+    )]
+    InvalidResponseTimeoutOrigin { index: usize },
+    #[error("canonical scope serialization failed: {0}")]
+    CanonicalSerialize(String),
 }
 
 /// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
@@ -345,6 +411,8 @@ impl Scope {
             pacing: None,
             tls_ca_path: None,
             max_timeout_secs: 10,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            response_timeout_ms: BTreeMap::new(),
             max_steps: 15,
             max_output_bytes: 4096,
             dry_run: false,
@@ -367,21 +435,70 @@ impl Scope {
     }
 
     /// Validate deterministic scope invariants for both file-loaded and
-    /// programmatically constructed `Scope` values (F9).
+    /// programmatically constructed `Scope` values (F9, S17).
     ///
-    /// Rejects non-canonical allowlist entries (paths, queries, userinfo,
-    /// missing ports, uppercase hosts) without echoing raw entry values in the
-    /// error message, and validates pacing bounds when present.
+    /// Enforces the closed `mode` enum, rejects non-canonical allowlist and
+    /// `response_timeout_ms` origin entries without echoing raw values, validates
+    /// pacing bounds when present, and checks `targets` ↔ `transport` consistency.
     ///
     /// # Errors
-    /// Returns `InvalidAllowlistEntry` or `InvalidPacing`.
+    /// Returns `InvalidMode`, `InvalidAllowlistEntry`,
+    /// `InvalidResponseTimeoutOrigin`, `InvalidPacing`, or `InvalidTargetTransport`.
     pub fn validate(&self) -> Result<(), ScopeError> {
+        let mode = ScopeMode::parse(&self.mode)?;
         validate_origin_list("connect_allowlist", &self.connect_allowlist)?;
         validate_origin_list("osint_allowlist", &self.osint_allowlist)?;
+        validate_response_timeouts(&self.response_timeout_ms)?;
         if let Some(pacing) = &self.pacing {
             pacing.validate()?;
         }
+        validate_targets_transport(mode, &self.targets, &self.transport)?;
         Ok(())
+    }
+
+    /// Parsed closed [`ScopeMode`] for this scope.
+    ///
+    /// # Errors
+    /// Returns `ScopeError::InvalidMode` if `mode` is not `"lab"` or `"live"`.
+    pub fn mode_enum(&self) -> Result<ScopeMode, ScopeError> {
+        ScopeMode::parse(&self.mode)
+    }
+
+    /// TCP + TLS connect timeout duration for `connect_bounded`.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        Duration::from_millis(self.connect_timeout_ms)
+    }
+
+    /// HTTP response timeout duration for `origin`, using `response_timeout_ms`
+    /// when configured or falling back to `max_timeout_secs` (current behavior).
+    #[must_use]
+    pub fn response_timeout(&self, origin: &str) -> Duration {
+        self.response_timeout_ms.get(origin).copied().map_or_else(
+            || Duration::from_secs(self.max_timeout_secs),
+            Duration::from_millis,
+        )
+    }
+
+    /// Canonical (sorted-key, whitespace-free) JSON representation of this scope.
+    ///
+    /// # Errors
+    /// Returns `ScopeError::CanonicalSerialize` if serialization fails.
+    pub fn canonical_json(&self) -> Result<String, ScopeError> {
+        let val = serde_json::to_value(self)
+            .map_err(|e| ScopeError::CanonicalSerialize(e.to_string()))?;
+        let mut out = String::new();
+        write_canonical_value(&val, &mut out)?;
+        Ok(out)
+    }
+
+    /// Deterministic lowercase hex SHA-256 over the canonical scope serialization.
+    ///
+    /// # Errors
+    /// Returns `ScopeError::CanonicalSerialize` if canonical serialization fails.
+    pub fn sha256(&self) -> Result<String, ScopeError> {
+        let canon = self.canonical_json()?;
+        Ok(sha256_hex(canon.as_bytes()))
     }
 
     /// Persist scope to a JSON file.
@@ -525,19 +642,390 @@ fn default_high_impact_tools() -> Vec<String> {
     vec!["connect_bounded".to_string()]
 }
 
+const fn default_connect_timeout_ms() -> u64 {
+    DEFAULT_CONNECT_TIMEOUT_MS
+}
+
+fn deserialize_closed_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mode = ScopeMode::deserialize(deserializer)?;
+    Ok(mode.as_str().to_string())
+}
+
+fn is_canonical_origin(entry: &str) -> bool {
+    crate::http::parse_http_url(entry).is_ok_and(|parsed| {
+        parsed.origin == *entry
+            && parsed.path == "/"
+            && parsed.port > 0
+            && parsed.host.chars().any(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 fn validate_origin_list(field: &'static str, origins: &[String]) -> Result<(), ScopeError> {
     for (index, entry) in origins.iter().enumerate() {
-        let is_canonical = crate::http::parse_http_url(entry).is_ok_and(|parsed| {
-            parsed.origin == *entry
-                && parsed.path == "/"
-                && parsed.port > 0
-                && parsed.host.chars().any(|c| c.is_ascii_alphanumeric())
-        });
-        if !is_canonical {
+        if !is_canonical_origin(entry) {
             return Err(ScopeError::InvalidAllowlistEntry { field, index });
         }
     }
     Ok(())
+}
+
+fn validate_response_timeouts(map: &BTreeMap<String, u64>) -> Result<(), ScopeError> {
+    for (index, origin) in map.keys().enumerate() {
+        if !is_canonical_origin(origin) {
+            return Err(ScopeError::InvalidResponseTimeoutOrigin { index });
+        }
+    }
+    Ok(())
+}
+
+fn validate_targets_transport(
+    mode: ScopeMode,
+    targets: &[String],
+    transport: &TransportConfig,
+) -> Result<(), ScopeError> {
+    if targets.is_empty() {
+        return Err(ScopeError::InvalidTargetTransport(
+            "targets must not be empty".into(),
+        ));
+    }
+    for target in targets {
+        if target.is_empty() || target.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ScopeError::InvalidTargetTransport(
+                "target entries must be non-empty without whitespace or control characters".into(),
+            ));
+        }
+    }
+    match transport {
+        TransportConfig::DockerExec { container } => {
+            if mode != ScopeMode::Lab {
+                return Err(ScopeError::InvalidTargetTransport(
+                    "docker_exec transport is only valid in mode 'lab'".into(),
+                ));
+            }
+            if !LAB_CONTAINERS.contains(&container.as_str()) {
+                return Err(ScopeError::InvalidTargetTransport(format!(
+                    "docker_exec container '{container}' must be a known lab container"
+                )));
+            }
+            for target in targets {
+                if !LAB_CONTAINERS.contains(&target.as_str()) {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "docker_exec target '{target}' must be a known lab container"
+                    )));
+                }
+                if target != container {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "docker_exec target '{target}' must match bound container '{container}'"
+                    )));
+                }
+            }
+        }
+        TransportConfig::SshLab { container, .. } => {
+            if mode != ScopeMode::Lab {
+                return Err(ScopeError::InvalidTargetTransport(
+                    "ssh_lab transport is only valid in mode 'lab'".into(),
+                ));
+            }
+            if !LAB_CONTAINERS.contains(&container.as_str()) {
+                return Err(ScopeError::InvalidTargetTransport(format!(
+                    "ssh_lab container '{container}' must be a known lab container"
+                )));
+            }
+            for target in targets {
+                if !LAB_CONTAINERS.contains(&target.as_str()) {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "ssh_lab target '{target}' must be a known lab container"
+                    )));
+                }
+                if target != container {
+                    return Err(ScopeError::InvalidTargetTransport(format!(
+                        "ssh_lab target '{target}' must match bound container '{container}'"
+                    )));
+                }
+            }
+        }
+        TransportConfig::Direct => {
+            if mode == ScopeMode::Live {
+                for target in targets {
+                    if !is_valid_live_hostname(target) {
+                        return Err(ScopeError::InvalidTargetTransport(format!(
+                            "direct live target '{target}' must be a hostname, never an IP literal"
+                        )));
+                    }
+                }
+            }
+        }
+        TransportConfig::Ssh { host, .. } => {
+            if host.trim().is_empty() {
+                return Err(ScopeError::InvalidTargetTransport(
+                    "ssh host must not be empty".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when `raw` represents an IPv4 or IPv6 literal (including bracketed
+/// IPv6, IPv4-mapped IPv6, trailing dots, and shorthand/octal/hex IPv4 forms).
+#[must_use]
+pub fn is_ip_literal(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let without_zone = unbracketed
+        .split_once('%')
+        .map_or(unbracketed, |(addr, _)| addr);
+    if without_zone.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if without_zone.contains(':') {
+        return true;
+    }
+    let labels: Vec<&str> = without_zone.split('.').collect();
+    (1..=4).contains(&labels.len()) && labels.iter().all(|l| is_numeric_ipv4_label(l))
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_live_hostname(raw: &str) -> bool {
+    if is_ip_literal(raw) {
+        return false;
+    }
+    let host = raw.strip_suffix('.').unwrap_or(raw);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn write_canonical_value(val: &serde_json::Value, out: &mut String) -> Result<(), ScopeError> {
+    match val {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {
+            let encoded = serde_json::to_string(val)
+                .map_err(|e| ScopeError::CanonicalSerialize(e.to_string()))?;
+            out.push_str(&encoded);
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_value(item, out)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by_key(|(k, _)| *k);
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let encoded_key = serde_json::to_string(k)
+                    .map_err(|e| ScopeError::CanonicalSerialize(e.to_string()))?;
+                out.push_str(&encoded_key);
+                out.push(':');
+                write_canonical_value(v, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut words = [0u32; 64];
+    for (idx, word) in words[..16].iter_mut().enumerate() {
+        let off = idx * 4;
+        *word = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+    }
+    for idx in 16..64 {
+        let s0 = words[idx - 15].rotate_right(7)
+            ^ words[idx - 15].rotate_right(18)
+            ^ (words[idx - 15] >> 3);
+        let s1 = words[idx - 2].rotate_right(17)
+            ^ words[idx - 2].rotate_right(19)
+            ^ (words[idx - 2] >> 10);
+        words[idx] = words[idx - 16]
+            .wrapping_add(s0)
+            .wrapping_add(words[idx - 7])
+            .wrapping_add(s1);
+    }
+    let [
+        mut va,
+        mut vb,
+        mut vc,
+        mut vd,
+        mut ve,
+        mut vf,
+        mut vg,
+        mut vh,
+    ] = *state;
+    for idx in 0..64 {
+        let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
+        let ch = (ve & vf) ^ ((!ve) & vg);
+        let temp1 = vh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[idx])
+            .wrapping_add(words[idx]);
+        let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
+        let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
+        let temp2 = s0.wrapping_add(maj);
+
+        vh = vg;
+        vg = vf;
+        vf = ve;
+        ve = vd.wrapping_add(temp1);
+        vd = vc;
+        vc = vb;
+        vb = va;
+        va = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(va);
+    state[1] = state[1].wrapping_add(vb);
+    state[2] = state[2].wrapping_add(vc);
+    state[3] = state[3].wrapping_add(vd);
+    state[4] = state[4].wrapping_add(ve);
+    state[5] = state[5].wrapping_add(vf);
+    state[6] = state[6].wrapping_add(vg);
+    state[7] = state[7].wrapping_add(vh);
+}
+
+/// FIPS 180-4 SHA-256 over arbitrary bytes, returned as 64 lowercase hex chars.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
 }
 
 fn validate_program_name(command: &str) -> Result<&str, ScopeError> {
@@ -960,5 +1448,215 @@ mod tests {
         assert!(!err2.to_string().contains("edge.invalid"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_split_fields_default_and_roundtrip() {
+        let raw = r#"{"mode":"lab","targets":["genesis-target"],"transport":{"kind":"docker_exec","container":"genesis-target"},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+        let scope: Scope = serde_json::from_str(raw).unwrap();
+        assert_eq!(scope.connect_timeout_ms, 5000);
+        assert!(scope.response_timeout_ms.is_empty());
+        assert_eq!(scope.connect_timeout(), Duration::from_millis(5000));
+        assert_eq!(
+            scope.response_timeout("https://example.invalid:443"),
+            Duration::from_secs(10)
+        );
+
+        let raw_custom = r#"{"mode":"lab","targets":["genesis-dmz"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":10,"connect_timeout_ms":2500,"response_timeout_ms":{"https://ct.invalid:443":60000},"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+        let custom: Scope = serde_json::from_str(raw_custom).unwrap();
+        custom.validate().unwrap();
+        assert_eq!(custom.connect_timeout_ms, 2500);
+        assert_eq!(custom.connect_timeout(), Duration::from_millis(2500));
+        assert_eq!(
+            custom.response_timeout("https://ct.invalid:443"),
+            Duration::from_millis(60_000)
+        );
+        assert_eq!(
+            custom.response_timeout("https://other.invalid:443"),
+            Duration::from_secs(10)
+        );
+
+        // Non-canonical origin in response_timeout_ms fails validate() without echoing raw key.
+        let mut bad = custom;
+        let canary = concat!("rt_canary_", "secret");
+        bad.response_timeout_ms
+            .insert(format!("https://ct.invalid/path?q={canary}"), 60_000);
+        let err = bad.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            ScopeError::InvalidResponseTimeoutOrigin { .. }
+        ));
+        assert!(!err.to_string().contains(canary));
+    }
+
+    #[test]
+    fn closed_mode_enum_accepts_lab_live_and_rejects_unknown() {
+        for ok in ["lab", "live"] {
+            let parsed = ScopeMode::parse(ok).unwrap();
+            assert_eq!(parsed.as_str(), ok);
+        }
+        for bad in ["staging", "prod", "LAB", "Live", ""] {
+            let raw = format!(
+                r#"{{"mode":"{bad}","targets":["genesis-target"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}}"#
+            );
+            let err = serde_json::from_str::<Scope>(&raw).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown variant"),
+                "mode={bad} err={err}"
+            );
+            let mut scope = Scope::default_lab();
+            scope.mode = bad.to_string();
+            assert!(matches!(scope.validate(), Err(ScopeError::InvalidMode(_))));
+        }
+    }
+
+    #[test]
+    fn targets_transport_consistency_enforced() {
+        // Direct live target as IP literal (including IPv4-mapped, shorthand, hex, trailing dot) -> error.
+        for ip_target in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "127.1",
+            "0x7f000001",
+            "2130706433",
+            "127.0.0.1.",
+        ] {
+            let mut s = Scope::default_lab();
+            s.mode = "live".into();
+            s.transport = TransportConfig::Direct;
+            s.targets = vec![ip_target.into()];
+            assert!(
+                matches!(s.validate(), Err(ScopeError::InvalidTargetTransport(_))),
+                "expected IP target '{ip_target}' to be rejected on Direct live"
+            );
+        }
+
+        // Direct live with hostname (including 63-byte label) succeeds; 64-byte label fails.
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        for host in [
+            "example.com",
+            "api.example.com.",
+            "live-host",
+            &format!("{label63}.example.com"),
+        ] {
+            let mut s = Scope::default_lab();
+            s.mode = "live".into();
+            s.transport = TransportConfig::Direct;
+            s.targets = vec![host.into()];
+            assert!(s.validate().is_ok(), "host '{host}' should pass");
+        }
+        let mut s64 = Scope::default_lab();
+        s64.mode = "live".into();
+        s64.transport = TransportConfig::Direct;
+        s64.targets = vec![format!("{label64}.example.com")];
+        assert!(matches!(
+            s64.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        // docker_exec / ssh_lab target mismatched with bound container -> error.
+        let mut d_mismatch = Scope::default_lab();
+        d_mismatch.transport = TransportConfig::DockerExec {
+            container: "genesis-target".into(),
+        };
+        d_mismatch.targets = vec!["genesis-dmz".into()];
+        assert!(matches!(
+            d_mismatch.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+        let mut sl_mismatch = Scope::default_lab();
+        sl_mismatch.targets = vec!["genesis-dmz".into()];
+        assert!(matches!(
+            sl_mismatch.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        // docker_exec with non-lab target or container, or in live mode -> error.
+        let mut d1 = Scope::default_lab();
+        d1.transport = TransportConfig::DockerExec {
+            container: "genesis-target".into(),
+        };
+        d1.targets = vec!["example.com".into()];
+        assert!(matches!(
+            d1.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        let mut d2 = Scope::default_lab();
+        d2.transport = TransportConfig::DockerExec {
+            container: "arbitrary-ctr".into(),
+        };
+        assert!(matches!(
+            d2.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        let mut d3 = Scope::default_lab();
+        d3.mode = "live".into();
+        d3.transport = TransportConfig::DockerExec {
+            container: "genesis-target".into(),
+        };
+        assert!(matches!(
+            d3.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+
+        // ssh_lab in live mode -> error.
+        let mut sl = Scope::default_lab();
+        sl.mode = "live".into();
+        assert!(matches!(
+            sl.validate(),
+            Err(ScopeError::InvalidTargetTransport(_))
+        ));
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_scope_sha256_is_canonical() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // Two scope JSON strings with different key ordering, whitespace, and omitted defaults
+        // must produce identical canonical JSON and identical scope_sha256.
+        let raw_a = r#"{
+            "dry_run": false,
+            "mode": "lab",
+            "targets": ["genesis-dmz"],
+            "transport": {"kind": "direct"},
+            "command_policy": "non_destructive",
+            "max_timeout_secs": 10,
+            "max_steps": 15,
+            "max_output_bytes": 4096
+        }"#;
+        let raw_b = r#"{"mode":"lab","max_output_bytes":4096,"max_steps":15,"max_timeout_secs":10,"connect_timeout_ms":5000,"response_timeout_ms":{},"command_policy":"non_destructive","transport":{"kind":"direct"},"targets":["genesis-dmz"],"dry_run":false}"#;
+        let a: Scope = serde_json::from_str(raw_a).unwrap();
+        let b: Scope = serde_json::from_str(raw_b).unwrap();
+        assert_eq!(a.canonical_json().unwrap(), b.canonical_json().unwrap());
+        assert_eq!(a.sha256().unwrap(), b.sha256().unwrap());
+        assert_eq!(a.sha256().unwrap().len(), 64);
+
+        // Changing any field alters scope_sha256.
+        let mut c = a.clone();
+        c.connect_timeout_ms = 2500;
+        assert_ne!(a.sha256().unwrap(), c.sha256().unwrap());
+
+        let mut d = a.clone();
+        d.response_timeout_ms
+            .insert("https://ct.invalid:443".into(), 60_000);
+        assert_ne!(a.sha256().unwrap(), d.sha256().unwrap());
     }
 }

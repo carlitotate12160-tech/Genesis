@@ -1089,3 +1089,104 @@ fn s14_dmz_fixture_cap_stop_and_subcap_chunked_in_lab() {
     assert!(audit.contains(r#""kind":"refusal""#), "audit: {audit}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn s17_lab_connect_records_literal_peer_addr_and_live_guard_refuses_loopback() {
+    // 1. Lab mode: direct connect records literal peer_addr in stdout and audit effect.
+    let port =
+        one_shot_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    let lab_dir = fresh_dir("s17-lab-peer");
+    write_direct_scope(&lab_dir, &[&format!("http://127.0.0.1:{port}")]);
+    let lab_out = run_connect(&lab_dir, &format!("http://127.0.0.1:{port}/x"), false);
+    assert!(
+        lab_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&lab_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&lab_out.stdout);
+    assert!(
+        stdout.contains(&format!("peer_addr=127.0.0.1:{port}")),
+        "expected literal peer_addr in lab stdout: {stdout}"
+    );
+    let lab_audit = std::fs::read_to_string(lab_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        lab_audit.contains(&format!("peer_addr=127.0.0.1:{port}")),
+        "expected literal peer_addr in lab audit: {lab_audit}"
+    );
+    let _ = std::fs::remove_dir_all(&lab_dir);
+
+    // 2. Direct live mode: origin resolving via localhost -> loopback refused & audited with class,
+    //    without persisting resolved 127.0.0.1 anywhere.
+    let now = genesis::scope::now_unix();
+    let live_dir = fresh_dir("s17-live-guard");
+    let live_scope = json!({
+        "mode": "live",
+        "targets": ["localhost"],
+        "transport": {"kind": "direct"},
+        "window": {"start_unix": now.saturating_sub(60), "end_unix": now + 600},
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 5,
+        "connect_timeout_ms": 2000,
+        "max_steps": 10,
+        "max_output_bytes": 4096,
+        "dry_run": false,
+        "connect_allowlist": [format!("http://localhost:{port}")],
+    });
+    std::fs::write(live_dir.join("scope.json"), live_scope.to_string()).unwrap();
+
+    let live_out = run_connect(&live_dir, &format!("http://localhost:{port}/x"), false);
+    assert!(!live_out.status.success());
+    let live_stderr = String::from_utf8_lossy(&live_out.stderr);
+    assert!(
+        live_stderr.contains("egress IP guard refused") && live_stderr.contains("class=loopback"),
+        "stderr: {live_stderr}"
+    );
+    assert!(
+        !live_stderr.contains("127.0.0.1"),
+        "stderr leaked resolved IP: {live_stderr}"
+    );
+    let live_audit = std::fs::read_to_string(live_dir.join("audit.jsonl")).unwrap();
+    assert!(live_audit.contains(r#""kind":"refusal""#));
+    assert!(live_audit.contains("class=loopback"));
+    assert!(
+        !live_audit.contains("127.0.0.1"),
+        "audit leaked resolved IP: {live_audit}"
+    );
+    let _ = std::fs::remove_dir_all(&live_dir);
+
+    // 3. Invalid mode and IP-literal Direct live target rejected at scope parse/load time.
+    let bad_mode_dir = fresh_dir("s17-bad-mode");
+    std::fs::write(
+        bad_mode_dir.join("scope.json"),
+        r#"{"mode":"staging","targets":["example.invalid"],"transport":{"kind":"direct"},"command_policy":"non_destructive","max_timeout_secs":5,"max_steps":10,"max_output_bytes":4096,"dry_run":false}"#,
+    )
+    .unwrap();
+    let bad_mode_out = run_connect(&bad_mode_dir, "http://example.invalid/", false);
+    assert!(!bad_mode_out.status.success());
+    let bad_mode_stderr = String::from_utf8_lossy(&bad_mode_out.stderr);
+    assert!(
+        bad_mode_stderr.contains("unknown variant")
+            || bad_mode_stderr.contains("invalid scope mode"),
+        "expected mode-validation diagnostic, got: {bad_mode_stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&bad_mode_dir);
+
+    let bad_target_dir = fresh_dir("s17-bad-target");
+    std::fs::write(
+        bad_target_dir.join("scope.json"),
+        format!(
+            r#"{{"mode":"live","targets":["127.0.0.1"],"transport":{{"kind":"direct"}},"window":{{"start_unix":{},"end_unix":{}}},"command_policy":"non_destructive","max_timeout_secs":5,"max_steps":10,"max_output_bytes":4096,"dry_run":false}}"#,
+            now.saturating_sub(60),
+            now + 600
+        ),
+    )
+    .unwrap();
+    let bad_target_out = run_connect(&bad_target_dir, "http://example.invalid/", false);
+    assert!(!bad_target_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_target_out.stderr).contains("must be a hostname"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_target_out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&bad_target_dir);
+}
