@@ -22,7 +22,12 @@ use crate::pacing::{OffHoursPolicy, OriginClass, Pacer, PacingError, PacingRecor
 use crate::scope::Scope;
 use crate::state::{Provenance, State};
 
+mod guard;
 mod transport;
+
+/// Synthetic HTTP-like status recorded into per-origin backoff/heat on timeouts (R3).
+/// Never emitted as an HTTP response status in audit effects or scoring.
+pub const SYNTHETIC_TIMEOUT_STATUS: u16 = 599;
 
 // The wire protocol (URL parsing, request building, response parsing) lives in
 // `src/http.rs`; re-exported here so the public `genesis::connect::*` API is
@@ -42,6 +47,11 @@ pub enum ConnectError {
     Tls(String, String),
     #[error("origin not in scope connect_allowlist or osint_allowlist: {0}")]
     OriginNotAllowlisted(String),
+    #[error("egress IP guard refused {origin} (class={reason_class})")]
+    EgressGuardRefused {
+        origin: String,
+        reason_class: &'static str,
+    },
     #[error("authorization window refused connect (ADR-009/011): {0}")]
     WindowRefused(String),
     #[error("invalid scope configuration (F9): {0}")]
@@ -84,6 +94,10 @@ pub struct ConnectOutcome {
     pub body: String,
     pub truncated: bool,
     pub dry_run: bool,
+    /// Executor-resolved peer metadata (`peer_addr=<ip:port>` in lab mode,
+    /// `peer_addr=redacted class=global guard=pass` on Direct live, `None` for
+    /// dry-run or remote tunnel transports).
+    pub peer_addr: Option<String>,
 }
 
 /// Strip `?query` and `#fragment` from a URL or path before logging so
@@ -349,11 +363,23 @@ pub trait ConnectRunner {
                 }
             }
         }
-        let outcome = self.connect(url, dry_run)?;
-        if let Some(p) = pacer {
-            p.record_response_status(&outcome.origin, outcome.status);
+        match self.connect(url, dry_run) {
+            Ok(outcome) => {
+                if let Some(p) = pacer {
+                    p.record_response_status(&outcome.origin, outcome.status);
+                }
+                Ok(outcome)
+            }
+            Err(err @ (ConnectError::ConnectTimeout(_) | ConnectError::ResponseTimeout(_))) => {
+                if let Some(p) = pacer
+                    && let Ok(parsed) = parse_http_url(url)
+                {
+                    p.record_response_status(&parsed.origin, SYNTHETIC_TIMEOUT_STATUS);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
         }
-        Ok(outcome)
     }
 }
 
@@ -421,7 +447,17 @@ pub fn connect_bounded_paced(
     scope: &Scope,
     raw_url: &str,
     dry_run: bool,
+    pacing: ConnectPacing<'_>,
+) -> Result<ConnectOutcome, ConnectError> {
+    connect_bounded_paced_with(scope, raw_url, dry_run, pacing, &transport::http_get)
+}
+
+fn connect_bounded_paced_with(
+    scope: &Scope,
+    raw_url: &str,
+    dry_run: bool,
     mut pacing: ConnectPacing<'_>,
+    fetcher: &dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
 ) -> Result<ConnectOutcome, ConnectError> {
     // F9: reject malformed allowlists or pacing config even for library callers.
     scope
@@ -462,35 +498,38 @@ pub fn connect_bounded_paced(
 
     let mut current = first.clone();
     let mut hops: Vec<String> = Vec::new();
-    let (status, status_line, headers, body, truncated) = loop {
+    let (status, status_line, headers, body, truncated, final_peer_addr) = loop {
         // F5: re-check owner authorization window immediately before EVERY
         // wire dispatch (hop 0 and every redirect hop), regardless of pacer/delay.
         scope
             .check_window(crate::scope::now_unix())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
-        let request = build_request(&current);
-        let (raw, eof) = transport::http_get(scope, &current, &request).map_err(|e| match e {
-            ConnectError::Http(he) => {
-                ConnectError::Http(sanitize_http_error(he, Some(&current.origin)))
-            }
-            other => other,
-        })?;
-        let (parsed, redirect_location) =
-            parse_response_for_connect(&current, &raw, scope.max_output_bytes, eof)
-                .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
-        if let Some(p) = active_pacer.as_deref_mut() {
-            p.record_response_status(&current.origin, parsed.0);
-        }
+        let (wire, parsed, redirect_location) =
+            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), fetcher)?;
         if !is_redirect(parsed.0) {
-            break parsed;
+            break (
+                parsed.0,
+                parsed.1,
+                parsed.2,
+                parsed.3,
+                parsed.4,
+                wire.peer_addr,
+            );
         }
         // Nit 1: a headerless 3xx terminates here regardless of hop count.
         let Some(location) = redirect_location else {
-            break parsed;
+            break (
+                parsed.0,
+                parsed.1,
+                parsed.2,
+                parsed.3,
+                parsed.4,
+                wire.peer_addr,
+            );
         };
         // F7: record this completed wire GET before validating/refusing the
         // next hop so redirect refusals never erase a GET that already ran.
-        let hop_outcome = build_hop_outcome(&current, &hops, &parsed);
+        let hop_outcome = build_hop_outcome(&current, &hops, &parsed, wire.peer_addr.as_deref());
         let hop_keys = has_url_query(&current.raw).then(|| query_keys(&current.raw));
         pacing
             .audit
@@ -531,7 +570,47 @@ pub fn connect_bounded_paced(
         body,
         truncated,
         dry_run: false,
+        peer_addr: final_peer_addr,
     })
+}
+
+fn dispatch_and_parse_hop(
+    scope: &Scope,
+    current: &HttpUrl,
+    pacer: Option<&mut Pacer>,
+    fetcher: &dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
+) -> Result<
+    (
+        transport::HttpWireResponse,
+        crate::http::ParsedResponse,
+        Option<String>,
+    ),
+    ConnectError,
+> {
+    let request = build_request(current);
+    let wire = match fetcher(scope, current, &request) {
+        Ok(w) => w,
+        Err(err @ (ConnectError::ConnectTimeout(_) | ConnectError::ResponseTimeout(_))) => {
+            if let Some(p) = pacer {
+                p.record_response_status(&current.origin, SYNTHETIC_TIMEOUT_STATUS);
+            }
+            return Err(err);
+        }
+        Err(ConnectError::Http(he)) => {
+            return Err(ConnectError::Http(sanitize_http_error(
+                he,
+                Some(&current.origin),
+            )));
+        }
+        Err(other) => return Err(other),
+    };
+    let (parsed, redirect_location) =
+        parse_response_for_connect(current, &wire.raw, scope.max_output_bytes, wire.eof)
+            .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
+    if let Some(p) = pacer {
+        p.record_response_status(&current.origin, parsed.0);
+    }
+    Ok((wire, parsed, redirect_location))
 }
 
 fn reconcile_scope_pacer(
@@ -568,6 +647,7 @@ fn build_dry_run_outcome(first: &HttpUrl) -> ConnectOutcome {
         body: build_request(&preview_url),
         truncated: false,
         dry_run: true,
+        peer_addr: None,
     }
 }
 
@@ -575,6 +655,7 @@ fn build_hop_outcome(
     current: &HttpUrl,
     hops: &[String],
     parsed: &(u16, String, String, String, bool),
+    peer_addr: Option<&str>,
 ) -> ConnectOutcome {
     let redacted = redacted_url_display(&current.raw);
     ConnectOutcome {
@@ -588,6 +669,7 @@ fn build_hop_outcome(
         body: parsed.3.clone(),
         truncated: parsed.4,
         dry_run: false,
+        peer_addr: peer_addr.map(str::to_string),
     }
 }
 
@@ -757,14 +839,24 @@ mod tests {
         });
         let err = connect_bounded(&scope, "http://127.0.0.1:9/x", false).unwrap_err();
         assert!(matches!(err, ConnectError::WindowRefused(_)));
-        // Valid window around now: passes the window gate, fails later at TCP.
+        // Valid window around now: passes the window gate, then refused by the
+        // mandatory Direct live Egress IP Guard on 127.0.0.1.
         let now = crate::scope::now_unix();
         scope.window = Some(Window {
             start_unix: now.saturating_sub(10),
             end_unix: now + 600,
         });
         let err = connect_bounded(&scope, "http://127.0.0.1:9/x", false).unwrap_err();
-        assert!(matches!(err, ConnectError::DirectConnect(_)));
+        assert!(
+            matches!(
+                err,
+                ConnectError::EgressGuardRefused {
+                    reason_class: "loopback",
+                    ..
+                }
+            ),
+            "expected EgressGuardRefused(loopback), got {err:?}"
+        );
         // Lab scope without a window stays valid (backwards compatible).
         let lab = direct_scope(9);
         assert!(lab.check_window(crate::scope::now_unix()).is_ok());
@@ -1024,6 +1116,7 @@ mod tests {
                     body: "ok".to_string(),
                     truncated: false,
                     dry_run,
+                    peer_addr: None,
                 })
             }
         }
@@ -1382,5 +1475,413 @@ mod tests {
         );
         assert_eq!(sink.hop_keys, vec![Some(vec!["tok".to_string()])]);
         assert!(sink.hop_urls.iter().all(|u| !u.contains(canary)));
+    }
+
+    fn live_direct_scope(targets: &[&str], allowlist: &[&str]) -> Scope {
+        let now = crate::scope::now_unix();
+        let mut s = Scope::default_lab();
+        s.mode = "live".into();
+        s.targets = targets.iter().map(|t| (*t).to_string()).collect();
+        s.transport = TransportConfig::Direct;
+        s.window = Some(crate::scope::Window {
+            start_unix: now.saturating_sub(10),
+            end_unix: now + 600,
+        });
+        s.connect_allowlist = allowlist.iter().map(|a| (*a).to_string()).collect();
+        s
+    }
+
+    #[test]
+    fn egress_guard_refuses_non_global_dns_without_dial_or_ip_leak() {
+        use std::net::{IpAddr, SocketAddr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live_scope = live_direct_scope(
+            &["api.example.invalid"],
+            &[
+                "http://api.example.invalid:80",
+                "http://meta.example.invalid.:80",
+            ],
+        );
+
+        for (url, ip_str, expected_class) in [
+            (
+                "http://api.example.invalid:80/latest",
+                "169.254.169.254",
+                "link_local",
+            ),
+            (
+                "http://API.EXAMPLE.INVALID:80/x",
+                "10.20.30.40",
+                "private_rfc1918",
+            ),
+            ("http://meta.example.invalid.:80/x", "127.0.0.1", "loopback"),
+            (
+                "http://api.example.invalid:80/v6map",
+                "::ffff:127.0.0.1",
+                "loopback",
+            ),
+            (
+                "http://api.example.invalid:80/v6priv",
+                "::ffff:10.0.0.5",
+                "private_rfc1918",
+            ),
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            let dial_calls = Arc::new(AtomicUsize::new(0));
+            let dial_calls_bg = Arc::clone(&dial_calls);
+            let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+                transport::http_get_with(
+                    s,
+                    u,
+                    req,
+                    &|_h, p| Ok(vec![SocketAddr::new(ip, p)]),
+                    &|_addr, _rem| {
+                        dial_calls_bg.fetch_add(1, Ordering::SeqCst);
+                        Err(std::io::Error::other("must not dial"))
+                    },
+                )
+            };
+            let mut noop = NoopAuditSink;
+            let err = connect_bounded_paced_with(
+                &live_scope,
+                url,
+                false,
+                ConnectPacing {
+                    pacer: None,
+                    proposed_delay_ms: None,
+                    origin_class: None,
+                    window_end_unix: live_scope.window.map(|w| w.end_unix),
+                    audit: &mut noop,
+                },
+                &fetcher,
+            )
+            .unwrap_err();
+            assert_eq!(dial_calls.load(Ordering::SeqCst), 0);
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::EgressGuardRefused { reason_class, .. } if reason_class == expected_class
+                ),
+                "url={url} ip={ip_str} got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(ip_str),
+                "error leaked resolved IP {ip_str}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_rebinding_uses_pinned_passing_ip_not_rebased_lookup() {
+        use std::net::{IpAddr, SocketAddr, TcpStream};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live_scope =
+            live_direct_scope(&["api.example.invalid"], &["http://api.example.invalid:80"]);
+        let local_port = one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npinned",
+        );
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_bg = Arc::clone(&lookups);
+        let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialed_bg = Arc::clone(&dialed);
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+            transport::http_get_with(
+                s,
+                u,
+                req,
+                &|_h, p| {
+                    let n = lookups_bg.fetch_add(1, Ordering::SeqCst);
+                    let ip: IpAddr = if n == 0 {
+                        "93.184.216.34".parse().unwrap()
+                    } else {
+                        "10.0.0.1".parse().unwrap()
+                    };
+                    Ok(vec![SocketAddr::new(ip, p)])
+                },
+                &|addr, rem| {
+                    dialed_bg.lock().unwrap().push(addr);
+                    TcpStream::connect_timeout(
+                        &SocketAddr::new("127.0.0.1".parse().unwrap(), local_port),
+                        rem,
+                    )
+                },
+            )
+        };
+        let mut noop = NoopAuditSink;
+        let out = connect_bounded_paced_with(
+            &live_scope,
+            "http://api.example.invalid:80/ok",
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: live_scope.window.map(|w| w.end_unix),
+                audit: &mut noop,
+            },
+            &fetcher,
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, "pinned");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 80)]
+        );
+        assert_eq!(
+            out.peer_addr.as_deref(),
+            Some("peer_addr=redacted class=global guard=pass")
+        );
+    }
+
+    #[test]
+    fn redirect_hop_resolving_private_ip_is_refused() {
+        use std::net::{IpAddr, SocketAddr, TcpStream};
+        use std::sync::Mutex;
+
+        let scope = live_direct_scope(
+            &["hop0.example.invalid"],
+            &[
+                "http://hop0.example.invalid:80",
+                "http://hop1.example.invalid:80",
+            ],
+        );
+        let hop0_port = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://hop1.example.invalid:80/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialed_bg = Arc::clone(&dialed);
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+            transport::http_get_with(
+                s,
+                u,
+                req,
+                &|h, p| {
+                    let ip: IpAddr = if h == "hop0.example.invalid" {
+                        "93.184.216.34".parse().unwrap()
+                    } else {
+                        "10.0.0.9".parse().unwrap()
+                    };
+                    Ok(vec![SocketAddr::new(ip, p)])
+                },
+                &|addr, rem| {
+                    dialed_bg.lock().unwrap().push(addr);
+                    TcpStream::connect_timeout(
+                        &SocketAddr::new("127.0.0.1".parse().unwrap(), hop0_port),
+                        rem,
+                    )
+                },
+            )
+        };
+        let mut noop = NoopAuditSink;
+        let err = connect_bounded_paced_with(
+            &scope,
+            "http://hop0.example.invalid:80/start",
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: scope.window.map(|w| w.end_unix),
+                audit: &mut noop,
+            },
+            &fetcher,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::EgressGuardRefused {
+                reason_class: "private_rfc1918",
+                ..
+            }
+        ));
+        assert!(!err.to_string().contains("10.0.0.9"));
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redirect_hop_resolving_global_ip_is_re_pinned_and_succeeds() {
+        use std::net::{IpAddr, SocketAddr, TcpStream};
+        use std::sync::Mutex;
+
+        let scope = live_direct_scope(
+            &["hop0.example.invalid"],
+            &[
+                "http://hop0.example.invalid:80",
+                "http://hop1.example.invalid:80",
+            ],
+        );
+        let hop0_port = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://hop1.example.invalid:80/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let hop1_port = one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
+        );
+        let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialed_bg = Arc::clone(&dialed);
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+            let target_port = if u.host == "hop0.example.invalid" {
+                hop0_port
+            } else {
+                hop1_port
+            };
+            transport::http_get_with(
+                s,
+                u,
+                req,
+                &|h, p| {
+                    let ip: IpAddr = if h == "hop0.example.invalid" {
+                        "93.184.216.34".parse().unwrap()
+                    } else {
+                        "93.184.216.35".parse().unwrap()
+                    };
+                    Ok(vec![SocketAddr::new(ip, p)])
+                },
+                &|addr, rem| {
+                    dialed_bg.lock().unwrap().push(addr);
+                    TcpStream::connect_timeout(
+                        &SocketAddr::new("127.0.0.1".parse().unwrap(), target_port),
+                        rem,
+                    )
+                },
+            )
+        };
+        let mut noop = NoopAuditSink;
+        let out = connect_bounded_paced_with(
+            &scope,
+            "http://hop0.example.invalid:80/start",
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: scope.window.map(|w| w.end_unix),
+                audit: &mut noop,
+            },
+            &fetcher,
+        )
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, "done");
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            vec![
+                SocketAddr::new("93.184.216.34".parse().unwrap(), 80),
+                SocketAddr::new("93.184.216.35".parse().unwrap(), 80),
+            ]
+        );
+    }
+
+    #[test]
+    fn timeout_records_synthetic_599_into_per_origin_backoff() {
+        use crate::pacing::PacingConfig;
+
+        struct VecSink(Vec<PacingRecord>);
+        impl ConnectAuditSink for VecSink {
+            fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
+                self.0.push(record.clone());
+                Ok(())
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = conn.read(&mut buf);
+                    let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                }
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![origin.clone()];
+        scope.connect_timeout_ms = 500;
+        scope.response_timeout_ms.insert(origin.clone(), 150);
+        let cfg = PacingConfig {
+            max_requests: 5,
+            max_requests_per_origin: 5,
+            min_delay_ms: 10,
+            max_delay_ms: 100,
+            pareto_alpha: 2.0,
+            burst_size: 10,
+            burst_cooldown_multiplier: 1.0,
+            backoff_factor: 2.0,
+            seed: Some(7),
+            circadian: None,
+        };
+        scope.pacing = Some(cfg.clone());
+        let mut pacer = Pacer::new(&cfg);
+        let mut sink = VecSink(Vec::new());
+
+        // First call times out -> ResponseTimeout, synthetic 599 increments backoff_level to 1.
+        let err = connect_bounded_paced(
+            &scope,
+            &format!("{origin}/stall"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut pacer),
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Connect),
+                window_end_unix: None,
+                audit: &mut sink,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::ResponseTimeout(1)),
+            "got {err:?}"
+        );
+        assert_eq!(pacer.backoff_level(&origin), 1);
+
+        // Second call sees backoff_level=1 in its pacing record and bumps heat to 2 on timeout.
+        let _ = connect_bounded_paced(
+            &scope,
+            &format!("{origin}/stall2"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut pacer),
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Connect),
+                window_end_unix: None,
+                audit: &mut sink,
+            },
+        );
+        let _ = done_tx.send(());
+        assert_eq!(sink.0.len(), 2);
+        assert_eq!(sink.0[0].backoff_level, 0);
+        assert_eq!(sink.0[1].backoff_level, 1);
+        assert_eq!(pacer.backoff_level(&origin), 2);
+
+        // ConnectTimeout also records synthetic 599 into per-origin backoff.
+        let mut dial_scope = scope;
+        dial_scope.connect_timeout_ms = 0;
+        let conn_err = connect_bounded_paced(
+            &dial_scope,
+            &format!("{origin}/dial-timeout"),
+            false,
+            ConnectPacing {
+                pacer: Some(&mut pacer),
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Connect),
+                window_end_unix: None,
+                audit: &mut sink,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(conn_err, ConnectError::ConnectTimeout(0)),
+            "got {conn_err:?}"
+        );
+        assert_eq!(pacer.backoff_level(&origin), 3);
     }
 }

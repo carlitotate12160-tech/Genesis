@@ -103,8 +103,13 @@ fn connect_effect_line(
     headers: &str,
     body: &str,
 ) -> String {
+    let peer = outcome
+        .peer_addr
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |p| format!(" {p}"));
     format!(
-        "connect origin={} status={} dry_run={} truncated={truncated} headers={headers} body={body}",
+        "connect origin={} status={} dry_run={} truncated={truncated}{peer} headers={headers} body={body}",
         outcome.origin, outcome.status, outcome.dry_run
     )
 }
@@ -255,6 +260,7 @@ mod tests {
             body: "b".to_string(),
             truncated: false,
             dry_run: false,
+            peer_addr: None,
         };
         let line = connect_effect_line(&conn, false, "h: v", "b");
         for key in [
