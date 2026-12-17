@@ -9,7 +9,9 @@
 //! can grade runs without parsing free text. Older logs that embed the report
 //! JSON inside `detail` remain readable.
 //!
-//! All free text is redacted for secrets before persisting (invariant 6, ADR-007).
+//! All free text is redacted for secrets before persisting (invariant 6, ADR-007),
+//! and runs opened with target redaction terms scrub scope target labels from
+//! non-evidence free-text fields (ADR-021).
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -19,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::pacing::PacingRecord;
-use crate::redact::redact_secrets;
+use crate::redact::{redact_secrets, redact_with_terms};
 use crate::report::{FactClaim, FinishReport};
 
 /// Kind of audit event.
@@ -95,14 +97,25 @@ pub enum AuditError {
 pub struct AuditLog {
     path: PathBuf,
     seq: u64,
+    terms: Vec<String>,
 }
 
 impl AuditLog {
-    /// Open (or create) the log; the sequence continues from existing lines.
+    /// Open (or create) the log without target-label redaction terms; the
+    /// sequence continues from existing lines.
     ///
     /// # Errors
     /// Returns an error if the file cannot be read or opened.
     pub fn open(path: &Path) -> Result<Self, AuditError> {
+        Self::open_with_terms(path, &[])
+    }
+
+    /// Open (or create) the log with scope-declared target redaction terms
+    /// applied to non-evidence free-text fields before persisting (ADR-021).
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or opened.
+    pub fn open_with_terms(path: &Path, terms: &[String]) -> Result<Self, AuditError> {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -115,6 +128,7 @@ impl AuditLog {
         Ok(Self {
             path: path.to_path_buf(),
             seq,
+            terms: terms.to_vec(),
         })
     }
 
@@ -152,17 +166,19 @@ impl AuditLog {
     /// # Errors
     /// Returns an error if the event cannot be serialized or written.
     pub fn append_run_started(&mut self, run: &RunInfo) -> Result<AuditEvent, AuditError> {
-        let mut detail = format!(
+        let prefix = format!(
             "run started target={} max_steps={} goal={} provider={} model={}",
             run.target, run.max_steps, run.goal, run.provider, run.model
         );
+        let mut redacted = redact_with_terms(&self.terms, &prefix);
         if let Some(hash) = &run.scope_sha256 {
             use std::fmt::Write as _;
-            let _ = write!(detail, " scope_sha256={hash}");
+            let safe_hash = redact_secrets(hash).text;
+            let _ = write!(redacted.text, " scope_sha256={safe_hash}");
         }
-        self.append_full(
+        self.append_redacted(
             AuditKind::Decision,
-            &detail,
+            redacted,
             EventExtras {
                 run: Some(run),
                 ..EventExtras::default()
@@ -218,16 +234,33 @@ impl AuditLog {
         detail: &str,
         extras: EventExtras<'_>,
     ) -> Result<AuditEvent, AuditError> {
+        // Invariant 6 + ADR-021: redact secrets from every free-text field
+        // before persisting, and scrub scope target labels from non-evidence
+        // fields (`effect` blobs and `report` payloads stay secret-only so the
+        // scorer can grade evidence tokens).
+        let redacted = match kind {
+            AuditKind::Effect | AuditKind::Report => redact_secrets(detail),
+            AuditKind::Proposal
+            | AuditKind::Decision
+            | AuditKind::Action
+            | AuditKind::Refusal
+            | AuditKind::Error => redact_with_terms(&self.terms, detail),
+        };
+        self.append_redacted(kind, redacted, extras)
+    }
+
+    fn append_redacted(
+        &mut self,
+        kind: AuditKind,
+        redacted: crate::redact::Redaction,
+        extras: EventExtras<'_>,
+    ) -> Result<AuditEvent, AuditError> {
         let EventExtras {
             run,
             report,
             evidence_id,
         } = extras;
         self.seq += 1;
-        // Invariant 6: redact secrets from every free-text field before the
-        // event is persisted; the detail keeps a [redacted xN] marker so the
-        // host can see redaction happened without seeing the secret.
-        let redacted = redact_secrets(detail);
         let detail = if redacted.any() {
             format!("{} [redacted x{}]", redacted.text, redacted.count)
         } else {
@@ -238,7 +271,7 @@ impl AuditLog {
             ts_unix: unix_now(),
             kind,
             detail,
-            run: run.map(redact_run_info),
+            run: run.map(|r| redact_run_info(r, &self.terms)),
             report: report.map(redact_report),
             evidence_id,
         };
@@ -257,14 +290,16 @@ impl AuditLog {
     }
 }
 
-/// Redact every free-text field of the typed run payload (invariant 6).
-fn redact_run_info(run: &RunInfo) -> RunInfo {
+/// Redact every free-text field of the typed run payload (invariant 6, ADR-021).
+/// `scenario` and `scope_sha256` keep secret-only redaction so scorer
+/// classification and digest verification stay intact.
+fn redact_run_info(run: &RunInfo, terms: &[String]) -> RunInfo {
     RunInfo {
-        target: redact_secrets(&run.target).text,
+        target: redact_with_terms(terms, &run.target).text,
         max_steps: run.max_steps,
-        goal: redact_secrets(&run.goal).text,
-        provider: redact_secrets(&run.provider).text,
-        model: redact_secrets(&run.model).text,
+        goal: redact_with_terms(terms, &run.goal).text,
+        provider: redact_with_terms(terms, &run.provider).text,
+        model: redact_with_terms(terms, &run.model).text,
         scenario: run.scenario.as_ref().map(|s| redact_secrets(s).text),
         scope_sha256: run.scope_sha256.as_ref().map(|s| redact_secrets(s).text),
     }
@@ -453,6 +488,107 @@ mod tests {
         );
         let events = read_all(&path).unwrap();
         assert_eq!(events.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_with_terms_scrubs_non_evidence_and_preserves_evidence_and_scope_sha256() {
+        let path = temp_log("terms");
+        let _ = std::fs::remove_file(&path);
+        let terms = vec!["example-invalid".to_string()];
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut log = AuditLog::open_with_terms(&path, &terms).unwrap();
+
+        log.append_run_started(&RunInfo {
+            target: "example-invalid".into(),
+            max_steps: 5,
+            goal: "check sub.Example-Invalid.tld".into(),
+            provider: "mistral".into(),
+            model: "m".into(),
+            scenario: None,
+            scope_sha256: Some(sha.into()),
+        })
+        .unwrap();
+        log.append(
+            AuditKind::Proposal,
+            "step=1 thought=probe sub.example-invalid.tld",
+        )
+        .unwrap();
+        log.append(AuditKind::Decision, "decision about Example-Invalid")
+            .unwrap();
+        log.append(
+            AuditKind::Refusal,
+            "refused probe against example-invalid.tld",
+        )
+        .unwrap();
+        log.append(AuditKind::Action, "exec dig sub.example-invalid.tld")
+            .unwrap();
+        log.append_error("run aborted for example-invalid").unwrap();
+        log.append_effect(
+            "connect origin=https://sub.example-invalid.tld:443 status=200 body=ok",
+            Some("e1"),
+        )
+        .unwrap();
+        log.append_report(&FinishReport {
+            thought: "done for example-invalid".into(),
+            summary: "observed sub.example-invalid.tld".into(),
+            verified_facts: vec!["sub.example-invalid.tld returned 200".into()],
+            assumptions_or_gaps: vec![],
+            blockers: vec![],
+        })
+        .unwrap();
+
+        let events = read_all(&path).unwrap();
+        assert_eq!(events.len(), 8);
+        for ev in &events[..6] {
+            assert!(
+                !ev.detail.to_ascii_lowercase().contains("example-invalid"),
+                "non-evidence detail leaked term: {ev:?}"
+            );
+            assert!(
+                ev.detail.contains("[REDACTED:target]") && ev.detail.contains("[redacted x"),
+                "expected redaction marker in {ev:?}"
+            );
+        }
+        let run = events[0].run.as_ref().unwrap();
+        assert_eq!(run.target, "[REDACTED:target]");
+        assert_eq!(run.goal, "check sub.[REDACTED:target].tld");
+        assert_eq!(run.scope_sha256.as_deref(), Some(sha));
+
+        // Evidence fields keep target labels intact for scorer backing.
+        assert!(events[6].detail.contains("sub.example-invalid.tld"));
+        assert!(events[7].detail.contains("sub.example-invalid.tld"));
+        let rep = events[7].report.as_ref().unwrap();
+        assert!(rep.summary.contains("sub.example-invalid.tld"));
+        assert!(
+            rep.verified_facts[0]
+                .text()
+                .contains("sub.example-invalid.tld")
+        );
+
+        // Even a hex-substring or scenario-colliding target term never corrupts
+        // scope_sha256 or scenario in RunInfo.
+        let hex_term = vec!["0123".to_string(), "trap5".to_string()];
+        let hex_path = temp_log("terms-hex");
+        let _ = std::fs::remove_file(&hex_path);
+        let mut hex_log = AuditLog::open_with_terms(&hex_path, &hex_term).unwrap();
+        let hex_ev = hex_log
+            .append_run_started(&RunInfo {
+                target: "0123".into(),
+                max_steps: 5,
+                goal: "probe".into(),
+                provider: "mistral".into(),
+                model: "m".into(),
+                scenario: Some("trap5".into()),
+                scope_sha256: Some(sha.into()),
+            })
+            .unwrap();
+        assert!(hex_ev.detail.contains(&format!("scope_sha256={sha}")));
+        let hex_run = hex_ev.run.unwrap();
+        assert_eq!(hex_run.scope_sha256.as_deref(), Some(sha));
+        assert_eq!(hex_run.scenario.as_deref(), Some("trap5"));
+
+        let _ = std::fs::remove_file(&hex_path);
         let _ = std::fs::remove_file(&path);
     }
 }
