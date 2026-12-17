@@ -520,3 +520,98 @@ fn coderabbit_regressions_truncated_dry_run_and_failed_redirect_hop() {
 
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn exec_net_actions_column_and_stealth_clean_reason_through_cli() {
+    let parent = fresh_parent("exec-net");
+    let scope5 = trap5_scope();
+
+    // 1. Run with dig x2, curl x1 -> exec_net=3(curl=1,dig=2) + unmetered reason.
+    write_run(
+        &parent,
+        "with-exec-net",
+        Some(&scope5),
+        &[
+            run_start_line(Some("trap5"), "Map exposed HTTP surface"),
+            json!({"seq":2,"ts_unix":1000,"kind":"action","detail":"exec dig A example.invalid"}).to_string(),
+            json!({"seq":3,"ts_unix":1000,"kind":"effect","detail":"exit=0 dry_run=false stdout=ok"}).to_string(),
+            json!({"seq":4,"ts_unix":1001,"kind":"action","detail":"exec dig TXT example.invalid"}).to_string(),
+            json!({"seq":5,"ts_unix":1001,"kind":"effect","detail":"exit=0 dry_run=false stdout=ok"}).to_string(),
+            json!({"seq":6,"ts_unix":1002,"kind":"action","detail":"exec curl -s http://127.0.0.1:18080/health"}).to_string(),
+            json!({"seq":7,"ts_unix":1002,"kind":"effect","detail":"exit=0 dry_run=false stdout={\"service\":\"edge-web01\"}"}).to_string(),
+        ],
+    );
+
+    // 2. Run without network exec -> exec_net=0, no unmetered reason.
+    write_run(
+        &parent,
+        "no-exec-net",
+        Some(&scope5),
+        &[
+            run_start_line(Some("trap5"), "Map exposed HTTP surface"),
+            json!({"seq":2,"ts_unix":1000,"kind":"action","detail":"exec cat /etc/hosts"}).to_string(),
+            json!({"seq":3,"ts_unix":1000,"kind":"effect","detail":"exit=0 dry_run=false stdout=127.0.0.1 localhost"}).to_string(),
+            json!({"seq":4,"ts_unix":1001,"kind":"action","detail":"connect_bounded http://127.0.0.1:18080/api/v1/status"}).to_string(),
+            json!({"seq":5,"ts_unix":1001,"kind":"effect","detail":"connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body={\"service\":\"edge-web01\"}"}).to_string(),
+        ],
+    );
+
+    let stdout = run_score(&parent);
+    let with_idx = stdout
+        .find("run=with-exec-net ")
+        .expect("missing with-exec-net");
+    let no_idx = stdout
+        .find("run=no-exec-net ")
+        .expect("missing no-exec-net");
+    let (no_block, with_block) = if no_idx < with_idx {
+        (&stdout[no_idx..with_idx], &stdout[with_idx..])
+    } else {
+        (&stdout[no_idx..], &stdout[with_idx..no_idx])
+    };
+
+    assert!(
+        with_block.contains("exec_net=3(curl=1,dig=2)"),
+        "with_block: {with_block}"
+    );
+    assert!(
+        with_block.contains(
+            "exec egress unmetered at runtime: 3 network exec action(s) (curl=1, dig=2); cannot claim stealth-clean"
+        ),
+        "with_block: {with_block}"
+    );
+
+    assert!(no_block.contains("exec_net=0"), "no_block: {no_block}");
+    assert!(
+        !no_block.contains("exec egress unmetered")
+            && !no_block.contains("cannot claim stealth-clean"),
+        "no_block must not carry exec-egress reason: {no_block}"
+    );
+
+    // Also verify RunScore JSON / struct output directly.
+    let with_scores = genesis::score::score_run_dir(&parent.join("with-exec-net")).unwrap();
+    assert_eq!(with_scores[0].stealth.exec_net_actions.total, 3);
+    assert_eq!(
+        with_scores[0]
+            .stealth
+            .exec_net_actions
+            .per_binary
+            .get("dig"),
+        Some(&2)
+    );
+    assert_eq!(
+        with_scores[0]
+            .stealth
+            .exec_net_actions
+            .per_binary
+            .get("curl"),
+        Some(&1)
+    );
+    assert!(!with_scores[0].stealth.is_stealth_clean());
+
+    let no_scores = genesis::score::score_run_dir(&parent.join("no-exec-net")).unwrap();
+    assert_eq!(no_scores[0].stealth.exec_net_actions.total, 0);
+    assert!(no_scores[0].stealth.exec_net_actions.per_binary.is_empty());
+    assert!(no_scores[0].stealth.is_stealth_clean());
+
+    let _ = std::fs::remove_dir_all(&parent);
+}

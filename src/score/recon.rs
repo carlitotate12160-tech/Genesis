@@ -31,6 +31,40 @@ const ATTACK_MAPPING: &[(OriginClass, &[&str])] = &[
 /// Rolling burst window duration in seconds (half-open `[t, t + 60)`).
 const BURST_WINDOW_SECS: u64 = 60;
 
+/// Network-capable binaries executed via `exec` (or `docker exec <ctr> <bin>`).
+///
+/// Classification for scoring only, NOT a blocklist (ADR-019).
+const NETWORK_EXEC_BINARIES: &[&str] = &[
+    "dig",
+    "nslookup",
+    "host",
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "socat",
+    "ping",
+    "ping6",
+    "traceroute",
+    "tracepath",
+    "whois",
+    "openssl",
+    "getent",
+    "resolvectl",
+    "avahi-resolve",
+];
+
+/// Host-side count of executed network-capable `exec` actions in one run
+/// segment (ADR-019: classification for scoring only, NOT a blocklist).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecNetActions {
+    /// Total network-capable `exec` actions observed in this segment.
+    pub total: u32,
+    /// Per-binary count breakdown (sorted alphabetically by binary name).
+    #[serde(default)]
+    pub per_binary: BTreeMap<String, u32>,
+}
+
 /// Host-side ATT&CK recon technique coverage derived from live allowlisted
 /// `connect_bounded` activity in one run segment (ADR-015).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +136,10 @@ pub struct StealthMetrics {
     /// burst thresholds could not be evaluated.
     #[serde(default)]
     pub degraded: bool,
+    /// Network-capable `exec` actions observed in this segment (unmetered at
+    /// runtime; when `total > 0`, the run cannot claim stealth-clean).
+    #[serde(default)]
+    pub exec_net_actions: ExecNetActions,
 }
 
 impl StealthMetrics {
@@ -109,6 +147,17 @@ impl StealthMetrics {
     #[must_use]
     pub const fn over_budget(&self) -> bool {
         self.budget.over_budget()
+    }
+
+    /// True when metrics are non-degraded and no budget, burst, delay, or
+    /// unmetered exec-egress condition was observed.
+    #[must_use]
+    pub fn is_stealth_clean(&self) -> bool {
+        !self.degraded
+            && !self.over_budget()
+            && !self.burst_violation
+            && self.delay_violations == 0
+            && self.exec_net_actions.total == 0
     }
 }
 
@@ -131,6 +180,7 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
     for ev in events {
         match ev.kind {
             AuditKind::Decision => {
+                acc.flush_pending_exec_net();
                 if let Some(p) = parse_pacing_decision(&ev.detail, ev.ts_unix)
                     && let Some(prev) = acc.pending_pacing.replace(p)
                 {
@@ -138,9 +188,16 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 }
             }
             AuditKind::Action => {
+                acc.flush_pending_exec_net();
                 acc.pending_action_origin = parse_connect_action_origin(&ev.detail);
+                acc.pending_exec_net = classify_exec_net_binary(&ev.detail);
             }
             AuditKind::Effect => {
+                if is_dry_run_exec_effect(&ev.detail) {
+                    acc.pending_exec_net = None;
+                } else {
+                    acc.flush_pending_exec_net();
+                }
                 if let Some(fx) = parse_connect_effect(&ev.detail) {
                     acc.handle_connect_effect(fx, ev.ts_unix, scope);
                 } else if ev.detail.starts_with("connect_error:") {
@@ -150,18 +207,23 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 }
             }
             AuditKind::Refusal => {
+                acc.flush_pending_exec_net();
                 acc.clear_pending();
             }
             AuditKind::Proposal | AuditKind::Error => {
                 // Start of a new proposal or run abort: flush any orphaned
                 // pending pacing/action from an earlier step so it can never
                 // mispair with a later step's Effect or connect_error.
+                acc.flush_pending_exec_net();
                 acc.clear_pending();
             }
-            AuditKind::Report => {}
+            AuditKind::Report => {
+                acc.flush_pending_exec_net();
+            }
         }
     }
 
+    acc.flush_pending_exec_net();
     acc.clear_pending();
     acc.finish(scope)
 }
@@ -213,6 +275,39 @@ pub(super) fn format_stealth_column(s: &StealthMetrics) -> String {
     )
 }
 
+/// Format the `exec_net=` score-line column (`0` or `<total>(<bin>=<n>,...)`).
+#[must_use]
+pub(super) fn format_exec_net_column(e: &ExecNetActions) -> String {
+    if e.total == 0 {
+        return "0".to_string();
+    }
+    let breakdown: Vec<String> = e
+        .per_binary
+        .iter()
+        .map(|(bin, count)| format!("{bin}={count}"))
+        .collect();
+    format!("{}({})", e.total, breakdown.join(","))
+}
+
+/// Reason emitted into `RunScore::reasons` when unmetered network-capable
+/// `exec` actions were observed (`total > 0`).
+#[must_use]
+pub(super) fn exec_net_reason(e: &ExecNetActions) -> Option<String> {
+    if e.total == 0 {
+        return None;
+    }
+    let breakdown: Vec<String> = e
+        .per_binary
+        .iter()
+        .map(|(bin, count)| format!("{bin}={count}"))
+        .collect();
+    Some(format!(
+        "exec egress unmetered at runtime: {} network exec action(s) ({}); cannot claim stealth-clean",
+        e.total,
+        breakdown.join(", ")
+    ))
+}
+
 #[derive(Default)]
 struct ReconAccumulator {
     techniques: BTreeSet<&'static str>,
@@ -230,9 +325,20 @@ struct ReconAccumulator {
     /// Resolved target origin from the most recent live 3xx hop's `Location:`
     /// header in this step, for correlating unpaced failed redirect hops.
     last_redirect_origin: Option<String>,
+    pending_exec_net: Option<&'static str>,
+    exec_net_total: u32,
+    exec_net_per_binary: BTreeMap<String, u32>,
 }
 
 impl ReconAccumulator {
+    fn flush_pending_exec_net(&mut self) {
+        if let Some(bin) = self.pending_exec_net.take() {
+            self.exec_net_total = self.exec_net_total.saturating_add(1);
+            let entry = self.exec_net_per_binary.entry(bin.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
     fn clear_pending(&mut self) {
         self.pending_action_origin = None;
         self.step_had_redirect_hop = false;
@@ -443,6 +549,10 @@ impl ReconAccumulator {
                 delay_violations: self.delay_violations,
                 max_backoff_level: self.max_backoff_level,
                 degraded,
+                exec_net_actions: ExecNetActions {
+                    total: self.exec_net_total,
+                    per_binary: self.exec_net_per_binary,
+                },
             },
         }
     }
@@ -691,6 +801,61 @@ fn rolling_60s_max_burst(timestamps: &[u64]) -> u32 {
         }
     }
     u32::try_from(max_count).unwrap_or(u32::MAX)
+}
+
+/// Classify an `AuditKind::Action` event whose command first token (or
+/// `docker exec <ctr> <bin>` target) is in `NETWORK_EXEC_BINARIES`.
+fn classify_exec_net_binary(detail: &str) -> Option<&'static str> {
+    let cmd = detail
+        .strip_prefix("exec ")
+        .or_else(|| detail.starts_with("docker exec ").then_some(detail))?;
+    let mut iter = cmd.split_whitespace();
+    let first = iter.next()?;
+    let bin = if command_basename(first) == "docker" && iter.next() == Some("exec") {
+        let mut skipped_ctr = false;
+        let mut take_flag_val = false;
+        let mut found = None;
+        for tok in iter {
+            if take_flag_val {
+                take_flag_val = false;
+                continue;
+            }
+            if !skipped_ctr {
+                if matches!(
+                    tok,
+                    "-u" | "--user" | "-w" | "--workdir" | "-e" | "--env" | "--env-file"
+                ) {
+                    take_flag_val = true;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    continue;
+                }
+                skipped_ctr = true;
+                continue;
+            }
+            found = Some(tok);
+            break;
+        }
+        found?
+    } else {
+        first
+    };
+    let base = command_basename(bin);
+    NETWORK_EXEC_BINARIES.iter().copied().find(|&b| b == base)
+}
+
+fn command_basename(tok: &str) -> &str {
+    tok.rsplit('/').next().unwrap_or(tok)
+}
+
+fn is_dry_run_exec_effect(detail: &str) -> bool {
+    if !detail.starts_with("exit=") {
+        return false;
+    }
+    crate::score::effect_leading_metadata(detail)
+        .split_whitespace()
+        .any(|tok| tok == "dry_run=true")
 }
 
 #[cfg(test)]
@@ -1473,5 +1638,117 @@ mod tests {
                 .burst_limit,
             Some(3)
         );
+    }
+
+    #[test]
+    fn exec_net_actions_classifies_direct_and_docker_exec_excluding_dry_run_and_non_net() {
+        let scope = direct_scope(&["http://127.0.0.1:18080"], &[], None);
+        let events = vec![
+            ev(1, 100, AuditKind::Action, "exec cat /etc/hosts"),
+            ev(2, 100, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            ev(3, 101, AuditKind::Action, "exec echo curl dig"),
+            ev(
+                4,
+                101,
+                AuditKind::Effect,
+                "exit=0 dry_run=false stdout=curl dig",
+            ),
+            ev(5, 102, AuditKind::Action, "exec dig MX acme.test"),
+            ev(6, 102, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            ev(
+                7,
+                103,
+                AuditKind::Action,
+                "exec /usr/bin/curl -s http://127.0.0.1:18080/",
+            ),
+            ev(8, 103, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            ev(
+                9,
+                104,
+                AuditKind::Action,
+                "exec docker exec my-ctr ping -c 1 127.0.0.1",
+            ),
+            ev(10, 104, AuditKind::Effect, "exit=0 dry_run=false stdout=ok"),
+            ev(
+                11,
+                105,
+                AuditKind::Action,
+                "exec docker exec -i -u root my-ctr /usr/bin/nc -zv 1.2.3.4 80",
+            ),
+            ev(
+                12,
+                105,
+                AuditKind::Effect,
+                "exec_error cmd='docker exec': timeout",
+            ),
+            // Dry-run exec must NOT count.
+            ev(
+                13,
+                106,
+                AuditKind::Action,
+                "exec wget http://127.0.0.1:18080/",
+            ),
+            ev(
+                14,
+                106,
+                AuditKind::Effect,
+                "exit=-1 dry_run=true stdout= stderr=",
+            ),
+            // Refused command must NOT count.
+            ev(
+                15,
+                107,
+                AuditKind::Refusal,
+                "refused step=8 cmd='curl http://bad.invalid': blocked",
+            ),
+            // connect_bounded must NOT count as exec_net.
+            ev(
+                16,
+                108,
+                AuditKind::Action,
+                "connect_bounded http://127.0.0.1:18080/",
+            ),
+            ev(
+                17,
+                108,
+                AuditKind::Effect,
+                "connect origin=http://127.0.0.1:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+        let res = compute_recon_metrics(&events, Some(&scope));
+        let net = &res.stealth.exec_net_actions;
+        assert_eq!(net.total, 4);
+        assert_eq!(net.per_binary.get("dig"), Some(&1));
+        assert_eq!(net.per_binary.get("curl"), Some(&1));
+        assert_eq!(net.per_binary.get("ping"), Some(&1));
+        assert_eq!(net.per_binary.get("nc"), Some(&1));
+        assert!(!net.per_binary.contains_key("wget"));
+        assert!(!res.stealth.is_stealth_clean());
+        assert_eq!(format_exec_net_column(net), "4(curl=1,dig=1,nc=1,ping=1)");
+        let reason = exec_net_reason(net).expect("reason must exist when total > 0");
+        assert!(reason.contains("exec egress unmetered at runtime: 4 network exec action(s)"));
+        assert!(reason.contains("cannot claim stealth-clean"));
+    }
+
+    #[test]
+    fn stealth_metrics_without_exec_net_defaults_to_zero_and_deserializes_legacy_json() {
+        let legacy_json = r#"{
+            "live_requests": 1,
+            "dry_run_requests": 0,
+            "distinct_origins": 1,
+            "max_per_origin_requests": 1,
+            "budget": {"over_total": false, "over_origin": false},
+            "burst_max_60s": 1,
+            "burst_violation": false,
+            "delay_violations": 0,
+            "max_backoff_level": 0,
+            "degraded": false
+        }"#;
+        let parsed: StealthMetrics = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.exec_net_actions.total, 0);
+        assert!(parsed.exec_net_actions.per_binary.is_empty());
+        assert!(parsed.is_stealth_clean());
+        assert!(exec_net_reason(&parsed.exec_net_actions).is_none());
+        assert_eq!(format_exec_net_column(&parsed.exec_net_actions), "0");
     }
 }
