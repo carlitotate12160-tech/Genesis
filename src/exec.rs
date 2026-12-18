@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::proc;
 use crate::scope::TransportConfig;
 
-pub(crate) const SSH_ALLOWLIST: &[&str] = &[
+const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     // SSH agent socket for operators who authenticate via ssh-agent.
@@ -25,7 +25,7 @@ pub(crate) const SSH_ALLOWLIST: &[&str] = &[
     #[cfg(windows)]
     "PROGRAMDATA",
 ];
-pub(crate) const DOCKER_ALLOWLIST: &[&str] = &[
+const DOCKER_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     // Docker daemon selection: operators may target a non-default daemon.
@@ -40,7 +40,7 @@ pub(crate) const DOCKER_ALLOWLIST: &[&str] = &[
 // MSYS_NO_PATHCONV prevents Git Bash SSH from converting POSIX paths in the
 // ProxyCommand (e.g. /usr/sbin/sshd) to Windows paths before passing them to
 // the native docker binary (owner-approved 2026-12-18).
-pub(crate) const SSH_LAB_ALLOWLIST: &[&str] = &[
+const SSH_LAB_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "SSH_AUTH_SOCK",
@@ -448,9 +448,10 @@ mod tests {
     #[test]
     fn msys_no_pathconv_only_in_ssh_lab_allowlist() {
         // Owner-approved 2026-12-18: MSYS_NO_PATHCONV only in SSH_LAB_ALLOWLIST.
+        // The curl-chain assertion moved to llm.rs when CURL_ALLOWLIST became
+        // private; this test no longer reaches across modules.
         assert!(SSH_LAB_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
         assert!(!SSH_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
         assert!(!DOCKER_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
-        assert!(!crate::llm::CURL_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
     }
 }

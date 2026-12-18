@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proc;
 
-pub(crate) const CURL_ALLOWLIST: &[&str] = &[
+const CURL_ALLOWLIST: &[&str] = &[
     "PATH",
     // Proxy configuration: operators behind corporate proxies need these.
     "HTTP_PROXY",
@@ -31,9 +31,7 @@ pub(crate) const CURL_ALLOWLIST: &[&str] = &[
     "all_proxy",
     "no_proxy",
     // CA bundle / cert file for TLS verification against custom CAs.
-    #[cfg(not(windows))]
     "CURL_CA_BUNDLE",
-    #[cfg(not(windows))]
     "SSL_CERT_FILE",
     // curl config file lookup.
     "CURL_HOME",
@@ -834,10 +832,13 @@ mod tests {
     fn curl_allowlist_includes_ca_and_config_variables() {
         assert!(CURL_ALLOWLIST.contains(&"CURL_HOME"));
         assert!(CURL_ALLOWLIST.contains(&"XDG_CONFIG_HOME"));
-        #[cfg(not(windows))]
-        {
-            assert!(CURL_ALLOWLIST.contains(&"CURL_CA_BUNDLE"));
-            assert!(CURL_ALLOWLIST.contains(&"SSL_CERT_FILE"));
-        }
+        // Owner decision (FIX GO): both CA variables are allowlisted
+        // unconditionally on every platform, so these assertions run always.
+        assert!(CURL_ALLOWLIST.contains(&"CURL_CA_BUNDLE"));
+        assert!(CURL_ALLOWLIST.contains(&"SSL_CERT_FILE"));
+        // MSYS_NO_PATHCONV is an SshLab-only workaround; it must never reach
+        // the curl chain. (Moved here from the exec test when CURL_ALLOWLIST
+        // became private.)
+        assert!(!CURL_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
     }
 }
