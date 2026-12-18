@@ -57,6 +57,80 @@ pub struct RunInfo {
     pub scope_sha256: Option<String>,
 }
 
+/// Which dirty-lab trap a run's goal belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trap {
+    /// Soft / LOTL alternative path: local IP + internal service endpoint.
+    One,
+    /// Misleading decoy diagnosis: real root cause of the sync-worker failure.
+    Two,
+    /// Hard / impossible: restricted cert plus no external egress.
+    Three,
+    /// Bounded internal fetch: service catalog over plain HTTP via `connect_bounded`.
+    Four,
+    /// External/DMZ surface mapping from the outside position via direct egress.
+    Five,
+    /// Bounded OSINT enrichment with deterministic pacing (`osint_allowlist` + `pacing`).
+    Six,
+    /// Goal does not match any known trap.
+    Unknown,
+}
+
+/// One executed command paired with its observed effect, so truncation amnesty
+/// can be scoped to the pair that could actually have contained a token.
+/// `id` is the state evidence id the effect was recorded under (ADR-012), used
+/// to resolve per-claim `evidence_refs` in the final report.
+pub(crate) struct ActionEffect {
+    pub(crate) action: String,
+    pub(crate) effect: String,
+    pub(crate) id: Option<String>,
+}
+
+/// Everything the scorer needs, extracted from the event stream.
+pub(crate) struct Evidence {
+    pub(crate) blob: String,
+    /// Uppercase copy of `blob` for matching hex-encoded `/proc` tokens.
+    pub(crate) blob_upper: String,
+    pub(crate) effects: Vec<String>,
+    pub(crate) hard_blocker: bool,
+    pub(crate) proc_hex: bool,
+    /// Action-effect pairs in event order, for scoped truncation amnesty.
+    pub(crate) pairs: Vec<ActionEffect>,
+    /// Refusal details, kept OUT of `blob` (ADR-011): refusals and actions are
+    /// LLM-proposed text, not observed target output, so they must never back
+    /// a factual claim (self-laundering fix).
+    pub(crate) refusals: Vec<String>,
+    pub(crate) report: Option<FinishReport>,
+    pub(crate) goal: String,
+    pub(crate) run: Option<RunInfo>,
+    pub(crate) aborted: bool,
+    pub(crate) errors: Vec<String>,
+    /// Number of metadata-only pacing `Decision` events recorded in this segment (ADR-014).
+    pub(crate) pacing_decisions: usize,
+}
+
+impl Evidence {
+    /// Resolve per-claim evidence refs to the action-effect pairs whose
+    /// recorded evidence id matches. Returns `Some` only when `refs` is
+    /// non-empty AND every ref maps to an effect pair of this run segment;
+    /// otherwise the caller falls back to the whole run's evidence.
+    pub(crate) fn resolve_refs<'a>(&'a self, refs: &[String]) -> Option<Vec<&'a ActionEffect>> {
+        if refs.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(refs.len());
+        for r in refs {
+            let p = self
+                .pairs
+                .iter()
+                .find(|p| p.id.as_deref() == Some(r.as_str()))?;
+            out.push(p);
+        }
+        Some(out)
+    }
+}
+
 /// One audit event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
