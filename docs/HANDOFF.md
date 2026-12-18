@@ -8,11 +8,10 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-18)
 
-- **main HEAD**: `930df3a28aebeb61bf106bff040c023377068435` (squash of PR #61).
-- **Last merged slice**: score-audit-types (PR #61). The move of `Evidence`,
-  `ActionEffect`, and `Trap` into `audit` broke the score↔honesty cycle.
+- **main HEAD**: `a29bd6dc88da564ffcb372859dc6e035b3e352a1` (squash of PR #62).
+- **Last merged slice**: orphan-pub-fns removal (PR #62).
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Open PRs**: orphan-pub-fns removal (this PR).
+- **Open PRs**: secret isolation (this PR).
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
@@ -30,9 +29,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
 2. **URL leaf refactor**: DONE, merged in PR #60.
 3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit**: DONE, merged in PR #61.
-   This PR removes the three orphan public wrappers identified in that slice.
-   Placement for `reasoner.rs` and `scope.rs` remains monitor only.
-4. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
+4. **Orphan-pub-fns removal**: DONE, merged in PR #62. Placement for
+   `reasoner.rs` and `scope.rs` remains monitor only.
+5. **Secret isolation (this PR)**: memory-only `.env` parsing, explicit LLM key
+   passing, `env_clear` and a per-child allowlist, zero production `unsafe`, and
+   a negative-control gate for child environment inheritance.
+6. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
