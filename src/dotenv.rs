@@ -8,14 +8,14 @@ use std::path::Path;
 
 /// Load `KEY=VALUE` pairs from `.env` in the current directory into memory.
 /// Silent on a missing or unreadable file; malformed lines are skipped.
-#[must_use]
+#[allow(clippy::must_use_candidate)] // Owner decision: no #[must_use] on dotenv loaders (F3).
 pub fn load() -> BTreeMap<String, String> {
     load_from(Path::new(".env"))
 }
 
 /// Same as [`load`], but from an explicit path. Exposed for tests.
 /// On Windows, keys are canonicalized to uppercase for environment lookup.
-#[must_use]
+#[allow(clippy::must_use_candidate)] // Owner decision: no #[must_use] on dotenv loaders (F3).
 pub fn load_from(path: &Path) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     let Ok(content) = std::fs::read_to_string(path) else {

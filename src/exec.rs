@@ -34,6 +34,20 @@ const DOCKER_ALLOWLIST: &[&str] = &[
     #[cfg(windows)]
     "SYSTEMROOT",
 ];
+// SshLab chains spawn ssh whose ProxyCommand is `docker exec`. The ProxyCommand
+// inherits the ssh process environment, so the ssh client needs the Docker-
+// selection variables too. Direct SSH must not receive them (owner amendment 3).
+const SSH_LAB_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "PROGRAMDATA",
+];
 
 /// Outcome of one bounded command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +189,7 @@ impl Executor {
                 let remote = build_remote_command(program, args);
                 let proxy =
                     format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-                let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
+                let mut cmd = proc::isolated_command("ssh", SSH_LAB_ALLOWLIST);
                 cmd.args([
                     "-i",
                     key_path,
@@ -248,7 +262,7 @@ pub fn direct_tcpip_command(
             sshd_config,
         } => {
             let proxy = format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-            let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
+            let mut cmd = proc::isolated_command("ssh", SSH_LAB_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,
@@ -409,5 +423,21 @@ mod tests {
     fn docker_allowlist_includes_daemon_selection() {
         assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_HOST"));
         assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+    }
+
+    #[test]
+    fn ssh_lab_allowlist_includes_docker_selection_for_proxycommand() {
+        // SshLab ProxyCommand (docker exec) inherits the ssh environment,
+        // so the ssh client needs DOCKER_HOST/DOCKER_CONTEXT (owner amendment 3).
+        assert!(SSH_LAB_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(SSH_LAB_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+        assert!(SSH_LAB_ALLOWLIST.contains(&"SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn direct_ssh_allowlist_excludes_docker_selection() {
+        // Owner amendment 3: direct SSH must not receive Docker-selection vars.
+        assert!(!SSH_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(!SSH_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
     }
 }
