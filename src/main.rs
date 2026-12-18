@@ -9,6 +9,7 @@
 //!   genesis connect <run-dir> [--dry-run] <url>
 //!   genesis score <run-dir | runs-parent>
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,10 +35,8 @@ use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::state::{Provenance, State};
 
 fn main() -> ExitCode {
-    // Auto-load `.env` from the cwd so provider keys do not have to be exported
-    // twice; existing process env vars always win. Values are never logged.
-    genesis::dotenv::load();
-    match run() {
+    let file_env = genesis::dotenv::load();
+    match run(&file_env) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -46,7 +45,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> anyhow::Result<ExitCode> {
+fn run(file_env: &BTreeMap<String, String>) -> anyhow::Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         usage();
@@ -57,7 +56,7 @@ fn run() -> anyhow::Result<ExitCode> {
         "init" => cmd_init(&rest),
         "observe" => cmd_observe(&rest),
         "exec" => cmd_exec(&rest),
-        "run" => cmd_run(&rest),
+        "run" => cmd_run(&rest, file_env),
         "show" => cmd_show(&rest),
         "connect" => cmd_connect(&rest),
         "score" => cmd_score(&rest),
@@ -299,7 +298,7 @@ fn parse_run_opts(args: &[String]) -> anyhow::Result<RunCliOpts> {
     })
 }
 
-fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
+fn cmd_run(args: &[String], file_env: &BTreeMap<String, String>) -> anyhow::Result<ExitCode> {
     let opts = parse_run_opts(args)?;
     let scope_path = opts.dir.join("scope.json");
     let mut scope = if scope_path.exists() {
@@ -322,7 +321,7 @@ fn cmd_run(args: &[String]) -> anyhow::Result<ExitCode> {
         return Err(anyhow::anyhow!("refused: {e}"));
     }
 
-    let outcome = match run_loop_guarded(&opts, &scope, &mut state, &mut audit) {
+    let outcome = match run_loop_guarded(&opts, &scope, &mut state, &mut audit, file_env) {
         Ok(outcome) => outcome,
         Err(err) => {
             // An aborted run must never vanish without a trace: record the abort
@@ -356,8 +355,10 @@ fn run_loop_guarded(
     scope: &Scope,
     state: &mut State,
     audit: &mut AuditLog,
+    file_env: &BTreeMap<String, String>,
 ) -> anyhow::Result<RunOutcome> {
-    let llm_config = LlmConfig::from_env(opts.provider.as_deref(), opts.model.as_deref())?;
+    let llm_config =
+        LlmConfig::from_env(opts.provider.as_deref(), opts.model.as_deref(), file_env)?;
     println!(
         "genesis run | provider={} model={} target={} max_steps={} dry_run={}",
         llm_config.provider,

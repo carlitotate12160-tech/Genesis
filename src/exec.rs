@@ -11,7 +11,24 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::proc;
 use crate::scope::TransportConfig;
+
+const SSH_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    // Windows OpenSSH uses the machine-wide configuration directory.
+    #[cfg(windows)]
+    "PROGRAMDATA",
+];
+const DOCKER_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+];
 
 /// Outcome of one bounded command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +170,7 @@ impl Executor {
                 let remote = build_remote_command(program, args);
                 let proxy =
                     format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-                let mut cmd = Command::new("ssh");
+                let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
                 cmd.args([
                     "-i",
                     key_path,
@@ -179,7 +196,7 @@ impl Executor {
                 key_path,
             } => {
                 let remote = build_remote_command(program, args);
-                let mut cmd = Command::new("ssh");
+                let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
                 cmd.args([
                     "-i",
                     key_path,
@@ -197,7 +214,7 @@ impl Executor {
                 cmd
             }
             TransportConfig::DockerExec { container } => {
-                let mut cmd = Command::new("docker");
+                let mut cmd = proc::isolated_command("docker", DOCKER_ALLOWLIST);
                 cmd.arg("exec").arg(container).arg(program).args(args);
                 cmd
             }
@@ -226,7 +243,7 @@ pub fn direct_tcpip_command(
             sshd_config,
         } => {
             let proxy = format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-            let mut cmd = Command::new("ssh");
+            let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,
@@ -252,7 +269,7 @@ pub fn direct_tcpip_command(
             user,
             key_path,
         } => {
-            let mut cmd = Command::new("ssh");
+            let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,

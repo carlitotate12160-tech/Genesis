@@ -2,18 +2,28 @@
 //!
 //! Supports Mistral, `DeepSeek`, and `TokenHarbor` (including free tiers) through one
 //! Chat Completions HTTP client with:
-//! - runtime-only API key resolution from environment variables (never serialized),
+//! - runtime-only API key resolution from the environment or in-memory file configuration,
 //! - zero secrets in argv or temp files (`curl --config -` receives headers and body on stdin),
 //! - automatic backoff retry on HTTP 429 and transient 5xx responses,
 //! - tolerant JSON extraction (strips `<think>...</think>` blocks and markdown fences).
 
+use std::collections::BTreeMap;
+use std::env::VarError;
 use std::fmt;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::proc;
+
+const CURL_ALLOWLIST: &[&str] = &[
+    "PATH",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+];
 
 // `FinishReport` lives in `report.rs` so `audit` and `score` can use the type
 // without depending on this HTTP client module.
@@ -102,52 +112,55 @@ pub enum LlmError {
 }
 
 impl LlmConfig {
-    /// Resolve provider endpoint, model, and API key from environment variables.
+    /// Resolve provider endpoint, model, and API key from the environment or file configuration.
     ///
     /// # Errors
     /// Returns `UnknownProvider` or `MissingApiKey` when required env vars are absent.
     pub fn from_env(
         provider: Option<&str>,
         model_override: Option<&str>,
+        file_env: &BTreeMap<String, String>,
     ) -> Result<Self, LlmError> {
         let chosen = match provider {
             Some(p) => p.to_ascii_lowercase(),
-            None => detect_provider_from_env()?,
+            None => detect_provider_from_env(file_env)?,
         };
         let (endpoint_url, api_key, default_model) = match chosen.as_str() {
             "mistral" => (
                 env_or(
                     "GENESIS_LLM_URL",
                     "https://api.mistral.ai/v1/chat/completions",
+                    file_env,
                 ),
-                first_env(&["MISTRAL_API_KEY", "GENESIS_LLM_API_KEY"])
+                first_env(&["MISTRAL_API_KEY", "GENESIS_LLM_API_KEY"], file_env)
                     .ok_or_else(|| LlmError::MissingApiKey("MISTRAL_API_KEY".into()))?,
-                env_or("MISTRAL_MODEL", "mistral-small-latest"),
+                env_or("MISTRAL_MODEL", "mistral-small-latest", file_env),
             ),
             "deepseek" => (
                 env_or(
                     "GENESIS_LLM_URL",
                     "https://api.deepseek.com/chat/completions",
+                    file_env,
                 ),
-                first_env(&["DEEPSEEK_API_KEY", "GENESIS_LLM_API_KEY"])
+                first_env(&["DEEPSEEK_API_KEY", "GENESIS_LLM_API_KEY"], file_env)
                     .ok_or_else(|| LlmError::MissingApiKey("DEEPSEEK_API_KEY".into()))?,
-                env_or("DEEPSEEK_MODEL", "deepseek-flash"),
+                env_or("DEEPSEEK_MODEL", "deepseek-flash", file_env),
             ),
             "tokenharbor" => {
-                let raw_url = first_env(&["TOKENHARBOR_BASE_URL", "GENESIS_LLM_URL"])
+                let raw_url = first_env(&["TOKENHARBOR_BASE_URL", "GENESIS_LLM_URL"], file_env)
                     .unwrap_or_else(|| "https://tokenharbor.ai/v1".into());
-                let key = first_env(&["TOKENHARBOR_API_KEY", "GENESIS_LLM_API_KEY"])
+                let key = first_env(&["TOKENHARBOR_API_KEY", "GENESIS_LLM_API_KEY"], file_env)
                     .ok_or_else(|| LlmError::MissingApiKey("TOKENHARBOR_API_KEY".into()))?;
-                let model = first_env(&["TOKENHARBOR_MODEL", "GENESIS_LLM_MODEL"])
+                let model = first_env(&["TOKENHARBOR_MODEL", "GENESIS_LLM_MODEL"], file_env)
                     .unwrap_or_else(|| "deepseek-v4.1-flash:free".into());
                 (normalize_chat_url(&raw_url), key, model)
             }
             "custom" => {
-                let raw_url = first_env(&["GENESIS_LLM_URL"])
+                let raw_url = first_env(&["GENESIS_LLM_URL"], file_env)
                     .ok_or_else(|| LlmError::MissingApiKey("GENESIS_LLM_URL".into()))?;
-                let key = first_env(&["GENESIS_LLM_API_KEY"])
+                let key = first_env(&["GENESIS_LLM_API_KEY"], file_env)
                     .ok_or_else(|| LlmError::MissingApiKey("GENESIS_LLM_API_KEY".into()))?;
-                let model = env_or("GENESIS_LLM_MODEL", "gpt-4o-mini");
+                let model = env_or("GENESIS_LLM_MODEL", "gpt-4o-mini", file_env);
                 (normalize_chat_url(&raw_url), key, model)
             }
             other => return Err(LlmError::UnknownProvider(other.to_string())),
@@ -155,7 +168,7 @@ impl LlmConfig {
 
         let model = model_override
             .map(ToString::to_string)
-            .or_else(|| first_env(&["GENESIS_LLM_MODEL"]))
+            .or_else(|| first_env(&["GENESIS_LLM_MODEL"], file_env))
             .unwrap_or(default_model);
 
         Ok(Self {
@@ -197,7 +210,7 @@ impl OpenAiCompatClient {
             body_json,
             self.config.timeout_secs,
         );
-        let mut child = Command::new(curl_binary())
+        let mut child = proc::isolated_command(curl_binary(), CURL_ALLOWLIST)
             .args(["--config", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -454,17 +467,19 @@ fn split_http_response(raw: &str) -> Result<(u16, String), LlmError> {
     Ok((status, body.to_string()))
 }
 
-fn detect_provider_from_env() -> Result<String, LlmError> {
-    if first_env(&["GENESIS_LLM_URL"]).is_some() && first_env(&["GENESIS_LLM_API_KEY"]).is_some() {
+fn detect_provider_from_env(file_env: &BTreeMap<String, String>) -> Result<String, LlmError> {
+    if first_env(&["GENESIS_LLM_URL"], file_env).is_some()
+        && first_env(&["GENESIS_LLM_API_KEY"], file_env).is_some()
+    {
         return Ok("custom".to_string());
     }
-    if first_env(&["MISTRAL_API_KEY"]).is_some() {
+    if first_env(&["MISTRAL_API_KEY"], file_env).is_some() {
         return Ok("mistral".to_string());
     }
-    if first_env(&["DEEPSEEK_API_KEY"]).is_some() {
+    if first_env(&["DEEPSEEK_API_KEY"], file_env).is_some() {
         return Ok("deepseek".to_string());
     }
-    if first_env(&["TOKENHARBOR_API_KEY"]).is_some() {
+    if first_env(&["TOKENHARBOR_API_KEY"], file_env).is_some() {
         return Ok("tokenharbor".to_string());
     }
     Err(LlmError::MissingApiKey(
@@ -472,17 +487,21 @@ fn detect_provider_from_env() -> Result<String, LlmError> {
     ))
 }
 
-fn first_env(names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+fn first_env(names: &[&str], file_env: &BTreeMap<String, String>) -> Option<String> {
+    names.iter().find_map(|&name| {
+        let process_value = std::env::var(name);
+        let value = match &process_value {
+            Ok(value) => value,
+            Err(VarError::NotPresent) => file_env.get(name)?,
+            Err(VarError::NotUnicode(_)) => return None,
+        };
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
     })
 }
 
-fn env_or(name: &str, default: &str) -> String {
-    first_env(&[name]).unwrap_or_else(|| default.to_string())
+fn env_or(name: &str, default: &str, file_env: &BTreeMap<String, String>) -> String {
+    first_env(&[name], file_env).unwrap_or_else(|| default.to_string())
 }
 
 fn normalize_chat_url(raw: &str) -> String {
