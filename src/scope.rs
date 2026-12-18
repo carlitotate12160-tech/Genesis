@@ -54,6 +54,9 @@ pub enum TransportConfig {
         port: u16,
         user: String,
         key_path: String,
+        /// Owner-declared known-host file for direct SSH.
+        #[serde(default)]
+        known_hosts_path: String,
     },
     /// Direct `docker exec` transport (no shell), kept for isolated container tests.
     DockerExec { container: String },
@@ -126,6 +129,9 @@ impl ScopeMode {
 /// Deterministic scope configuration for a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scope {
+    /// Scope schema version, defaulting to version 1 for older files.
+    #[serde(default = "legacy_schema_version")]
+    pub schema_version: u32,
     /// Run mode (`"lab"` or `"live"`). Deserialized via the closed [`ScopeMode`]
     /// enum so unknown values fail at parse time while preserving the string field.
     #[serde(deserialize_with = "deserialize_closed_mode")]
@@ -375,6 +381,10 @@ const BUILTIN_BLOCKED_COMMANDS: &[&str] = &[
     "expect",
 ];
 
+const fn legacy_schema_version() -> u32 {
+    1
+}
+
 impl Scope {
     /// Short stable label for the active transport, used in prompts and the
     /// deterministic scope-seed evidence entry (never contains host names).
@@ -392,6 +402,7 @@ impl Scope {
     #[must_use]
     pub fn default_lab() -> Self {
         Self {
+            schema_version: 2,
             mode: "lab".to_string(),
             targets: vec!["genesis-target".to_string()],
             transport: TransportConfig::SshLab {
@@ -445,6 +456,47 @@ impl Scope {
     /// Returns `InvalidMode`, `InvalidAllowlistEntry`,
     /// `InvalidResponseTimeoutOrigin`, `InvalidPacing`, or `InvalidTargetTransport`.
     pub fn validate(&self) -> Result<(), ScopeError> {
+        if !matches!(self.schema_version, 1 | 2) {
+            return Err(ScopeError::InvalidTargetTransport(
+                "schema_version must be 1 or 2".into(),
+            ));
+        }
+        if let TransportConfig::Ssh {
+            host,
+            port,
+            user,
+            key_path,
+            known_hosts_path,
+        } = &self.transport
+        {
+            let invalid =
+                |field| ScopeError::InvalidTargetTransport(format!("ssh {field} is invalid"));
+            if host.is_empty()
+                || host.starts_with('-')
+                || host.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !(is_ip_literal(host) || is_valid_live_hostname(host))
+            {
+                return Err(invalid("host"));
+            }
+            if user.is_empty()
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(invalid("user"));
+            }
+            if *port == 0 {
+                return Err(invalid("port"));
+            }
+            for (field, path) in [
+                ("key_path", key_path),
+                ("known_hosts_path", known_hosts_path),
+            ] {
+                if path.is_empty() || path.chars().any(char::is_control) {
+                    return Err(invalid(field));
+                }
+            }
+        }
         let mode = ScopeMode::parse(&self.mode)?;
         validate_origin_list("connect_allowlist", &self.connect_allowlist)?;
         validate_origin_list("osint_allowlist", &self.osint_allowlist)?;
@@ -749,13 +801,7 @@ fn validate_targets_transport(
                 }
             }
         }
-        TransportConfig::Ssh { host, .. } => {
-            if host.trim().is_empty() {
-                return Err(ScopeError::InvalidTargetTransport(
-                    "ssh host must not be empty".into(),
-                ));
-            }
-        }
+        TransportConfig::Ssh { .. } => {}
     }
     Ok(())
 }
@@ -1238,10 +1284,79 @@ mod tests {
                 port: 22,
                 user: "operator".to_string(),
                 key_path: "keys/op".to_string(),
+                known_hosts_path: "keys/known_hosts".to_string(),
             },
             window,
             ..Scope::default_lab()
         }
+    }
+
+    #[test]
+    fn ssh_scope_validates_file_and_programmatic_values() {
+        let dir = std::env::temp_dir().join(format!("genesis-scope-pin-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("scope.json");
+        let mut scope = live_scope(None);
+        for version in [1, 2] {
+            scope.schema_version = version;
+            scope.validate().unwrap();
+            scope.save(&path).unwrap();
+            let loaded = Scope::load(&path).unwrap();
+            assert_eq!(loaded.schema_version, version);
+            assert_eq!(loaded.transport, scope.transport);
+        }
+        for version in [0, 3] {
+            let mut invalid = scope.clone();
+            invalid.schema_version = version;
+            assert_ssh_scope_rejection(&invalid, &path, "schema_version");
+        }
+        for (field, value) in [
+            ("host", ""),
+            ("host", " "),
+            ("host", "has space"),
+            ("host", "host\u{7}"),
+            ("host", "-leading"),
+            ("host", "host..invalid"),
+            ("user", ""),
+            ("user", "u@host"),
+            ("key_path", ""),
+            ("key_path", "key\u{7}"),
+            ("known_hosts_path", ""),
+            ("known_hosts_path", "pin\u{7}"),
+        ] {
+            let mut invalid = scope.clone();
+            let TransportConfig::Ssh {
+                host,
+                user,
+                key_path,
+                known_hosts_path,
+                ..
+            } = &mut invalid.transport
+            else {
+                unreachable!();
+            };
+            *match field {
+                "host" => host,
+                "user" => user,
+                "key_path" => key_path,
+                "known_hosts_path" => known_hosts_path,
+                _ => unreachable!(),
+            } = value.into();
+            assert_ssh_scope_rejection(&invalid, &path, field);
+        }
+        let TransportConfig::Ssh { port, .. } = &mut scope.transport else {
+            unreachable!();
+        };
+        *port = 0;
+        assert_ssh_scope_rejection(&scope, &path, "port");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn assert_ssh_scope_rejection(scope: &Scope, path: &Path, field: &str) {
+        let expected = scope.validate().unwrap_err().to_string();
+        assert!(expected.contains(field));
+        std::fs::write(path, serde_json::to_vec(scope).unwrap()).unwrap();
+        assert_eq!(Scope::load(path).unwrap_err().to_string(), expected);
     }
 
     #[test]

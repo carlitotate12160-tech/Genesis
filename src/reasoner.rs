@@ -1412,6 +1412,7 @@ mod tests {
             port: 22,
             user: "u".into(),
             key_path: "k".into(),
+            known_hosts_path: "known_hosts".into(),
         };
         scope.window = window;
         scope

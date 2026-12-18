@@ -29,6 +29,10 @@ fn init_run(run: &str) {
 fn init_observe_show_roundtrip() {
     let (dir, run) = fresh_run("roundtrip");
     init_run(&run);
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(Path::new(&run).join("scope.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["schema_version"], 2);
     let out = Command::new(bin())
         .args(["observe", &run, "os=alpine"])
         .output()
@@ -136,7 +140,7 @@ fn unknown_command_fails() {
 /// Write a live (`ssh` transport) scope.json with the given window into `run`.
 fn write_live_scope(run: &str, window_json: &str) {
     let scope = format!(
-        r#"{{"mode":"live","targets":["live-host"],"transport":{{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op"}},"window":{window_json},"command_policy":"allowlist","allowed_commands":["uname","id"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}}"#
+        r#"{{"mode":"live","targets":["live-host"],"transport":{{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op","known_hosts_path":"keys/known_hosts"}},"window":{window_json},"command_policy":"allowlist","allowed_commands":["uname","id"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}}"#
     );
     std::fs::write(Path::new(run).join("scope.json"), scope).unwrap();
 }
@@ -146,7 +150,7 @@ fn ssh_transport_without_window_is_refused_and_audited() {
     let (dir, run) = fresh_run("ssh-no-window");
     init_run(&run);
     // Remove the window key entirely: a windowless live transport must refuse.
-    let scope = r#"{"mode":"live","targets":["live-host"],"transport":{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op"},"command_policy":"allowlist","allowed_commands":["uname"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
+    let scope = r#"{"mode":"live","targets":["live-host"],"transport":{"kind":"ssh","host":"live-host","port":22,"user":"operator","key_path":"keys/op","known_hosts_path":"keys/known_hosts"},"command_policy":"allowlist","allowed_commands":["uname"],"blocked_commands":[],"high_impact_commands":[],"high_impact_tools":[],"connect_allowlist":[],"max_timeout_secs":10,"max_steps":15,"max_output_bytes":4096,"dry_run":false}"#;
     std::fs::write(Path::new(&run).join("scope.json"), scope).unwrap();
 
     let out = Command::new(bin())
@@ -203,4 +207,92 @@ fn ssh_transport_outside_window_is_refused_and_audited() {
     assert!(audit.contains("refused run start"), "audit was: {audit}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_live_ssh_scope_missing_pin_fails_at_load() {
+    let (dir, run) = fresh_run("ssh-legacy-no-pin");
+    init_run(&run);
+    write_live_scope(&run, "null");
+    let path = Path::new(&run).join("scope.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["transport"]
+        .as_object_mut()
+        .unwrap()
+        .remove("known_hosts_path");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let error = genesis::scope::Scope::load(&path).unwrap_err();
+    assert!(error.to_string().contains("known_hosts_path"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn write_scope_with_missing_pin(run: &str) {
+    init_run(run);
+    let now = genesis::scope::now_unix();
+    write_live_scope(
+        run,
+        &format!(r#"{{"start_unix":{},"end_unix":{}}}"#, now - 60, now + 600),
+    );
+    let path = Path::new(run).join("scope.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["transport"]["host"] = serde_json::json!("127.0.0.1");
+    config["transport"]["known_hosts_path"] =
+        serde_json::json!(Path::new(run).join("missing-known-hosts"));
+    config["connect_allowlist"] = serde_json::json!(["http://127.0.0.1:8080"]);
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+fn assert_pin_refusal(run: &str, output: &std::process::Output) {
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("known_hosts_path"));
+    let audit = std::fs::read_to_string(Path::new(run).join("audit.jsonl")).unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|line| line.contains(r#""kind":"refusal""#) && line.contains("known_hosts_path"))
+    );
+}
+
+#[test]
+fn ssh_exec_preflight_refusal_is_audited_in_both_dry_run_settings() {
+    for (tag, flags) in [
+        ("exec-pin-live", &[][..]),
+        ("exec-pin-preview", &["--dry-run"][..]),
+    ] {
+        let (dir, run) = fresh_run(tag);
+        write_scope_with_missing_pin(&run);
+        let output = Command::new(bin())
+            .args(["exec", &run])
+            .args(flags)
+            .arg("id")
+            .output()
+            .unwrap();
+        assert_pin_refusal(&run, &output);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn ssh_connect_refuses_missing_pin_after_dry_run_boundary() {
+    let (dir, run) = fresh_run("connect-pin");
+    write_scope_with_missing_pin(&run);
+    let url = "http://127.0.0.1:8080/";
+    let output = Command::new(bin())
+        .args(["connect", &run, "--dry-run", url])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("dry_run=true"));
+    let output = Command::new(bin())
+        .args(["connect", &run, url])
+        .output()
+        .unwrap();
+    assert_pin_refusal(&run, &output);
+    std::fs::remove_dir_all(dir).unwrap();
 }
