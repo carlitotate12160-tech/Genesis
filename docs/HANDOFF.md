@@ -32,13 +32,32 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 4. **Orphan-pub-fns removal**: DONE, merged in PR #62. Placement for
    `reasoner.rs` and `scope.rs` remains monitor only.
 5. **Secret isolation (this PR)**: memory-only `.env` parsing, explicit LLM key
-   passing, `env_clear` and a per-child allowlist, zero production `unsafe`, and
-   a negative-control gate for child environment inheritance. Owner amendment
-   (2026-12-18, FIX GO): `.env` is LLM-configuration-only — its map is never
-   forwarded to child processes; child allowlists read the process environment
-   only. SSH isolation is per chain: SshLab ProxyCommand inherits the SSH-lab
-   allowlist (including `SSH_AUTH_SOCK`, `DOCKER_HOST`, `DOCKER_CONTEXT`);
-   direct SSH must not receive Docker-selection variables.
+   passing, `env_clear` and a per-child allowlist, zero production `unsafe`.
+   Owner decisions (2026-12-18 FIX GO, ratified): the `.env` map is
+   LLM-configuration-only; it is never forwarded to child processes and child
+   allowlists read the process environment only. Final allowlists - Direct
+   SSH: `PATH`, `HOME`, `SSH_AUTH_SOCK` (+ `SYSTEMROOT`, `PROGRAMDATA` on
+   Windows). SshLab: `PATH`, `HOME`, `SSH_AUTH_SOCK`, `DOCKER_HOST`,
+   `DOCKER_CONTEXT`, `MSYS_NO_PATHCONV` (+ `SYSTEMROOT`, `PROGRAMDATA` on
+   Windows). Direct Docker: `PATH`, `HOME`, `DOCKER_HOST`, `DOCKER_CONTEXT`
+   (+ `SYSTEMROOT` on Windows). Curl: `PATH`, proxy vars (upper- and
+   lowercase), `CURL_CA_BUNDLE`, `SSL_CERT_FILE` (unconditional on every
+   platform), `CURL_HOME`, `XDG_CONFIG_HOME` (+ `SYSTEMROOT` on Windows).
+   Accepted limitations: `DOCKER_HOST` and `DOCKER_CONTEXT` are forwarded but
+   `DOCKER_CONFIG` is not (excluded from Direct Docker and SshLab), so Docker
+   configuration below the allowlisted `HOME` can remain a daemon-selection
+   route; curl config discovery through `HOME`, `USERPROFILE`, and `APPDATA`
+   stays unavailable while `CURL_HOME` and `XDG_CONFIG_HOME` remain approved
+   routes, so not every curl config source is disabled. `MSYS_NO_PATHCONV` is
+   an allowlist-only, conditional SshLab workaround: never a default, never on
+   another chain, and forwarding is ineffective when the operator variable is
+   absent. SSH isolation is per chain: SshLab ProxyCommand may inherit the
+   approved SshLab variables; direct SSH must not receive Docker-selection
+   variables or `MSYS_NO_PATHCONV`. The four allowlists are private `const`s.
+   The in-module negative-control test was removed and replaced by mandatory
+   real-entrypoint dynamic controls (evidence kept outside the repo). The two
+   `#[allow(clippy::must_use_candidate)]` attributes on `dotenv::load` and
+   `dotenv::load_from` are ratified; no `#[must_use]` on those functions.
 6. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
