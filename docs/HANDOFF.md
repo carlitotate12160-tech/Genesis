@@ -8,11 +8,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-18)
 
-- **main HEAD**: `1c9af1792f2778b0bce314c52c14d5a97a403375` (squash of PR #60).
-- **Last merged slice**: URL leaf refactor (PR #60). URL parsing and validation
-  moved into the private `url` module, with public paths preserved through re-exports.
+- **main HEAD**: `930df3a28aebeb61bf106bff040c023377068435` (squash of PR #61).
+- **Last merged slice**: score-audit-types (PR #61). The move of `Evidence`,
+  `ActionEffect`, and `Trap` into `audit` broke the score↔honesty cycle.
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Open PRs**: score-audit-types (this PR).
+- **Open PRs**: orphan-pub-fns removal (this PR).
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
@@ -29,10 +29,10 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
 2. **URL leaf refactor**: DONE, merged in PR #60.
-3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit**: this PR breaks the
-   score↔honesty cycle. The small slice removing the 3 orphan pub fns follows.
+3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit**: DONE, merged in PR #61.
+   This PR removes the three orphan public wrappers identified in that slice.
    Placement for `reasoner.rs` and `scope.rs` remains monitor only.
-4. **Then roadmap v3.2**: E1 detection harness, then F1 typed audit (R6 is the
+4. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
