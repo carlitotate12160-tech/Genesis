@@ -8,17 +8,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-18)
 
-- **main HEAD**: `6e8fb2cddfa440015301e18647777965bdc665f5` (squash of PR #57; verified
-  against `origin/main` on 2026-12-18).
-- **Last merged slice**: S22 â PR #57 `feat/s22-scorer-redaction-pairing`. Scorer pairs
-  pacing `Decision`/`Effect` on redact-normalized origins; `classify_exec_net_binary`
-  fails closed on redacted tokens; one-shot CLI invocations open the audit with
-  term-redaction (`AuditLog::open_with_terms`). ADR-021 flipped PROPOSED â ACCEPTED in
-  its own `docs(adr):` commit inside #57.
-- **ADR status**: ADR-000 through ADR-021 are all ACCEPTED. New ADR drafts start at
-  ADR-022.
-- **Open PRs**: #58 â this documentation PR (owner reviews/merges; see queue item 1).
-  Not blocking R6, which branches from main `6e8fb2c`.
+- **main HEAD**: `2ebc25db302cb07f654e7449046cb868281a0f06` (squash of PR #59).
+- **Last merged slice**: R6 — PR #59 `refactor/audit-reader-parser-unification`.
+  R6 unified audit reader-side grammar under the effect and pacing modules.
+- **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
+- **Open PRs**: url-leaf (this PR).
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
@@ -33,27 +27,13 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 2. Next slice queue (order; updated 2026-12-18)
 
-1. **Owner reviews/merges docs PR #58** (this PR). Not blocking R6, which branches from
-   main `6e8fb2c`.
-2. **R6 execution â audit reader-side grammar unification (MODE: REFACTOR)**. Brief
-   Rev 4 approved:
-   [docs/briefs/r6-brief-rev4-approved.md](briefs/r6-brief-rev4-approved.md); GO prompt
-   ready. Code tab implements on branch `refactor/audit-reader-parser-unification` from
-   `6e8fb2c`, runs gates + adversarial pass, pushes PR vs main; Work reviews, owner
-   merges. **Status note (2026-12-18): implementation has STARTED and was handed over
-   mid-slice between implementers** â the branch exists at `6e8fb2c` with uncommitted
-   modifications in the 6 allowed files (`src/effect.rs`, `src/honesty.rs`,
-   `src/main.rs`, `src/pacing.rs`, `src/score.rs`, `src/score/recon.rs`), no commit
-   yet, tests untouched, characterization evidence not yet captured. The next
-   implementer audits the existing diff and continues in place; never two implementers
-   in the same checkout.
-3. **url.rs leaf slice (after R6)**: break the `scope -> http -> exec -> scope` cycle by
-   moving `parse_http_url` + `HttpUrl` into a new leaf `url.rs`; `scope.rs` re-exports;
-   brief via template v3 (Â§2b-ii).
-4. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit** (breaks the
-   score<->honesty cycle), then a small slice removing the 3 orphan pub fns;
+1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
+2. **URL leaf refactor**: this PR. Moves URL parsing and validation into the
+   private `url` module, with public paths preserved through re-exports.
+3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit** (breaks the
+   score↔honesty cycle), then a small slice removing the 3 orphan pub fns;
    `reasoner.rs`/`scope.rs` placement note "monitor" only, no split.
-5. **Then roadmap v3.2**: E1 detection harness, then F1 typed audit (R6 is the
+4. **Then roadmap v3.2**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
