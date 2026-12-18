@@ -575,15 +575,6 @@ impl Scope {
         }
     }
 
-    /// Check that a canonical connect origin is explicitly allowlisted.
-    ///
-    /// # Errors
-    /// Returns `ConnectOriginNotAllowed` when the origin is not in `connect_allowlist`
-    /// or `osint_allowlist`.
-    pub fn check_connect_origin(&self, origin: &str) -> Result<(), ScopeError> {
-        self.classify_connect_origin(origin).map(|_| ())
-    }
-
     /// Check that a target is explicitly listed in scope.
     ///
     /// # Errors
@@ -1193,18 +1184,18 @@ mod tests {
         assert!(!scope.is_high_impact_tool("exec"));
         assert_eq!(scope.connect_allowlist, Vec::<String>::new());
         assert!(matches!(
-            scope.check_connect_origin("http://inventory-api.lab.internal:8080"),
+            scope.classify_connect_origin("http://inventory-api.lab.internal:8080"),
             Err(ScopeError::ConnectOriginNotAllowed(_))
         ));
         scope.connect_allowlist = vec!["http://inventory-api.lab.internal:8080".to_string()];
         assert!(
             scope
-                .check_connect_origin("http://inventory-api.lab.internal:8080")
+                .classify_connect_origin("http://inventory-api.lab.internal:8080")
                 .is_ok()
         );
         assert!(
             scope
-                .check_connect_origin("http://inventory-api.lab.internal:80")
+                .classify_connect_origin("http://inventory-api.lab.internal:80")
                 .is_err()
         );
     }
