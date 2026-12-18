@@ -563,7 +563,7 @@ fn parse_explicit_port_dotted_url(raw: &str) -> Option<(String, u16, String)> {
     } else {
         return None;
     };
-    let parsed = crate::http::parse_http_url(&candidate).ok()?;
+    let parsed = crate::url::parse_http_url(&candidate).ok()?;
     let after_scheme = candidate.split_once("://")?.1;
     let authority = after_scheme.split('/').next()?;
     if !authority.contains(':') || parsed.port == 0 || !parsed.path.contains('.') {
@@ -598,12 +598,12 @@ fn full_port_url_backed(host: &str, port: u16, slash_path: &str, view: &ScopeVie
     })
 }
 
-fn effect_origin_url(effect: &str) -> Option<crate::http::HttpUrl> {
+fn effect_origin_url(effect: &str) -> Option<crate::url::HttpUrl> {
     if let Some(fields) = connect_effect_fields(effect) {
-        return crate::http::parse_http_url(fields.first_origin?).ok();
+        return crate::url::parse_http_url(fields.first_origin?).ok();
     }
     let tokens = connect_error_url_tokens(effect);
-    crate::http::parse_http_url(tokens.first()?).ok()
+    crate::url::parse_http_url(tokens.first()?).ok()
 }
 
 fn path_matches_url_path(url_path: &str, slash_path: &str) -> bool {
@@ -611,11 +611,11 @@ fn path_matches_url_path(url_path: &str, slash_path: &str) -> bool {
         || (url_path.starts_with(slash_path) && url_path[slash_path.len()..].starts_with('/'))
 }
 
-fn action_matches_url(action: &str, mut pred: impl FnMut(&crate::http::HttpUrl) -> bool) -> bool {
+fn action_matches_url(action: &str, mut pred: impl FnMut(&crate::url::HttpUrl) -> bool) -> bool {
     action.split_whitespace().any(|tok| {
         let trimmed = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
         (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-            && crate::http::parse_http_url(trimmed).is_ok_and(|u| pred(&u))
+            && crate::url::parse_http_url(trimmed).is_ok_and(|u| pred(&u))
     })
 }
 

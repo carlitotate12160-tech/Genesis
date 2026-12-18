@@ -12,8 +12,8 @@ use crate::connect::{
     ConnectOutcome, has_url_query, query_keys, redacted_url_display, strip_url_query,
 };
 use crate::exec::ExecOutcome;
-use crate::http::parse_http_url;
 use crate::redact::redact_secrets;
+use crate::url::parse_http_url;
 
 /// Format the shared audit `Action` line for one `connect_bounded` dispatch
 /// using an already-stripped URL and optional pre-sanitized query keys.

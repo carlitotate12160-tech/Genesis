@@ -29,9 +29,9 @@ mod transport;
 /// Never emitted as an HTTP response status in audit effects or scoring.
 pub const SYNTHETIC_TIMEOUT_STATUS: u16 = 599;
 
-// The wire protocol (URL parsing, request building, response parsing) lives in
-// `src/http.rs`; re-exported here so the public `genesis::connect::*` API is
-// unchanged.
+// Request building and response parsing live in `src/http.rs`. URL parsing
+// lives in `src/url.rs` and reaches the public `genesis::connect::*` API
+// through the HTTP module re-exports.
 pub use crate::http::{HttpUrl, MAX_REDIRECTS, parse_http_url};
 
 /// Errors for the bounded connect primitive.

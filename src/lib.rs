@@ -16,3 +16,4 @@ pub mod report;
 pub mod scope;
 pub mod score;
 pub mod state;
+mod url;

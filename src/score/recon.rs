@@ -17,10 +17,10 @@ use crate::effect::{
     ConnectEffectFields, connect_effect_fields, connect_error_url_tokens, leading_metadata,
     parse_connect_action_origin,
 };
-use crate::http::parse_http_url;
 use crate::pacing::{OriginClass, PacingFields, parse_pacing_decision};
 use crate::redact::redact_terms;
 use crate::scope::Scope;
+use crate::url::parse_http_url;
 
 /// Static host-side ATT&CK mapping keyed by `OriginClass` (ADR-015).
 ///

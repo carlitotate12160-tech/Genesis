@@ -1,6 +1,6 @@
 # ADR-023: Hybrid Work/Code delivery workflow (process decision)
 
-- Status: PROPOSED (draft added 2026-12-17; owner-approved 2026-12-15 and in force
+- Status: ACCEPTED (draft added 2026-12-17; owner-approved 2026-12-15 and in force
   since then, previously recorded only in the owner's private notes. Owner flips on
   merge of the next docs/slice PR per the Â§9 batching rule.)
 - Note: this is a delivery-process decision, not a product-architecture decision. It

@@ -655,7 +655,7 @@ where
 }
 
 fn is_canonical_origin(entry: &str) -> bool {
-    crate::http::parse_http_url(entry).is_ok_and(|parsed| {
+    crate::url::parse_http_url(entry).is_ok_and(|parsed| {
         parsed.origin == *entry
             && parsed.path == "/"
             && parsed.port > 0

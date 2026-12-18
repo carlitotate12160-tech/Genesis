@@ -1,6 +1,6 @@
 # ADR-022: Live autonomy model â full autonomy inside the deterministic envelope
 
-- Status: PROPOSED (draft added 2026-12-17; owner decision accepted 2026-12-17, this is
+- Status: ACCEPTED (draft added 2026-12-17; owner decision accepted 2026-12-17, this is
   its first repo ADR form. Owner flips on merge of the next docs/slice PR per the Â§9
   batching rule.)
 - Supersedes: none. Resolves the architect review dispute on Roadmap v3.2 ("fully
