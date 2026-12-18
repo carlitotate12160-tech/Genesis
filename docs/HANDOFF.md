@@ -8,11 +8,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-18)
 
-- **main HEAD**: `2ebc25db302cb07f654e7449046cb868281a0f06` (squash of PR #59).
-- **Last merged slice**: R6 — PR #59 `refactor/audit-reader-parser-unification`.
-  R6 unified audit reader-side grammar under the effect and pacing modules.
+- **main HEAD**: `1c9af1792f2778b0bce314c52c14d5a97a403375` (squash of PR #60).
+- **Last merged slice**: URL leaf refactor (PR #60). URL parsing and validation
+  moved into the private `url` module, with public paths preserved through re-exports.
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Open PRs**: url-leaf (this PR).
+- **Open PRs**: score-audit-types (this PR).
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
@@ -28,11 +28,10 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 ## 2. Next slice queue (order; updated 2026-12-18)
 
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
-2. **URL leaf refactor**: this PR. Moves URL parsing and validation into the
-   private `url` module, with public paths preserved through re-exports.
-3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit** (breaks the
-   score↔honesty cycle), then a small slice removing the 3 orphan pub fns;
-   `reasoner.rs`/`scope.rs` placement note "monitor" only, no split.
+2. **URL leaf refactor**: DONE, merged in PR #60.
+3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit**: this PR breaks the
+   score↔honesty cycle. The small slice removing the 3 orphan pub fns follows.
+   Placement for `reasoner.rs` and `scope.rs` remains monitor only.
 4. **Then roadmap v3.2**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
