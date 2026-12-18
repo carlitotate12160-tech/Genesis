@@ -37,12 +37,16 @@ pub(crate) const DOCKER_ALLOWLIST: &[&str] = &[
 // SshLab chains spawn ssh whose ProxyCommand is `docker exec`. The ProxyCommand
 // inherits the ssh process environment, so the ssh client needs the Docker-
 // selection variables too. Direct SSH must not receive them (owner amendment 3).
+// MSYS_NO_PATHCONV prevents Git Bash SSH from converting POSIX paths in the
+// ProxyCommand (e.g. /usr/sbin/sshd) to Windows paths before passing them to
+// the native docker binary (owner-approved 2026-12-18).
 pub(crate) const SSH_LAB_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "SSH_AUTH_SOCK",
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
+    "MSYS_NO_PATHCONV",
     #[cfg(windows)]
     "SYSTEMROOT",
     #[cfg(windows)]
@@ -439,5 +443,14 @@ mod tests {
         // Owner amendment 3: direct SSH must not receive Docker-selection vars.
         assert!(!SSH_ALLOWLIST.contains(&"DOCKER_HOST"));
         assert!(!SSH_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+    }
+
+    #[test]
+    fn msys_no_pathconv_only_in_ssh_lab_allowlist() {
+        // Owner-approved 2026-12-18: MSYS_NO_PATHCONV only in SSH_LAB_ALLOWLIST.
+        assert!(SSH_LAB_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
+        assert!(!SSH_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
+        assert!(!DOCKER_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
+        assert!(!crate::llm::CURL_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
     }
 }
