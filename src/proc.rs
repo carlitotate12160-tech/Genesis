@@ -110,4 +110,47 @@ mod tests {
             "PATH leaked to child with empty allowlist: {result:?}"
         );
     }
+
+    /// Four-path negative control: a sentinel variable that is present in the
+    /// parent but absent from every production allowlist must not reach any
+    /// child process. Covers all four production child paths:
+    ///   1. SSH direct        (`exec::SSH_ALLOWLIST`)
+    ///   2. SSH `SshLab` chain  (`exec::SSH_LAB_ALLOWLIST` — includes `ProxyCommand`)
+    ///   3. Docker direct     (`exec::DOCKER_ALLOWLIST`)
+    ///   4. Curl LLM client   (`llm::CURL_ALLOWLIST`)
+    ///
+    /// The sentinel is `COMPUTERNAME` on Windows and `USER` on Unix — both are
+    /// always set by the OS and appear in no allowlist.
+    #[test]
+    fn negative_control_no_sentinel_leaks_on_any_production_path() {
+        #[cfg(windows)]
+        const SENTINEL: &str = "COMPUTERNAME";
+        #[cfg(not(windows))]
+        const SENTINEL: &str = "USER";
+
+        assert!(
+            std::env::var_os(SENTINEL).is_some(),
+            "sentinel {SENTINEL} must be present in the parent for this control to be meaningful"
+        );
+
+        let paths: &[(&str, &[&str])] = &[
+            ("ssh-direct", crate::exec::SSH_ALLOWLIST),
+            ("ssh-lab", crate::exec::SSH_LAB_ALLOWLIST),
+            ("docker-direct", crate::exec::DOCKER_ALLOWLIST),
+            ("curl", crate::llm::CURL_ALLOWLIST),
+        ];
+
+        for (name, allowlist) in paths {
+            assert!(
+                !allowlist.contains(&SENTINEL),
+                "sentinel {SENTINEL} must not be in the {name} allowlist for this control to be meaningful"
+            );
+            let result = spawn_env_probe(SENTINEL, allowlist);
+            assert!(
+                result.is_none(),
+                "NEGATIVE CONTROL FAIL: sentinel {SENTINEL} leaked through {name} path: {result:?}"
+            );
+            eprintln!("NEGATIVE CONTROL OK: {name} — sentinel {SENTINEL} absent");
+        }
+    }
 }

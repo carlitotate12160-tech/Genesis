@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::proc;
 use crate::scope::TransportConfig;
 
-const SSH_ALLOWLIST: &[&str] = &[
+pub(crate) const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     // SSH agent socket for operators who authenticate via ssh-agent.
@@ -25,7 +25,7 @@ const SSH_ALLOWLIST: &[&str] = &[
     #[cfg(windows)]
     "PROGRAMDATA",
 ];
-const DOCKER_ALLOWLIST: &[&str] = &[
+pub(crate) const DOCKER_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     // Docker daemon selection: operators may target a non-default daemon.
@@ -37,7 +37,7 @@ const DOCKER_ALLOWLIST: &[&str] = &[
 // SshLab chains spawn ssh whose ProxyCommand is `docker exec`. The ProxyCommand
 // inherits the ssh process environment, so the ssh client needs the Docker-
 // selection variables too. Direct SSH must not receive them (owner amendment 3).
-const SSH_LAB_ALLOWLIST: &[&str] = &[
+pub(crate) const SSH_LAB_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "SSH_AUTH_SOCK",

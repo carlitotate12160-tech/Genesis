@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proc;
 
-const CURL_ALLOWLIST: &[&str] = &[
+pub(crate) const CURL_ALLOWLIST: &[&str] = &[
     "PATH",
     // Proxy configuration: operators behind corporate proxies need these.
     "HTTP_PROXY",
