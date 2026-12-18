@@ -33,7 +33,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
    `reasoner.rs` and `scope.rs` remains monitor only.
 5. **Secret isolation (this PR)**: memory-only `.env` parsing, explicit LLM key
    passing, `env_clear` and a per-child allowlist, zero production `unsafe`, and
-   a negative-control gate for child environment inheritance.
+   a negative-control gate for child environment inheritance. Owner amendment
+   (2026-12-18, FIX GO): `.env` is LLM-configuration-only — its map is never
+   forwarded to child processes; child allowlists read the process environment
+   only. SSH isolation is per chain: SshLab ProxyCommand inherits the SSH-lab
+   allowlist (including `SSH_AUTH_SOCK`, `DOCKER_HOST`, `DOCKER_CONTEXT`);
+   direct SSH must not receive Docker-selection variables.
 6. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
    preparatory milestone).
 
