@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::http::parse_http_url;
+
 /// Classification of an allowlisted `connect_bounded` origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -346,6 +348,58 @@ pub fn parse_pacing_audit_line(detail: &str) -> Option<(String, bool)> {
         }
     }
     Some((origin?, dry_run?))
+}
+
+/// Fields from a persisted pacing decision.
+#[doc(hidden)]
+pub struct PacingFields {
+    pub origin: String,
+    pub origin_class: Option<OriginClass>,
+    pub actual_delay_ms: Option<u64>,
+    pub enforced_delay_ms: Option<u64>,
+    pub backoff_level: Option<u32>,
+    pub dry_run: bool,
+    pub ts_unix: u64,
+}
+
+/// Read all fields from a pacing decision.
+#[doc(hidden)]
+#[must_use]
+pub fn parse_pacing_decision(detail: &str, ts_unix: u64) -> Option<PacingFields> {
+    let (raw_origin, dry_run) = parse_pacing_audit_line(detail)?;
+    let origin = parse_http_url(&raw_origin)
+        .ok()
+        .map_or(raw_origin, |u| u.origin);
+    let mut origin_class = None;
+    let mut actual_delay_ms = None;
+    let mut enforced_delay_ms = None;
+    let mut backoff_level = None;
+
+    for tok in detail.strip_prefix("pacing ")?.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("class=") {
+            origin_class = match v {
+                "connect" => Some(OriginClass::Connect),
+                "osint" => Some(OriginClass::Osint),
+                _ => None,
+            };
+        } else if let Some(v) = tok.strip_prefix("actual_delay_ms=") {
+            actual_delay_ms = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("enforced_delay_ms=") {
+            enforced_delay_ms = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("backoff_level=") {
+            backoff_level = v.parse::<u32>().ok();
+        }
+    }
+
+    Some(PacingFields {
+        origin,
+        origin_class,
+        actual_delay_ms,
+        enforced_delay_ms,
+        backoff_level,
+        dry_run,
+        ts_unix,
+    })
 }
 
 /// Stateful deterministic pacer and rate-limit enforcer for one run segment.
@@ -1105,5 +1159,32 @@ mod tests {
         assert_eq!(pacer.backoff_level(origin_a), 2);
         pacer.record_response_status(origin_a, 200);
         assert_eq!(pacer.backoff_level(origin_a), 0);
+    }
+
+    #[test]
+    fn parse_pacing_decision_reads_all_fields() {
+        let d = parse_pacing_decision(
+            "pacing origin=https://a.invalid:443 class=connect actual_delay_ms=23 \
+             enforced_delay_ms=25 backoff_level=2 dry_run=false",
+            99,
+        )
+        .unwrap();
+        assert_eq!(d.origin, "https://a.invalid:443");
+        assert_eq!(d.origin_class, Some(OriginClass::Connect));
+        assert_eq!(d.actual_delay_ms, Some(23));
+        assert_eq!(d.enforced_delay_ms, Some(25));
+        assert_eq!(d.backoff_level, Some(2));
+        assert!(!d.dry_run);
+        assert_eq!(d.ts_unix, 99);
+
+        // Partial decision lines still parse; missing keys stay None.
+        let d = parse_pacing_decision("pacing origin=http://h:80 dry_run=true", 1).unwrap();
+        assert_eq!(d.origin, "http://h:80");
+        assert_eq!(d.origin_class, None);
+        assert_eq!(d.actual_delay_ms, None);
+        assert!(d.dry_run);
+
+        assert!(parse_pacing_decision("connect origin=http://h:80 status=200", 1).is_none());
+        assert!(parse_pacing_decision("pacing dry_run=false", 1).is_none());
     }
 }

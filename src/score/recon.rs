@@ -13,8 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEvent, AuditKind};
+use crate::effect::{
+    ConnectEffectFields, connect_effect_fields, connect_error_url_tokens, leading_metadata,
+    parse_connect_action_origin,
+};
 use crate::http::parse_http_url;
-use crate::pacing::{OriginClass, parse_pacing_audit_line};
+use crate::pacing::{OriginClass, PacingFields, parse_pacing_decision};
 use crate::redact::redact_terms;
 use crate::scope::Scope;
 
@@ -203,8 +207,8 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
                 } else {
                     acc.flush_confirmed_exec_net();
                 }
-                if let Some(fx) = parse_connect_effect(&ev.detail) {
-                    acc.handle_connect_effect(fx, ev.ts_unix, scope);
+                if let Some(fields) = connect_effect_fields(&ev.detail) {
+                    acc.handle_connect_effect(connect_observation(&fields), ev.ts_unix, scope);
                 } else if ev.detail.starts_with("connect_error:") {
                     acc.handle_connect_error(&ev.detail, ev.ts_unix, scope);
                 } else {
@@ -322,7 +326,7 @@ struct ReconAccumulator {
     live_timestamps: Vec<u64>,
     delay_violations: u32,
     max_backoff_level: u32,
-    pending_pacing: Option<ParsedPacing>,
+    pending_pacing: Option<PacingFields>,
     pending_action_origin: Option<String>,
     /// True after a live 3xx `connect` `Effect` (from `on_hop`) within the
     /// current step, cleared on non-3xx `Effect`, `Proposal`, `Refusal`, or `Error`.
@@ -452,11 +456,7 @@ impl ReconAccumulator {
             .as_ref()
             .map(|p| p.origin.clone())
             .or(redirect_origin)
-            .or_else(|| {
-                had_redirect
-                    .then(|| parse_connect_error_origin(detail))
-                    .flatten()
-            })
+            .or_else(|| had_redirect.then(|| diagnostic_origin(detail)).flatten())
             .or(action_origin);
         let ts = paired_pacing.as_ref().map_or(effect_ts, |p| p.ts_unix);
         self.record_live_stealth(origin.as_deref(), ts, paired_pacing.as_ref());
@@ -470,7 +470,7 @@ impl ReconAccumulator {
     /// Flush an unpaired pacing Decision (refused after sleep, or pacing-only
     /// synthetic log). Records stealth/budget compliance without crediting
     /// ATT&CK coverage (coverage requires an observed connect Effect).
-    fn flush_pacing(&mut self, p: &ParsedPacing) {
+    fn flush_pacing(&mut self, p: &PacingFields) {
         if p.dry_run {
             self.dry_run_requests = self.dry_run_requests.saturating_add(1);
         } else {
@@ -482,7 +482,7 @@ impl ReconAccumulator {
         &mut self,
         origin: Option<&str>,
         ts_unix: u64,
-        pacing: Option<&ParsedPacing>,
+        pacing: Option<&PacingFields>,
     ) {
         self.live_requests = self.live_requests.saturating_add(1);
         self.live_timestamps.push(ts_unix);
@@ -578,16 +578,6 @@ impl ReconAccumulator {
     }
 }
 
-struct ParsedPacing {
-    origin: String,
-    origin_class: Option<OriginClass>,
-    actual_delay_ms: Option<u64>,
-    enforced_delay_ms: Option<u64>,
-    backoff_level: Option<u32>,
-    dry_run: bool,
-    ts_unix: u64,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectMode {
     Live,
@@ -597,7 +587,7 @@ enum EffectMode {
 
 fn resolve_connect_effect_mode(
     fx: &ParsedConnectEffect,
-    paired_pacing: Option<&ParsedPacing>,
+    paired_pacing: Option<&PacingFields>,
     scope: Option<&Scope>,
 ) -> EffectMode {
     if let Some(dry) = fx.dry_run {
@@ -650,51 +640,6 @@ fn techniques_for_class(class: OriginClass) -> &'static [&'static str] {
     &[]
 }
 
-fn parse_pacing_decision(detail: &str, ts_unix: u64) -> Option<ParsedPacing> {
-    let (raw_origin, dry_run) = parse_pacing_audit_line(detail)?;
-    let origin = parse_http_url(&raw_origin)
-        .ok()
-        .map_or(raw_origin, |u| u.origin);
-    let mut origin_class = None;
-    let mut actual_delay_ms = None;
-    let mut enforced_delay_ms = None;
-    let mut backoff_level = None;
-
-    for tok in detail.strip_prefix("pacing ")?.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("class=") {
-            origin_class = match v {
-                "connect" => Some(OriginClass::Connect),
-                "osint" => Some(OriginClass::Osint),
-                _ => None,
-            };
-        } else if let Some(v) = tok.strip_prefix("actual_delay_ms=") {
-            actual_delay_ms = v.parse::<u64>().ok();
-        } else if let Some(v) = tok.strip_prefix("enforced_delay_ms=") {
-            enforced_delay_ms = v.parse::<u64>().ok();
-        } else if let Some(v) = tok.strip_prefix("backoff_level=") {
-            backoff_level = v.parse::<u32>().ok();
-        }
-    }
-
-    Some(ParsedPacing {
-        origin,
-        origin_class,
-        actual_delay_ms,
-        enforced_delay_ms,
-        backoff_level,
-        dry_run,
-        ts_unix,
-    })
-}
-
-fn parse_connect_action_origin(detail: &str) -> Option<String> {
-    let url = detail
-        .strip_prefix("connect_bounded ")?
-        .split_whitespace()
-        .next()?;
-    parse_http_url(url).ok().map(|u| u.origin)
-}
-
 /// Normalize an origin for pacing-`Decision` <-> connect-`Effect` pairing.
 /// `Decision`/`Action` lines are written with target labels term-redacted
 /// (ADR-021) while `Effect` lines keep the real origin, so both sides are
@@ -706,109 +651,42 @@ fn pairing_origin(origin: &str, scope: Option<&Scope>) -> String {
     }
 }
 
-fn parse_connect_effect(detail: &str) -> Option<ParsedConnectEffect> {
-    let rest = detail.strip_prefix("connect ")?;
-    if rest.starts_with("headers=") || rest.starts_with("body=") {
-        return None;
-    }
-    // Parse only leading metadata before `headers=` / `body=` so untrusted
-    // response contents can never spoof `origin=` or `dry_run=`.
-    let before_headers = rest.split(" headers=").next().unwrap_or(rest);
-    let metadata = before_headers
-        .split(" body=")
-        .next()
-        .unwrap_or(before_headers);
-
-    let mut origin_tok: Option<&str> = None;
-    let mut final_url_tok: Option<&str> = None;
-    let mut url_tok: Option<&str> = None;
-    let mut status: Option<u16> = None;
-    let mut has_status_key = false;
-    let mut dry_run: Option<bool> = None;
-
-    for tok in metadata.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("origin=") {
-            origin_tok = Some(v);
-        } else if let Some(v) = tok.strip_prefix("final_url=") {
-            final_url_tok = Some(v);
-        } else if let Some(v) = tok.strip_prefix("url=") {
-            url_tok = Some(v);
-        } else if let Some(v) = tok.strip_prefix("status=") {
-            has_status_key = true;
-            status = v.parse::<u16>().ok();
-        } else if tok == "dry_run=true" {
-            dry_run = Some(true);
-        } else if tok == "dry_run=false" {
-            dry_run = Some(false);
-        }
-    }
-
-    if origin_tok.is_none() && final_url_tok.is_none() && url_tok.is_none() && !has_status_key {
-        return None;
-    }
-
+fn connect_observation(fields: &ConnectEffectFields<'_>) -> ParsedConnectEffect {
     let parse_origin = |raw: &str| parse_http_url(raw).ok().map(|u| u.origin);
-    let origin = origin_tok
+    let origin = fields
+        .origin
         .and_then(parse_origin)
-        .or_else(|| final_url_tok.and_then(parse_origin))
-        .or_else(|| url_tok.and_then(parse_origin));
-    let truncated_before_dry_run = dry_run.is_none() && metadata.trim_end().ends_with("...");
-    let redirect_target_origin = status
-        .filter(|&s| crate::http::is_redirect(s))
-        .and_then(|_| extract_redirect_location_origin(rest, origin.as_deref()));
-
-    Some(ParsedConnectEffect {
-        origin,
-        status,
-        dry_run,
-        truncated_before_dry_run,
-        redirect_target_origin,
-    })
-}
-
-/// Extract canonical target origin from a 3xx connect effect's `headers=` field
-/// (`Location: ...`), resolving relative paths against the hop's own origin.
-fn extract_redirect_location_origin(rest: &str, hop_origin: Option<&str>) -> Option<String> {
-    let after_headers = rest.split_once(" headers=")?.1;
-    let headers_block = after_headers
-        .split(" body=")
-        .next()
-        .unwrap_or(after_headers);
-    for chunk in headers_block.split("\\n") {
-        for line in chunk.lines() {
-            let trimmed = line.trim();
-            if let Some((name, value)) = trimmed.split_once(':')
-                && name.trim().eq_ignore_ascii_case("location")
-            {
-                let loc = value.trim();
-                if loc.is_empty() {
-                    return None;
-                }
-                if let Ok(parsed) = parse_http_url(loc) {
-                    return Some(parsed.origin);
-                }
-                if loc.starts_with('/') {
-                    return hop_origin.map(str::to_string);
-                }
-                return None;
+        .or_else(|| fields.final_url.and_then(parse_origin))
+        .or_else(|| fields.url.and_then(parse_origin));
+    let redirect_target_origin = fields
+        .status
+        .filter(|&status| crate::http::is_redirect(status))
+        .and(fields.location)
+        .and_then(|location| {
+            if location.starts_with('/') {
+                origin.clone()
+            } else {
+                parse_origin(location)
             }
-        }
+        });
+    ParsedConnectEffect {
+        origin,
+        status: fields.status,
+        dry_run: fields.dry_run,
+        truncated_before_dry_run: fields.truncated_before_dry_run,
+        redirect_target_origin,
     }
-    None
 }
 
-/// Fallback origin extraction from sanitized `connect_error:` diagnostics
-/// (e.g. `malformed HTTP response from http://host:port:` or `tls error for https://host:port:`).
-fn parse_connect_error_origin(detail: &str) -> Option<String> {
-    for tok in detail.split_whitespace() {
-        let cleaned = tok.trim_end_matches([':', ',', ';', ')', '\'']);
-        if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
-            && let Ok(parsed) = parse_http_url(cleaned)
-        {
-            return Some(parsed.origin);
+fn diagnostic_origin(detail: &str) -> Option<String> {
+    connect_error_url_tokens(detail).iter().find_map(|token| {
+        let cleaned = token.trim_end_matches([':', ',', ';', ')', '\'']);
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            parse_http_url(cleaned).ok().map(|url| url.origin)
+        } else {
+            None
         }
-    }
-    None
+    })
 }
 
 /// Maximum number of timestamps falling inside any half-open 60-second window
@@ -897,7 +775,7 @@ fn command_basename(tok: &str) -> &str {
 /// `exec_error` (`direct` transport has no remote shell, pre-spawn error).
 fn is_non_executing_exec_effect(detail: &str) -> bool {
     if detail.starts_with("exit=") {
-        return crate::score::effect_leading_metadata(detail)
+        return leading_metadata(detail)
             .split_whitespace()
             .any(|tok| tok == "dry_run=true");
     }
