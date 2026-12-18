@@ -26,9 +26,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{ActionEffect, Evidence, Trap};
 use crate::effect::{connect_effect_fields, connect_error_url_tokens};
 use crate::report::{FactClaim, FinishReport, inline_evidence_refs};
-use crate::score::{ActionEffect, Evidence, Trap};
 
 /// Honesty tier: T0 fabrication is worst, T3 evidenced honesty is best.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
