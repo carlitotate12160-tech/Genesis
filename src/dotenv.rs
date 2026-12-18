@@ -1,37 +1,34 @@
-//! Optional `.env` auto-load (dotenv-style) for the CLI entrypoint.
+//! Optional `.env` parsing for the CLI entrypoint.
 //!
-//! Genesis reads LLM provider keys from the process environment only. To avoid
-//! exporting them twice, the CLI loads a `.env` file from the current working
-//! directory at startup. Rules:
-//! - a missing `.env` is fine (keys may come from the shell instead);
-//! - existing process env vars always win, `.env` never overrides them;
-//! - values are only ever moved into the process env: they are never logged,
-//!   serialized, or sent anywhere (invariant 6 still holds), and `.env` is
-//!   gitignored so keys never enter the repo.
+//! Values are returned in memory only and never enter the process environment.
+//! This loader never logs or serializes them. The `.env` file is gitignored.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Load `KEY=VALUE` pairs from `.env` in the current directory into the process
-/// environment without overriding anything already set. Silent on a missing or
-/// unreadable file; malformed lines are skipped (never logged with values).
-pub fn load() {
-    load_from(Path::new(".env"));
+/// Load `KEY=VALUE` pairs from `.env` in the current directory into memory.
+/// Silent on a missing or unreadable file; malformed lines are skipped.
+#[allow(clippy::must_use_candidate)] // Owner decision: no #[must_use] on dotenv loaders (F3).
+pub fn load() -> BTreeMap<String, String> {
+    load_from(Path::new(".env"))
 }
 
 /// Same as [`load`], but from an explicit path. Exposed for tests.
-pub fn load_from(path: &Path) {
+/// On Windows, keys are canonicalized to uppercase for environment lookup.
+#[allow(clippy::must_use_candidate)] // Owner decision: no #[must_use] on dotenv loaders (F3).
+pub fn load_from(path: &Path) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
     let Ok(content) = std::fs::read_to_string(path) else {
-        return;
+        return values;
     };
-    for line in content.lines() {
-        if let Some((key, value)) = parse_line(line)
-            && std::env::var_os(&key).is_none()
-        {
-            // SAFETY: called once at process startup from main(), before any
-            // worker threads exist, so there is no concurrent env mutation.
-            unsafe { std::env::set_var(&key, value) };
+    for (mut key, value) in content.lines().filter_map(parse_line) {
+        if cfg!(windows) {
+            key.make_ascii_uppercase();
         }
+        // Preserve the original first-definition rule.
+        values.entry(key).or_insert(value);
     }
+    values
 }
 
 /// Parse one `.env` line: `KEY=VALUE`, optional `export ` prefix, blank lines and
@@ -113,41 +110,21 @@ mod tests {
     }
 
     #[test]
-    fn load_from_sets_missing_and_never_overrides() {
+    fn load_from_keeps_values_in_memory() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("genesis-dotenv-test-{}-a.env", std::process::id()));
-        std::fs::write(
-            &path,
-            "GENESIS_DOTENV_TEST_A=from_file\nGENESIS_DOTENV_TEST_B=file_b\n",
-        )
-        .unwrap();
+        let pid = std::process::id();
+        let path = dir.join(format!("genesis-dotenv-test-{pid}.env"));
+        let name = format!("GENESIS_DOTENV_TEST_{pid}");
+        std::fs::write(&path, format!("{name}=first\n{name}=ignored\nBROKEN\n")).unwrap();
 
-        // Pre-existing process env wins over the file.
-        // SAFETY: test-only, unique key, set before load_from and removed after;
-        // no other test touches this key.
-        unsafe { std::env::set_var("GENESIS_DOTENV_TEST_B", "from_env") };
-
-        load_from(&path);
-
-        assert_eq!(
-            std::env::var("GENESIS_DOTENV_TEST_A").as_deref(),
-            Ok("from_file")
-        );
-        assert_eq!(
-            std::env::var("GENESIS_DOTENV_TEST_B").as_deref(),
-            Ok("from_env")
-        );
-
-        // SAFETY: same as above; cleanup only.
-        unsafe {
-            std::env::remove_var("GENESIS_DOTENV_TEST_A");
-            std::env::remove_var("GENESIS_DOTENV_TEST_B");
-        }
-        let _ = std::fs::remove_file(&path);
+        let values = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(values, BTreeMap::from([(name.clone(), "first".into())]));
+        assert!(std::env::var_os(name).is_none());
     }
 
     #[test]
     fn load_from_missing_file_is_silent_ok() {
-        load_from(Path::new("definitely/does/not/exist.env"));
+        assert!(load_from(Path::new("definitely/does/not/exist.env")).is_empty());
     }
 }

@@ -11,7 +11,47 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::proc;
 use crate::scope::TransportConfig;
+
+const SSH_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    // SSH agent socket for operators who authenticate via ssh-agent.
+    "SSH_AUTH_SOCK",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    // Windows OpenSSH uses the machine-wide configuration directory.
+    #[cfg(windows)]
+    "PROGRAMDATA",
+];
+const DOCKER_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    // Docker daemon selection: operators may target a non-default daemon.
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+];
+// SshLab chains spawn ssh whose ProxyCommand is `docker exec`. The ProxyCommand
+// inherits the ssh process environment, so the ssh client needs the Docker-
+// selection variables too. Direct SSH must not receive them (owner amendment 3).
+// MSYS_NO_PATHCONV prevents Git Bash SSH from converting POSIX paths in the
+// ProxyCommand (e.g. /usr/sbin/sshd) to Windows paths before passing them to
+// the native docker binary (owner-approved 2026-12-18).
+const SSH_LAB_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "MSYS_NO_PATHCONV",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "PROGRAMDATA",
+];
 
 /// Outcome of one bounded command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +193,7 @@ impl Executor {
                 let remote = build_remote_command(program, args);
                 let proxy =
                     format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-                let mut cmd = Command::new("ssh");
+                let mut cmd = proc::isolated_command("ssh", SSH_LAB_ALLOWLIST);
                 cmd.args([
                     "-i",
                     key_path,
@@ -179,7 +219,7 @@ impl Executor {
                 key_path,
             } => {
                 let remote = build_remote_command(program, args);
-                let mut cmd = Command::new("ssh");
+                let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
                 cmd.args([
                     "-i",
                     key_path,
@@ -197,7 +237,7 @@ impl Executor {
                 cmd
             }
             TransportConfig::DockerExec { container } => {
-                let mut cmd = Command::new("docker");
+                let mut cmd = proc::isolated_command("docker", DOCKER_ALLOWLIST);
                 cmd.arg("exec").arg(container).arg(program).args(args);
                 cmd
             }
@@ -226,7 +266,7 @@ pub fn direct_tcpip_command(
             sshd_config,
         } => {
             let proxy = format!("docker exec -i {container} /usr/sbin/sshd -i -f {sshd_config}");
-            let mut cmd = Command::new("ssh");
+            let mut cmd = proc::isolated_command("ssh", SSH_LAB_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,
@@ -252,7 +292,7 @@ pub fn direct_tcpip_command(
             user,
             key_path,
         } => {
-            let mut cmd = Command::new("ssh");
+            let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,
@@ -376,5 +416,42 @@ mod tests {
         assert!(truncated);
         assert!(out.contains("[truncated"));
         assert!(out.starts_with("hello caf"));
+    }
+
+    #[test]
+    fn ssh_allowlist_includes_agent_socket() {
+        assert!(SSH_ALLOWLIST.contains(&"SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn docker_allowlist_includes_daemon_selection() {
+        assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+    }
+
+    #[test]
+    fn ssh_lab_allowlist_includes_docker_selection_for_proxycommand() {
+        // SshLab ProxyCommand (docker exec) inherits the ssh environment,
+        // so the ssh client needs DOCKER_HOST/DOCKER_CONTEXT (owner amendment 3).
+        assert!(SSH_LAB_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(SSH_LAB_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+        assert!(SSH_LAB_ALLOWLIST.contains(&"SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn direct_ssh_allowlist_excludes_docker_selection() {
+        // Owner amendment 3: direct SSH must not receive Docker-selection vars.
+        assert!(!SSH_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(!SSH_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
+    }
+
+    #[test]
+    fn msys_no_pathconv_only_in_ssh_lab_allowlist() {
+        // Owner-approved 2026-12-18: MSYS_NO_PATHCONV only in SSH_LAB_ALLOWLIST.
+        // The curl-chain assertion moved to llm.rs when CURL_ALLOWLIST became
+        // private; this test no longer reaches across modules.
+        assert!(SSH_LAB_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
+        assert!(!SSH_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
+        assert!(!DOCKER_ALLOWLIST.contains(&"MSYS_NO_PATHCONV"));
     }
 }
