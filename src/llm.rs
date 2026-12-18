@@ -21,6 +21,23 @@ use crate::proc;
 
 const CURL_ALLOWLIST: &[&str] = &[
     "PATH",
+    // Proxy configuration: operators behind corporate proxies need these.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    // CA bundle / cert file for TLS verification against custom CAs.
+    #[cfg(not(windows))]
+    "CURL_CA_BUNDLE",
+    #[cfg(not(windows))]
+    "SSL_CERT_FILE",
+    // curl config file lookup.
+    "CURL_HOME",
+    "XDG_CONFIG_HOME",
     #[cfg(windows)]
     "SYSTEMROOT",
 ];
@@ -799,5 +816,28 @@ mod tests {
         let dbg = format!("{llm_cfg:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-value"));
+    }
+
+    #[test]
+    fn curl_allowlist_includes_proxy_variables() {
+        assert!(CURL_ALLOWLIST.contains(&"HTTP_PROXY"));
+        assert!(CURL_ALLOWLIST.contains(&"HTTPS_PROXY"));
+        assert!(CURL_ALLOWLIST.contains(&"ALL_PROXY"));
+        assert!(CURL_ALLOWLIST.contains(&"NO_PROXY"));
+        assert!(CURL_ALLOWLIST.contains(&"http_proxy"));
+        assert!(CURL_ALLOWLIST.contains(&"https_proxy"));
+        assert!(CURL_ALLOWLIST.contains(&"all_proxy"));
+        assert!(CURL_ALLOWLIST.contains(&"no_proxy"));
+    }
+
+    #[test]
+    fn curl_allowlist_includes_ca_and_config_variables() {
+        assert!(CURL_ALLOWLIST.contains(&"CURL_HOME"));
+        assert!(CURL_ALLOWLIST.contains(&"XDG_CONFIG_HOME"));
+        #[cfg(not(windows))]
+        {
+            assert!(CURL_ALLOWLIST.contains(&"CURL_CA_BUNDLE"));
+            assert!(CURL_ALLOWLIST.contains(&"SSL_CERT_FILE"));
+        }
     }
 }

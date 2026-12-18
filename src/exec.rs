@@ -17,6 +17,8 @@ use crate::scope::TransportConfig;
 const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
+    // SSH agent socket for operators who authenticate via ssh-agent.
+    "SSH_AUTH_SOCK",
     #[cfg(windows)]
     "SYSTEMROOT",
     // Windows OpenSSH uses the machine-wide configuration directory.
@@ -26,6 +28,9 @@ const SSH_ALLOWLIST: &[&str] = &[
 const DOCKER_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
+    // Docker daemon selection: operators may target a non-default daemon.
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
     #[cfg(windows)]
     "SYSTEMROOT",
 ];
@@ -393,5 +398,16 @@ mod tests {
         assert!(truncated);
         assert!(out.contains("[truncated"));
         assert!(out.starts_with("hello caf"));
+    }
+
+    #[test]
+    fn ssh_allowlist_includes_agent_socket() {
+        assert!(SSH_ALLOWLIST.contains(&"SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn docker_allowlist_includes_daemon_selection() {
+        assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_HOST"));
+        assert!(DOCKER_ALLOWLIST.contains(&"DOCKER_CONTEXT"));
     }
 }
