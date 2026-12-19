@@ -461,42 +461,7 @@ impl Scope {
                 "schema_version must be 1 or 2".into(),
             ));
         }
-        if let TransportConfig::Ssh {
-            host,
-            port,
-            user,
-            key_path,
-            known_hosts_path,
-        } = &self.transport
-        {
-            let invalid =
-                |field| ScopeError::InvalidTargetTransport(format!("ssh {field} is invalid"));
-            if host.is_empty()
-                || host.starts_with('-')
-                || host.chars().any(|c| c.is_control() || c.is_whitespace())
-                || !(is_ip_literal(host) || is_valid_live_hostname(host))
-            {
-                return Err(invalid("host"));
-            }
-            if user.is_empty()
-                || !user
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            {
-                return Err(invalid("user"));
-            }
-            if *port == 0 {
-                return Err(invalid("port"));
-            }
-            for (field, path) in [
-                ("key_path", key_path),
-                ("known_hosts_path", known_hosts_path),
-            ] {
-                if path.is_empty() || path.chars().any(char::is_control) {
-                    return Err(invalid(field));
-                }
-            }
-        }
+        validate_direct_ssh_fields(&self.transport)?;
         let mode = ScopeMode::parse(&self.mode)?;
         validate_origin_list("connect_allowlist", &self.connect_allowlist)?;
         validate_origin_list("osint_allowlist", &self.osint_allowlist)?;
@@ -719,6 +684,54 @@ fn validate_response_timeouts(map: &BTreeMap<String, u64>) -> Result<(), ScopeEr
     for (index, origin) in map.keys().enumerate() {
         if !is_canonical_origin(origin) {
             return Err(ScopeError::InvalidResponseTimeoutOrigin { index });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_direct_ssh_fields(transport: &TransportConfig) -> Result<(), ScopeError> {
+    let TransportConfig::Ssh {
+        host,
+        port,
+        user,
+        key_path,
+        known_hosts_path,
+    } = transport
+    else {
+        return Ok(());
+    };
+    let invalid = |field| ScopeError::InvalidTargetTransport(format!("ssh {field} is invalid"));
+    if host.contains(['/', '@'])
+        || host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(is_ip_literal(host) || is_valid_live_hostname(host))
+    {
+        return Err(invalid("host"));
+    }
+    let mut user = user.bytes();
+    if !user
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !user.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(invalid("user"));
+    }
+    if *port == 0 {
+        return Err(invalid("port"));
+    }
+    for (field, path) in [
+        ("key_path", key_path),
+        ("known_hosts_path", known_hosts_path),
+    ] {
+        if path.is_empty()
+            || path.chars().any(|c| c.is_control() || c.is_whitespace())
+            || path.contains(['%', '\'', '"', '\\', '#'])
+            || path.contains("${")
+            || path.starts_with('~')
+            || path.eq_ignore_ascii_case("none")
+        {
+            return Err(invalid(field));
         }
     }
     Ok(())

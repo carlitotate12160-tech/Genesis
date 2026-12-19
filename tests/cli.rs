@@ -238,8 +238,9 @@ fn write_scope_with_missing_pin(run: &str) {
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     config["transport"]["host"] = serde_json::json!("127.0.0.1");
+    let pin = Path::new(run).join("missing-known-hosts");
     config["transport"]["known_hosts_path"] =
-        serde_json::json!(Path::new(run).join("missing-known-hosts"));
+        serde_json::json!(pin.to_str().unwrap().replace('\\', "/"));
     config["connect_allowlist"] = serde_json::json!(["http://127.0.0.1:8080"]);
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
 }

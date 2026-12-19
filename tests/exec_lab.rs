@@ -140,7 +140,197 @@ const F1A_TEST: &str = "ssh_direct_host_key_pinning_negative_control";
 const F1A_CASE: &str = "GENESIS_F1A_CASE";
 
 #[test]
-#[allow(clippy::too_many_lines)]
+fn invalid_direct_ssh_fields_refuse_before_spawn_or_connect() {
+    const CHILD: &str = "GENESIS_F1A_FIELD_PROBE";
+    if let Some(home) = std::env::var_os(CHILD) {
+        check_direct_ssh_field_matrix(Path::new(&home));
+        return;
+    }
+
+    let fixture = SshPinFixture::new(format!("genesis-ssh-fields-{}", std::process::id()));
+    let source = fixture.home.join("sentinel.rs");
+    let executable = fixture
+        .home
+        .join(format!("ssh{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(
+        &source,
+        r#"
+fn main() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("spawned"), b"ssh spawned").unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let mut compiler = Command::new("rustc");
+    compiler.arg(&source).arg("-o").arg(&executable);
+    let (status, _, stderr) =
+        bounded_output(compiler, 30, "ENV_BLOCKER: sentinel compile timed out");
+    assert!(
+        status.success(),
+        "ENV_BLOCKER: sentinel compile failed: {stderr}"
+    );
+
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "invalid_direct_ssh_fields_refuse_before_spawn_or_connect",
+        ])
+        .env(CHILD, &fixture.home)
+        .env("HOME", &fixture.home)
+        .env("PATH", &fixture.home)
+        .current_dir(&fixture.home);
+    let (status, stdout, stderr) = bounded_output(child, 20, "SSH field probe timed out");
+    assert!(
+        status.success(),
+        "SSH field probe failed:\n{stdout}\n{stderr}"
+    );
+}
+
+fn check_direct_ssh_field_matrix(home: &Path) {
+    use genesis::exec::direct_tcpip_command;
+    use genesis::scope::TransportConfig;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    let marker = home.join("spawned");
+    assert!(Command::new("ssh").status().unwrap().success());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"ssh spawned");
+    std::fs::remove_file(&marker).unwrap();
+
+    let pin = home.join(".ssh/known_hosts");
+    std::fs::write(&pin, b"fixture").unwrap();
+    let scope = Scope {
+        mode: "live".into(),
+        targets: vec!["127.0.0.1".into()],
+        transport: TransportConfig::Ssh {
+            host: "127.0.0.1".into(),
+            port: 2222,
+            user: "operator".into(),
+            key_path: "keys/operator-key".into(),
+            known_hosts_path: pin.to_str().unwrap().replace('\\', "/"),
+        },
+        ..Scope::default_lab()
+    };
+    scope.validate().unwrap();
+    assert!(
+        Executor::from_transport(scope.transport.clone(), 1, 4096)
+            .run("id", &[], true)
+            .unwrap()
+            .dry_run
+    );
+    direct_tcpip_command(&scope.transport, "127.0.0.1", 22).unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let control = TcpStream::connect(addr).unwrap();
+    assert_eq!(count_loopback_connections(&listener), 1);
+    drop(control);
+
+    let destination_cases = [
+        ("host", "ssh://127.0.0.1"),
+        ("host", "ssh://operator@127.0.0.1:2222"),
+        ("host", "operator@127.0.0.1:2222"),
+        ("host", "-leading"),
+        ("host", "host..invalid"),
+        ("user", "-leading"),
+        ("user", ".leading"),
+        ("user", ""),
+        ("port", "0"),
+    ];
+    let invalid_paths = [
+        "",
+        "key space",
+        "key\ttab",
+        "key\nnewline",
+        "key\u{7}",
+        "key%token",
+        "key${HOME}",
+        "~key",
+        "none",
+        "NoNe",
+        "NONE",
+        "key'suffix",
+        "key\"suffix",
+        "key\\suffix",
+        "key#suffix",
+    ];
+    let path_cases = ["key_path", "known_hosts_path"]
+        .into_iter()
+        .flat_map(|field| invalid_paths.map(|value| (field, value)));
+    for (field, value) in destination_cases.into_iter().chain(path_cases) {
+        let mut invalid = scope.clone();
+        let TransportConfig::Ssh {
+            host,
+            port,
+            user,
+            key_path,
+            known_hosts_path,
+        } = &mut invalid.transport
+        else {
+            unreachable!();
+        };
+        *port = addr.port();
+        match field {
+            "host" => *host = value.into(),
+            "user" => *user = value.into(),
+            "port" => *port = 0,
+            "key_path" => *key_path = value.into(),
+            "known_hosts_path" => *known_hosts_path = value.into(),
+            _ => unreachable!(),
+        }
+        check_direct_ssh_field_refusal(&invalid, field, home);
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            count_loopback_connections(&listener),
+            0,
+            "unexpected connection for {field}"
+        );
+    }
+}
+
+fn count_loopback_connections(listener: &std::net::TcpListener) -> usize {
+    let mut count = 0;
+    loop {
+        match listener.accept() {
+            Ok(_) => count += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+            Err(error) => panic!("loopback listener failed: {error}"),
+        }
+    }
+}
+
+fn check_direct_ssh_field_refusal(scope: &Scope, field: &str, home: &Path) {
+    use genesis::exec::{ExecError, direct_tcpip_command};
+    use genesis::scope::ScopeError;
+
+    let expected = format!("ssh {field} is invalid");
+    let error = scope.validate().unwrap_err();
+    assert!(matches!(&error, ScopeError::InvalidTargetTransport(reason) if reason == &expected));
+    let file = home.join("scope.json");
+    scope.save(&file).unwrap();
+    assert_eq!(
+        Scope::load(&file).unwrap_err().to_string(),
+        error.to_string()
+    );
+
+    let executor = Executor::from_transport(scope.transport.clone(), 1, 4096);
+    let reason = error.to_string();
+    for dry_run in [true, false] {
+        assert!(matches!(executor.run("id", &[], dry_run),
+            Err(ExecError::UnsupportedTransport(message)) if message == reason));
+    }
+    assert!(
+        matches!(direct_tcpip_command(&scope.transport, "127.0.0.1", 22),
+        Err(ExecError::UnsupportedTransport(message)) if message == reason)
+    );
+}
+
+#[test]
 fn ssh_direct_host_key_pinning_negative_control() {
     if !lab_required() {
         return;
@@ -150,11 +340,12 @@ fn ssh_direct_host_key_pinning_negative_control() {
         return;
     }
 
-    // Ordinary lab gates select HEAD. BASE characterization opts in explicitly.
-    let profile = std::env::var("GENESIS_F1A_EXPECT").unwrap_or_else(|_| "HEAD".into());
-    assert!(
-        matches!(profile.as_str(), "BASE" | "HEAD"),
-        "ENV_BLOCKER: unknown F1a profile"
+    assert_eq!(
+        std::env::var("GENESIS_F1A_EXPECT")
+            .as_deref()
+            .unwrap_or("HEAD"),
+        "HEAD",
+        "ENV_BLOCKER: this fixture verifies the pinned candidate"
     );
     let key = Path::new(env!("CARGO_MANIFEST_DIR")).join("lab/.keys/operator_ed25519");
     let key = std::env::var_os("GENESIS_F1A_KEY").map_or(key, std::path::PathBuf::from);
@@ -183,19 +374,17 @@ fn ssh_direct_host_key_pinning_negative_control() {
     {
         let name = format!("genesis-f1a-{}-{index}", std::process::id());
         let mut fixture = SshPinFixture::new(name);
-        if profile == "HEAD" {
-            std::fs::write(
-                fixture.home.join(".ssh/config"),
-                concat!(
-                    "Host *\n",
-                    "    VerifyHostKeyDNS yes\n",
-                    "    UpdateHostKeys yes\n",
-                    "    ProxyCommand false\n",
-                    "    HostKeyAlias other-fixture.invalid\n",
-                ),
-            )
-            .unwrap();
-        }
+        std::fs::write(
+            fixture.home.join(".ssh/config"),
+            concat!(
+                "Host *\n",
+                "    VerifyHostKeyDNS yes\n",
+                "    UpdateHostKeys yes\n",
+                "    ProxyCommand false\n",
+                "    HostKeyAlias other-fixture.invalid\n",
+            ),
+        )
+        .unwrap();
         let port = fixture.start(image, &key.with_extension("pub"));
         let (actual, mismatch) = fixture.public_keys();
         let address = format!("[127.0.0.1]:{port}");
@@ -209,13 +398,11 @@ fn ssh_direct_host_key_pinning_negative_control() {
         let known_hosts = fixture.home.join(".ssh/known_hosts");
         std::fs::write(&known_hosts, &original).unwrap();
         let before_hash = genesis::scope::sha256_hex(original.as_bytes());
-        let expected_recording = format!("{original}{address} {actual}\n");
 
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", F1A_TEST, "--nocapture"])
             .env(F1A_CASE, case)
-            .env("GENESIS_F1A_EXPECT", &profile)
             .env("GENESIS_F1A_KEY", &key)
             .env("GENESIS_F1A_PORT", port.to_string())
             .env("HOME", &fixture.home)
@@ -224,37 +411,18 @@ fn ssh_direct_host_key_pinning_negative_control() {
             bounded_output(child, 35, "FIXTURE_UNREACHABLE: case timed out");
         assert!(status.success(), "{case} child failed:\n{stdout}\n{stderr}");
         let after = std::fs::read(&known_hosts).unwrap();
-        if profile == "BASE" && case.ends_with("/unknown") {
-            assert!(
-                after == expected_recording.as_bytes(),
-                "FIXTURE_UNREACHABLE: BASE did not record exactly one actual key in the isolated file"
-            );
-            let head_assertion =
-                stdout.contains("host-key-refused") && after == original.as_bytes();
-            assert!(
-                !head_assertion,
-                "FIXTURE_UNREACHABLE: sensitivity divergence absent"
-            );
-            eprintln!(
-                "{profile} {case} success, exact isolated file recorded actual key, HEAD assertion false"
-            );
+        assert!(
+            after == original.as_bytes(),
+            "FIXTURE_UNREACHABLE: isolated file changed"
+        );
+        let outcome = if case.ends_with("/matched") {
+            "success"
         } else {
-            assert!(
-                after == original.as_bytes(),
-                "FIXTURE_UNREACHABLE: isolated file changed"
-            );
-            let outcome = if case.ends_with("/matched") {
-                "success"
-            } else {
-                "host-key-refused"
-            };
-            let after_hash = genesis::scope::sha256_hex(&after);
-            assert_eq!(before_hash, after_hash);
-            eprintln!("{profile} {case} {outcome}, isolated file unchanged");
-            if case.ends_with("/matched") && profile == "HEAD" {
-                eprintln!("HEAD {case} pin SHA-256 before={before_hash} after={after_hash}");
-            }
-        }
+            "host-key-refused"
+        };
+        let after_hash = genesis::scope::sha256_hex(&after);
+        assert_eq!(before_hash, after_hash);
+        eprintln!("HEAD {case} {outcome}, isolated file unchanged, SHA-256 {after_hash}");
     }
 }
 
@@ -465,20 +633,42 @@ fn fixture_ssh_path() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
     #[cfg(windows)]
     {
-        let configured = std::env::var_os("GENESIS_F1A_GIT_SSH_DIR").map(std::path::PathBuf::from);
-        let git =
-            configured.unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files\Git\usr\bin"));
+        use std::path::PathBuf;
+
+        let client = std::env::var("GENESIS_F1A_SSH").unwrap_or_else(|_| "git".into());
+        let directory = match client.as_str() {
+            "git" => std::env::var_os("GENESIS_F1A_GIT_SSH_DIR").map_or_else(
+                || PathBuf::from(r"C:\Program Files\Git\usr\bin"),
+                PathBuf::from,
+            ),
+            "native" => {
+                PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join(r"System32\OpenSSH")
+            }
+            _ => panic!("ENV_BLOCKER: unknown Windows OpenSSH client"),
+        };
+        let binary = directory.join("ssh.exe");
         assert!(
-            git.join("ssh.exe").is_file(),
-            "ENV_BLOCKER: Git/MSYS ssh.exe probe failed"
+            binary.is_file(),
+            "ENV_BLOCKER: {client} ssh.exe probe failed"
         );
-        std::env::join_paths(std::iter::once(git).chain(std::env::split_paths(&path))).unwrap()
+        let mut version = Command::new(binary);
+        version.arg("-V");
+        let (status, _, version) = bounded_output(version, 5, "ENV_BLOCKER: ssh -V timed out");
+        assert!(
+            status.success()
+                && version.starts_with("OpenSSH_")
+                && version.starts_with("OpenSSH_for_Windows_") == (client == "native"),
+            "ENV_BLOCKER: unexpected {client} OpenSSH identity"
+        );
+        eprintln!("HEAD {client} SSH client: {}", version.trim());
+        std::env::join_paths(std::iter::once(directory).chain(std::env::split_paths(&path)))
+            .unwrap()
     }
     #[cfg(not(windows))]
     path
 }
 
-fn check_isolated_ssh_profile(home: &Path, port: u16) {
+fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16) {
     #[cfg(windows)]
     {
         let path = std::env::var_os("PATH").unwrap();
@@ -496,7 +686,7 @@ fn check_isolated_ssh_profile(home: &Path, port: u16) {
                         .ok()
                         .zip(std::fs::canonicalize(&expected).ok())
                         .is_some_and(|(actual, expected)| actual == expected)),
-            "FIXTURE_UNREACHABLE: ssh.exe did not resolve to the pinned Git/MSYS binary"
+            "FIXTURE_UNREACHABLE: ssh.exe did not resolve to the pinned binary"
         );
     }
 
@@ -511,88 +701,88 @@ fn check_isolated_ssh_profile(home: &Path, port: u16) {
             ssh.env(var, value);
         }
     }
-    ssh.arg("-G");
-    if std::env::var("GENESIS_F1A_EXPECT").as_deref() == Ok("HEAD") {
-        let pin = home.join(".ssh/known_hosts");
-        let pin = pin.to_str().unwrap().replace('\\', "/");
-        ssh.args([
-            "-F",
-            "none",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            &format!("UserKnownHostsFile={pin}"),
-            "-o",
-            "GlobalKnownHostsFile=none",
-            "-o",
-            "VerifyHostKeyDNS=no",
-            "-o",
-            "UpdateHostKeys=no",
-        ]);
-    }
     ssh.args([
+        "-G",
+        "-i",
+        key,
         "-p",
         &port.to_string(),
+        "-F",
+        "none",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        &format!("UserKnownHostsFile={pin}"),
+        "-o",
+        "GlobalKnownHostsFile=none",
+        "-o",
+        "VerifyHostKeyDNS=no",
+        "-o",
+        "UpdateHostKeys=no",
         "-o",
         "BatchMode=yes",
-        "operator@127.0.0.1",
+        "-o",
+        "LogLevel=ERROR",
+        "-l",
+        "operator",
+        "--",
+        "127.0.0.1",
     ]);
     let (status, config, _) = bounded_output(ssh, 5, "ENV_BLOCKER: ssh -G timed out");
-    let first = config
+    assert!(status.success(), "ENV_BLOCKER: pinned ssh -G failed");
+    assert!(
+        config.lines().any(|line| line == "verifyhostkeydns false")
+            && config.lines().any(|line| line == "updatehostkeys false")
+            && !config.lines().any(|line| {
+                line.starts_with("proxycommand ") || line.starts_with("hostkeyalias ")
+            }),
+        "FIXTURE_UNREACHABLE: SSH config was inherited"
+    );
+    let mut paths = config
         .lines()
-        .find_map(|line| line.strip_prefix("userknownhostsfile "))
-        .and_then(|paths| paths.split_whitespace().next());
-    let expected = home.join(".ssh/known_hosts");
-    if std::env::var("GENESIS_F1A_EXPECT").as_deref() == Ok("HEAD") {
-        assert!(
-            config.lines().any(|line| line == "verifyhostkeydns false")
-                && config.lines().any(|line| line == "updatehostkeys false")
-                && !config
-                    .lines()
-                    .any(|line| line.starts_with("proxycommand ")
-                        || line.starts_with("hostkeyalias ")),
-            "FIXTURE_UNREACHABLE: SSH config was inherited"
-        );
-    }
-    let matches = first.is_some_and(|first| {
+        .filter_map(|line| line.strip_prefix("userknownhostsfile "));
+    let matches = paths.next().is_some_and(|resolved| {
+        if resolved.is_empty() || resolved.chars().any(char::is_whitespace) {
+            return false;
+        }
         #[cfg(windows)]
-        let first = if first.as_bytes().get(2) == Some(&b'/') && first.starts_with('/') {
-            format!("{}:{}", &first[1..2], &first[2..])
+        let resolved = if resolved.as_bytes().get(2) == Some(&b'/') && resolved.starts_with('/') {
+            format!("{}:{}", &resolved[1..2], &resolved[2..])
         } else {
-            first.to_owned()
+            resolved.to_owned()
         };
-        std::fs::canonicalize(first)
+        std::fs::canonicalize(resolved)
             .ok()
-            .zip(std::fs::canonicalize(&expected).ok())
+            .zip(std::fs::canonicalize(pin).ok())
             .is_some_and(|(actual, expected)| actual == expected)
     });
     assert!(
-        status.success() && matches,
+        matches && paths.next().is_none(),
         "FIXTURE_UNREACHABLE: ssh -G did not select isolated known_hosts"
     );
 }
 
 fn check_ssh_pin_case(case: &str) {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-    let key = std::env::var("GENESIS_F1A_KEY").unwrap();
+    let key = std::env::var("GENESIS_F1A_KEY").unwrap().replace('\\', "/");
+    let pin = home.join(".ssh/known_hosts");
+    let pin = pin.to_str().unwrap().replace('\\', "/");
     let port = std::env::var("GENESIS_F1A_PORT")
         .unwrap()
         .parse::<u16>()
         .unwrap();
-    check_isolated_ssh_profile(&home, port);
+    check_isolated_ssh_profile(&key, &pin, port);
     wait_for_fixture_banner(port);
     let transport = serde_json::from_value(serde_json::json!({
         "kind": "ssh",
         "host": "127.0.0.1",
         "port": port,
         "user": "operator",
-        "key_path": key.replace('\\', "/"),
-        "known_hosts_path": home.join(".ssh/known_hosts").to_str().unwrap().replace('\\', "/"),
+        "key_path": key,
+        "known_hosts_path": pin,
     }))
     .unwrap();
-    let profile = std::env::var("GENESIS_F1A_EXPECT").unwrap();
-    let should_succeed =
-        case.ends_with("/matched") || (profile == "BASE" && case.ends_with("/unknown"));
+    let should_succeed = case.ends_with("/matched");
     if case.starts_with("exec/") {
         let result = Executor::from_transport(transport, 10, 4096)
             .run("id", &["-u".into()], false)
@@ -613,9 +803,6 @@ fn check_ssh_pin_case(case: &str) {
         let command = genesis::exec::direct_tcpip_command(&transport, "127.0.0.1", 22)
             .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: tunnel builder rejected the fixture"));
         check_tunnel(command, should_succeed);
-    }
-    if !should_succeed {
-        println!("host-key-refused");
     }
 }
 

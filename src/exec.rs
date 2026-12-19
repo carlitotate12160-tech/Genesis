@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::proc;
-use crate::scope::TransportConfig;
+use crate::scope::{TransportConfig, validate_direct_ssh_fields};
 
 const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -114,7 +114,7 @@ impl Executor {
     ///
     /// # Errors
     /// Returns `Io` on spawn/read failure, `Timeout` for a slow child,
-    /// or `UnsupportedTransport` when exec is unavailable or the SSH pin file cannot be used.
+    /// or `UnsupportedTransport` when exec is unavailable or the SSH fields or pin file are invalid.
     pub fn run(
         &self,
         program: &str,
@@ -138,6 +138,8 @@ impl Executor {
             known_hosts_path, ..
         } = &self.transport
         {
+            validate_direct_ssh_fields(&self.transport)
+                .map_err(|error| ExecError::UnsupportedTransport(error.to_string()))?;
             check_ssh_pin_file(known_hosts_path)?;
         }
         if dry_run {
@@ -235,7 +237,10 @@ impl Executor {
                     "BatchMode=yes",
                     "-o",
                     "LogLevel=ERROR",
-                    &format!("{user}@{host}"),
+                    "-l",
+                    user,
+                    "--",
+                    host,
                     &remote,
                 ]);
                 cmd
@@ -256,7 +261,7 @@ impl Executor {
 ///
 /// # Errors
 /// Returns `ExecError::UnsupportedTransport` for transports without a tunnel
-/// or direct SSH without a usable pin file.
+/// or direct SSH with invalid fields or an unusable pin file.
 pub fn direct_tcpip_command(
     transport: &TransportConfig,
     dest_host: &str,
@@ -298,6 +303,8 @@ pub fn direct_tcpip_command(
             key_path,
             known_hosts_path,
         } => {
+            validate_direct_ssh_fields(transport)
+                .map_err(|error| ExecError::UnsupportedTransport(error.to_string()))?;
             check_ssh_pin_file(known_hosts_path)?;
             let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
             cmd.args([
@@ -314,7 +321,10 @@ pub fn direct_tcpip_command(
                 "LogLevel=ERROR",
                 "-W",
                 &dest,
-                &format!("{user}@{host}"),
+                "-l",
+                user,
+                "--",
+                host,
             ]);
             Ok(cmd)
         }
@@ -328,11 +338,6 @@ pub fn direct_tcpip_command(
 }
 
 fn check_ssh_pin_file(path: &str) -> Result<(), ExecError> {
-    if path.contains("${") {
-        return Err(ExecError::UnsupportedTransport(
-            "ssh known_hosts_path must not contain environment references".into(),
-        ));
-    }
     if !std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0) {
         return Err(ExecError::UnsupportedTransport(
             "ssh known_hosts_path must be an existing nonempty file".into(),
@@ -342,18 +347,6 @@ fn check_ssh_pin_file(path: &str) -> Result<(), ExecError> {
 }
 
 fn add_ssh_pin_options(command: &mut Command, path: &str) {
-    // OpenSSH parses this as a config line and expands filename tokens.
-    let path = path.replace('%', "%%");
-    let path = if path == "none" || path.starts_with('~') {
-        format!("./{path}")
-    } else {
-        path
-    };
-    let path = if path.contains([' ', '"', '\'', '\\', '#']) {
-        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        path
-    };
     command.args([
         "-F",
         "none",
@@ -436,7 +429,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 2222,
             user: "operator".into(),
-            key_path: "operator-key".into(),
+            key_path: "keys/operator-key".into(),
             known_hosts_path: pin.into(),
         }
     }
@@ -452,6 +445,10 @@ mod tests {
         let tunnel = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap();
         let pin_value = format!("UserKnownHostsFile={pin_arg}");
         let expected = [
+            "-i",
+            "keys/operator-key",
+            "-p",
+            "2222",
             "-F",
             "none",
             "-o",
@@ -464,10 +461,24 @@ mod tests {
             "VerifyHostKeyDNS=no",
             "-o",
             "UpdateHostKeys=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "LogLevel=ERROR",
         ];
-        for command in [remote, tunnel] {
-            let options: Vec<_> = command.get_args().skip(4).take(expected.len()).collect();
-            assert_eq!(options, expected);
+        for (command, suffix) in [
+            (
+                remote,
+                &["-l", "operator", "--", "127.0.0.1", "'id' '-u'"][..],
+            ),
+            (
+                tunnel,
+                &["-W", "127.0.0.1:22", "-l", "operator", "--", "127.0.0.1"][..],
+            ),
+        ] {
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args[..expected.len()], expected);
+            assert_eq!(&args[expected.len()..], suffix);
         }
         std::fs::remove_file(pin).unwrap();
     }
@@ -481,7 +492,7 @@ mod tests {
         let empty = dir.join("empty");
         std::fs::write(&empty, b"").unwrap();
         for pin in [&missing, &empty] {
-            let transport = direct_ssh_fixture(pin.to_str().unwrap());
+            let transport = direct_ssh_fixture(&pin.to_str().unwrap().replace('\\', "/"));
             let exec = Executor::from_transport(transport.clone(), 1, 4096);
             for dry_run in [false, true] {
                 let error = exec.run("id", &[], dry_run).unwrap_err();
@@ -493,7 +504,8 @@ mod tests {
                 if reason.contains("known_hosts_path")));
         }
         std::fs::write(&empty, b"fixture").unwrap();
-        let exec = Executor::from_transport(direct_ssh_fixture(empty.to_str().unwrap()), 1, 4096);
+        let pin = empty.to_str().unwrap().replace('\\', "/");
+        let exec = Executor::from_transport(direct_ssh_fixture(&pin), 1, 4096);
         let outcome = exec.run("id", &[], true).unwrap();
         assert!(outcome.dry_run);
         assert_eq!(outcome.exit_code, -1);
