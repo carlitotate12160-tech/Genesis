@@ -8,10 +8,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-19)
 
-- **main HEAD**: `7a1042495a357faf9c3d91b9bf66c37c4adf4c6a` (squash of PR #63).
-- **Last merged slice**: secret isolation (PR #63).
+- **main HEAD at F1a closeout**: `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3` (squash of PR #64).
+- **Last merged slice**: F1a direct SSH host-key pinning and scope schema versioning (PR #64).
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Candidate**: F1a direct SSH host-key pinning. The candidate is pending review and merge.
+- **Next**: F1b brief for the window deadline clamp. No implementation GO is recorded here.
+- **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
   slashes. Root-relative, drive-relative, UNC, device and stream paths are
@@ -97,17 +98,30 @@ powershell -NoProfile -File scripts/refgate.ps1
    real-entrypoint dynamic controls (evidence kept outside the repo). The two
    `#[allow(clippy::must_use_candidate)]` attributes on `dotenv::load` and
    `dotenv::load_from` are ratified; no `#[must_use]` on those functions.
-6. **F1 before E1** (owner decision 2026-12-19). F1a is the current candidate
-   and introduces owner-declared host-key pinning and scope schema versioning.
-   See [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md)
-   for the direct SSH contract.
-7. **E1 detection harness** follows F1.
+6. **F1a - direct SSH host-key pinning and scope schema versioning**: DONE,
+   merged in PR #64 as `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3`. See
+   [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md).
+7. **F1b - window deadline clamp**: NEXT. Cover both `exec` and
+   `connect_bounded` so no running action crosses `window.end_unix`. The strict
+   host-grammar addendum requires a separate brief addendum and a separate
+   commit.
+8. **F1c - typed audit and typed timeout/backoff decisions**: after F1b. The
+   slice brief must name the exact typed payloads and consumers before GO.
+   Hash-chain remains in E3; a historical loader remains a separate slice.
+9. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
+10. **F3 - Egress Metering & Repeatability Baseline**: after F2.
+11. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
+    F1, F2, and F3 are complete. Owner amendment 2026-12-19: this supersedes
+    the earlier "F1 before E1" and "E1 follows F1" queue clauses.
+
+This queue records sequencing only. Every slice requires its own brief and
+owner GO. This amendment does not authorize a live run.
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
 batching rule, never standalone PRs): trailing-dot token trim in `extract_tokens` (S20
-residual); argv-preserving audit Action serialization for `exec_net` accuracy (S20
-residual); replayable timeout-599 backoff record for one-shot CLI runs (S17 residual,
-touches `src/main.rs`). Conditional/later per roadmap v3.2 and 2026-12-16 design
+residual) and argv-preserving audit Action serialization for `exec_net` accuracy (S20
+residual). The replayable timeout/backoff record for one-shot CLI runs is owned by F1c
+and is not part of this batched follow-up list. Conditional/later per roadmap v3.2 and 2026-12-16 design
 history: S18 `auth_env_ref` only if two separate W3 evidence triggers prove the CT pair
 insufficient; `tcp_probe`/`tcp_exchange`; S19 origin/DNS binding (own ADR + lab DNS
 fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
