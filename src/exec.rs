@@ -7,12 +7,13 @@
 
 use std::fmt::Write as _;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::proc;
-use crate::scope::TransportConfig;
+use crate::scope::{TransportConfig, validate_direct_ssh_fields};
 
 const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -113,7 +114,8 @@ impl Executor {
     /// Run one program with args. When `dry_run` is true, no process is spawned.
     ///
     /// # Errors
-    /// Returns `Io` on spawn/read failure or `Timeout` when the command exceeds the limit.
+    /// Returns `Io` on spawn/read failure, `Timeout` for a slow child,
+    /// or `UnsupportedTransport` when exec is unavailable or the SSH fields or pin file are invalid.
     pub fn run(
         &self,
         program: &str,
@@ -133,6 +135,16 @@ impl Executor {
                     .to_string(),
             ));
         }
+        let operation_cwd = if let TransportConfig::Ssh {
+            key_path,
+            known_hosts_path,
+            ..
+        } = &self.transport
+        {
+            preflight_direct_ssh(&self.transport, key_path, known_hosts_path)?
+        } else {
+            None
+        };
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
@@ -145,7 +157,7 @@ impl Executor {
             });
         }
 
-        let mut cmd = self.build_command(program, args);
+        let mut cmd = self.build_command(program, args, operation_cwd.as_deref());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -182,7 +194,12 @@ impl Executor {
         })
     }
 
-    fn build_command(&self, program: &str, args: &[String]) -> Command {
+    fn build_command(
+        &self,
+        program: &str,
+        args: &[String],
+        operation_cwd: Option<&Path>,
+    ) -> Command {
         match &self.transport {
             TransportConfig::SshLab {
                 container,
@@ -217,23 +234,26 @@ impl Executor {
                 port,
                 user,
                 key_path,
+                known_hosts_path,
             } => {
                 let remote = build_remote_command(program, args);
                 let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
+                cmd.args(["-i", key_path, "-p", &port.to_string()]);
+                add_ssh_pin_options(&mut cmd, known_hosts_path);
                 cmd.args([
-                    "-i",
-                    key_path,
-                    "-p",
-                    &port.to_string(),
-                    "-o",
-                    "StrictHostKeyChecking=accept-new",
                     "-o",
                     "BatchMode=yes",
                     "-o",
                     "LogLevel=ERROR",
-                    &format!("{user}@{host}"),
+                    "-l",
+                    user,
+                    "--",
+                    host,
                     &remote,
                 ]);
+                if let Some(cwd) = operation_cwd {
+                    cmd.current_dir(cwd);
+                }
                 cmd
             }
             TransportConfig::DockerExec { container } => {
@@ -250,8 +270,13 @@ impl Executor {
 /// Build an SSH command that opens a raw direct-tcpip stream (`ssh -W dest_host:dest_port`)
 /// from the scoped remote's network position. Used by `connect_bounded` (ADR-006).
 ///
+/// Do not replace the command's working directory. For relative Windows SSH
+/// paths it is the resolution root selected during preflight.
+///
 /// # Errors
-/// Returns `ExecError::UnsupportedTransport` for `DockerExec` (no such stream).
+/// Returns `ExecError::UnsupportedTransport` for transports without a tunnel
+/// or direct SSH with invalid fields or an unusable pin file, or `ExecError::Io`
+/// if the required working directory cannot be read.
 pub fn direct_tcpip_command(
     transport: &TransportConfig,
     dest_host: &str,
@@ -291,23 +316,32 @@ pub fn direct_tcpip_command(
             port,
             user,
             key_path,
+            known_hosts_path,
         } => {
+            let operation_cwd = preflight_direct_ssh(transport, key_path, known_hosts_path)?;
             let mut cmd = proc::isolated_command("ssh", SSH_ALLOWLIST);
             cmd.args([
                 "-i",
                 key_path,
                 "-p",
                 &port.to_string(),
-                "-o",
-                "StrictHostKeyChecking=accept-new",
+            ]);
+            add_ssh_pin_options(&mut cmd, known_hosts_path);
+            cmd.args([
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "LogLevel=ERROR",
                 "-W",
                 &dest,
-                &format!("{user}@{host}"),
+                "-l",
+                user,
+                "--",
+                host,
             ]);
+            if let Some(cwd) = operation_cwd {
+                cmd.current_dir(cwd);
+            }
             Ok(cmd)
         }
         TransportConfig::DockerExec { container } => Err(ExecError::UnsupportedTransport(format!(
@@ -317,6 +351,57 @@ pub fn direct_tcpip_command(
             "direct egress transport opens host-side TCP streams; connect_bounded handles it itself".to_string(),
         )),
     }
+}
+
+fn preflight_direct_ssh(
+    transport: &TransportConfig,
+    key_path: &str,
+    known_hosts_path: &str,
+) -> Result<Option<PathBuf>, ExecError> {
+    validate_direct_ssh_fields(transport)
+        .map_err(|error| ExecError::UnsupportedTransport(error.to_string()))?;
+    let needs_cwd_pin = cfg!(windows)
+        && (!windows_drive_absolute(key_path) || !windows_drive_absolute(known_hosts_path));
+    let operation_cwd = needs_cwd_pin.then(std::env::current_dir).transpose()?;
+    let pin = Path::new(known_hosts_path);
+    match &operation_cwd {
+        Some(cwd) if !windows_drive_absolute(known_hosts_path) => {
+            check_ssh_pin_file(&cwd.join(pin))?;
+        }
+        _ => check_ssh_pin_file(pin)?,
+    }
+    Ok(operation_cwd)
+}
+
+// Classify only fields that have passed the Windows lexical grammar.
+fn windows_drive_absolute(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+fn check_ssh_pin_file(path: &Path) -> Result<(), ExecError> {
+    if !std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0) {
+        return Err(ExecError::UnsupportedTransport(
+            "ssh known_hosts_path must be an existing nonempty file".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn add_ssh_pin_options(command: &mut Command, path: &str) {
+    command.args([
+        "-F",
+        "none",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        &format!("UserKnownHostsFile={path}"),
+        "-o",
+        "GlobalKnownHostsFile=none",
+        "-o",
+        "VerifyHostKeyDNS=no",
+        "-o",
+        "UpdateHostKeys=no",
+    ]);
 }
 
 /// Safely quote a single token for POSIX `/bin/sh` so metacharacters stay literal.
@@ -379,6 +464,163 @@ pub fn truncate_utf8(bytes: &[u8], max_bytes: usize) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
+
+    fn direct_ssh_fixture(key: &str, pin: &str) -> TransportConfig {
+        TransportConfig::Ssh {
+            host: "127.0.0.1".into(),
+            port: 2222,
+            user: "operator".into(),
+            key_path: key.into(),
+            known_hosts_path: pin.into(),
+        }
+    }
+
+    fn ssh_pin_test_directory(tag: &str) -> PathBuf {
+        let name = format!("genesis-{tag}-{}", std::process::id());
+        let first_root = std::env::temp_dir();
+        let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let has_valid_pin_path = |root: &Path| {
+            let pin = root.join(&name).join("known-hosts");
+            pin.is_absolute()
+                && pin.to_str().is_some_and(|path| {
+                    let pin_arg = path.replace(std::path::MAIN_SEPARATOR, "/");
+                    validate_direct_ssh_fields(&direct_ssh_fixture(&pin_arg, &pin_arg)).is_ok()
+                })
+        };
+        let dir = [&first_root, &artifact_dir]
+            .into_iter()
+            .filter(|parent| has_valid_pin_path(parent))
+            .find_map(|parent| {
+                let dir = parent.join(&name);
+                std::fs::create_dir_all(parent).ok()?;
+                std::fs::create_dir(&dir).ok()?;
+                Some(dir)
+            })
+            .expect(
+                "FIXTURE_UNREACHABLE: no writable fixture directory with a valid absolute SSH path",
+            );
+        if first_root.to_string_lossy().contains(char::is_whitespace) {
+            assert!(
+                dir.parent() == Some(artifact_dir.as_path()),
+                "FIXTURE_UNREACHABLE: exec missed the artifact fallback"
+            );
+            eprintln!("F1A_SPACED_ROOT exec=fallback");
+        } else if has_valid_pin_path(&first_root) {
+            assert!(
+                dir.parent() == Some(first_root.as_path()),
+                "FIXTURE_UNREACHABLE: exec missed the valid first root"
+            );
+        }
+        dir
+    }
+
+    #[test]
+    fn ssh_builders_emit_identical_pinned_host_key_options() {
+        let dir = ssh_pin_test_directory("pin-options");
+        let pin = dir.join("known-hosts");
+        std::fs::write(&pin, b"fixture").unwrap();
+        let pin_arg = pin
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let absolute_key = pin.with_file_name("operator-key");
+        let key_arg = absolute_key
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        assert_direct_ssh_builder_args(&key_arg, &pin_arg, None);
+        #[cfg(windows)]
+        assert_direct_ssh_builder_args(
+            "keys/operator-key",
+            &pin_arg,
+            Some(&std::env::current_dir().unwrap()),
+        );
+        std::fs::remove_file(pin).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn assert_direct_ssh_builder_args(key: &str, pin: &str, cwd: Option<&Path>) {
+        let transport = direct_ssh_fixture(key, pin);
+        let exec = Executor::from_transport(transport.clone(), 1, 4096);
+        let remote = exec.build_command("id", &["-u".into()], cwd);
+        let tunnel = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap();
+        let pin_value = format!("UserKnownHostsFile={pin}");
+        let expected = [
+            "-i",
+            key,
+            "-p",
+            "2222",
+            "-F",
+            "none",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            &pin_value,
+            "-o",
+            "GlobalKnownHostsFile=none",
+            "-o",
+            "VerifyHostKeyDNS=no",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "LogLevel=ERROR",
+        ];
+        for (command, suffix) in [
+            (
+                remote,
+                &["-l", "operator", "--", "127.0.0.1", "'id' '-u'"][..],
+            ),
+            (
+                tunnel,
+                &["-W", "127.0.0.1:22", "-l", "operator", "--", "127.0.0.1"][..],
+            ),
+        ] {
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args[..expected.len()], expected);
+            assert_eq!(&args[expected.len()..], suffix);
+            assert_eq!(command.get_current_dir(), cwd);
+        }
+    }
+
+    #[test]
+    fn ssh_known_hosts_preflight_refuses_missing_and_empty_before_spawn() {
+        let dir = ssh_pin_test_directory("pin-preflight");
+        let missing = dir.join("missing");
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        for pin in [&missing, &empty] {
+            let transport = direct_ssh_fixture(
+                "keys/operator-key",
+                &pin.to_str()
+                    .unwrap()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            );
+            let exec = Executor::from_transport(transport.clone(), 1, 4096);
+            for dry_run in [false, true] {
+                let error = exec.run("id", &[], dry_run).unwrap_err();
+                assert!(matches!(error, ExecError::UnsupportedTransport(ref reason)
+                    if reason == "ssh known_hosts_path must be an existing nonempty file"));
+            }
+            let error = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap_err();
+            assert!(matches!(error, ExecError::UnsupportedTransport(ref reason)
+                if reason == "ssh known_hosts_path must be an existing nonempty file"));
+        }
+        std::fs::write(&empty, b"fixture").unwrap();
+        let pin = empty
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let exec = Executor::from_transport(direct_ssh_fixture("keys/operator-key", &pin), 1, 4096);
+        let outcome = exec.run("id", &[], true).unwrap();
+        assert!(outcome.dry_run);
+        assert_eq!(outcome.exit_code, -1);
+        assert!(outcome.stdout.is_empty() && outcome.stderr.is_empty());
+        std::fs::remove_file(empty).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
