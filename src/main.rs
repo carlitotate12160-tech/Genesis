@@ -30,7 +30,7 @@ use genesis::pacing::{Pacer, PriorPacingCounts, parse_pacing_audit_line};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
 use genesis::redact::{RedactingLlm, redact_secrets, redact_with_terms};
 use genesis::registry::Registry;
-use genesis::scope::Scope;
+use genesis::scope::{Scope, ScopeError};
 use genesis::score::{format_score_line, score_run_dir, score_runs_under};
 use genesis::state::{Provenance, State};
 
@@ -109,12 +109,17 @@ fn cmd_observe(args: &[String]) -> anyhow::Result<ExitCode> {
     let content = args
         .get(1)
         .ok_or_else(|| anyhow::anyhow!("missing content"))?;
+    let scope = match Scope::load(&dir.join("scope.json")) {
+        Ok(scope) => Some(scope),
+        Err(ScopeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let mut state = State::open(&dir.join("state.jsonl"))?;
     // ADR-021: term-redact target labels in one-shot CLI audit lines when the
     // run dir carries a scope; fall back to plain open for bare directories.
-    let mut audit = match Scope::load(&dir.join("scope.json")) {
-        Ok(s) => AuditLog::open_with_terms(&dir.join("audit.jsonl"), &s.targets)?,
-        Err(_) => AuditLog::open(&dir.join("audit.jsonl"))?,
+    let mut audit = match scope {
+        Some(scope) => AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?,
+        None => AuditLog::open(&dir.join("audit.jsonl"))?,
     };
     let entry = state.add(Provenance::Observed, content)?;
     audit.append(

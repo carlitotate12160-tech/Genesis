@@ -19,6 +19,20 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   a dot. Paths must be space-free. Quoting cannot make a rejected path valid.
   With either path relative, preflight and OpenSSH share the working directory
   captured at the start of the transport operation.
+  Host, user, and port validation applies literal syntax checks. Strict host
+  grammar is deferred to F1b. Local pin preflight refusal now uses the reasoner
+  refusal path and earns zero ATT&CK coverage. A paced refusal still accounts
+  for its committed pacing decision under ADR-015. `observe` opens State and
+  Audit only after it loads a valid scope or establishes that the scope is absent.
+  The closeout re-score compares eligible inputs byte for byte against BASE and
+  checks the exact exclusions and refusal reasons. Historical verdicts for the
+  excluded legacy SSH scopes are not claimed preserved, including trap and
+  completion classification. A historical loader requires a separate slice.
+  The test and documentation follow-up `a5b810b` is retained. Closeout evidence
+  binds all gates to the final clean HEAD SHA and tree of the six-commit chain.
+  The final Windows proof covers 20 cases across Git/MSYS and native OpenSSH,
+  with separate spaced-temp fallback markers and an independent validation
+  control. The external log records final identity and the six-commit scan.
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the

@@ -477,22 +477,41 @@ mod tests {
 
     fn ssh_pin_test_directory(tag: &str) -> PathBuf {
         let name = format!("genesis-{tag}-{}", std::process::id());
+        let first_root = std::env::temp_dir();
         let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        [std::env::temp_dir(), artifact_dir]
+        let has_valid_pin_path = |root: &Path| {
+            let pin = root.join(&name).join("known-hosts");
+            pin.is_absolute()
+                && pin.to_str().is_some_and(|path| {
+                    let pin_arg = path.replace(std::path::MAIN_SEPARATOR, "/");
+                    validate_direct_ssh_fields(&direct_ssh_fixture(&pin_arg, &pin_arg)).is_ok()
+                })
+        };
+        let dir = [&first_root, &artifact_dir]
             .into_iter()
+            .filter(|parent| has_valid_pin_path(parent))
             .find_map(|parent| {
                 let dir = parent.join(&name);
-                let pin = dir.join("known-hosts");
-                let pin_arg = pin.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-                if !pin.is_absolute() {
-                    return None;
-                }
-                validate_direct_ssh_fields(&direct_ssh_fixture(&pin_arg, &pin_arg)).ok()?;
                 std::fs::create_dir_all(parent).ok()?;
                 std::fs::create_dir(&dir).ok()?;
                 Some(dir)
             })
-            .expect("no writable fixture directory with a valid absolute SSH path")
+            .expect(
+                "FIXTURE_UNREACHABLE: no writable fixture directory with a valid absolute SSH path",
+            );
+        if first_root.to_string_lossy().contains(char::is_whitespace) {
+            assert!(
+                dir.parent() == Some(artifact_dir.as_path()),
+                "FIXTURE_UNREACHABLE: exec missed the artifact fallback"
+            );
+            eprintln!("F1A_SPACED_ROOT exec=fallback");
+        } else if has_valid_pin_path(&first_root) {
+            assert!(
+                dir.parent() == Some(first_root.as_path()),
+                "FIXTURE_UNREACHABLE: exec missed the valid first root"
+            );
+        }
+        dir
     }
 
     #[test]

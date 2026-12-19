@@ -231,6 +231,107 @@ fn old_live_ssh_scope_missing_pin_fails_at_load() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn observe_scope_loading_preserves_redaction_boundary() {
+    use std::collections::BTreeSet;
+
+    use genesis::audit::{AuditKind, AuditLog, read_all};
+    use genesis::scope::{Scope, ScopeError};
+    use genesis::state::{Provenance, State};
+
+    const CANARY: &str = "observe-redaction-fixture.invalid";
+    let (invalid_root, invalid) = fresh_run("observe-invalid-scope");
+    let invalid_dir = Path::new(&invalid);
+    std::fs::create_dir_all(invalid_dir).unwrap();
+    write_live_scope(&invalid, "null");
+    let scope_path = invalid_dir.join("scope.json");
+    let state_path = invalid_dir.join("state.jsonl");
+    let audit_path = invalid_dir.join("audit.jsonl");
+    let mut valid: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&scope_path).unwrap()).unwrap();
+    valid["targets"] = serde_json::json!([CANARY]);
+    let mut legacy = valid.clone();
+    legacy["transport"]
+        .as_object_mut()
+        .unwrap()
+        .remove("known_hosts_path");
+    std::fs::write(&scope_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(
+        matches!(Scope::load(&scope_path), Err(ScopeError::InvalidTargetTransport(reason))
+        if reason == "ssh known_hosts_path is invalid")
+    );
+    State::open(&state_path)
+        .unwrap()
+        .add(Provenance::Observed, "state fixture sentinel")
+        .unwrap();
+    AuditLog::open(&audit_path)
+        .unwrap()
+        .append(AuditKind::Decision, "audit fixture sentinel")
+        .unwrap();
+    let before_state = std::fs::read(&state_path).unwrap();
+    let before_audit = std::fs::read(&audit_path).unwrap();
+    let file_set = || {
+        std::fs::read_dir(invalid_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before_files = file_set();
+    let output = Command::new(bin())
+        .args(["observe", &invalid, CANARY])
+        .output()
+        .unwrap();
+    let actions = read_all(&audit_path)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == AuditKind::Action)
+        .count();
+    assert!(
+        !output.status.success(),
+        "invalid scope reached the observe fallback with {actions} Action events"
+    );
+    assert_eq!(actions, 0);
+    assert_eq!(std::fs::read(&state_path).unwrap(), before_state);
+    assert_eq!(std::fs::read(&audit_path).unwrap(), before_audit);
+    assert_eq!(file_set(), before_files);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(CANARY));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(CANARY));
+    std::fs::remove_dir_all(invalid_root).unwrap();
+
+    let (bare_root, bare) = fresh_run("observe-bare-directory");
+    let bare_dir = Path::new(&bare);
+    std::fs::create_dir_all(bare_dir).unwrap();
+    let output = Command::new(bin())
+        .args(["observe", &bare, "bare fixture"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events = read_all(&bare_dir.join("audit.jsonl")).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditKind::Action);
+    assert_eq!(events[0].detail, "observed e1 as bare fixture");
+    std::fs::remove_dir_all(bare_root).unwrap();
+
+    let (valid_root, valid_run) = fresh_run("observe-valid-scope");
+    let valid_dir = Path::new(&valid_run);
+    std::fs::create_dir_all(valid_dir).unwrap();
+    std::fs::write(
+        valid_dir.join("scope.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    Scope::load(&valid_dir.join("scope.json")).unwrap();
+    let output = Command::new(bin())
+        .args(["observe", &valid_run, CANARY])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let audit = std::fs::read_to_string(valid_dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("[REDACTED:target]"));
+    assert!(!audit.contains(CANARY));
+    std::fs::remove_dir_all(valid_root).unwrap();
+}
+
 fn write_scope_with_missing_pin(run: &str) {
     init_run(run);
     let now = genesis::scope::now_unix();
@@ -255,20 +356,38 @@ fn write_scope_with_missing_pin(run: &str) {
 fn fresh_run_with_missing_pin(tag: &str) -> (std::path::PathBuf, String) {
     use genesis::scope::{Scope, ScopeError};
 
-    for root in [std::env::temp_dir(), env!("CARGO_TARGET_TMPDIR").into()] {
-        let (dir, run) = fresh_run_in(&root, tag);
+    let first_root = std::env::temp_dir();
+    let fallback = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut first_rejected = false;
+    for root in [first_root.as_path(), fallback] {
+        let (dir, run) = fresh_run_in(root, tag);
         write_scope_with_missing_pin(&run);
         match Scope::load(&Path::new(&run).join("scope.json")) {
-            Ok(_) => return (dir, run),
+            Ok(_) => {
+                if first_root.to_string_lossy().contains(char::is_whitespace) {
+                    assert!(
+                        dir.parent() == Some(fallback),
+                        "FIXTURE_UNREACHABLE: CLI missed the Cargo fallback"
+                    );
+                    eprintln!("F1A_SPACED_ROOT cli=fallback");
+                } else if !first_rejected {
+                    assert!(
+                        dir.parent() == Some(first_root.as_path()),
+                        "FIXTURE_UNREACHABLE: CLI missed the valid first root"
+                    );
+                }
+                return (dir, run);
+            }
             Err(ScopeError::InvalidTargetTransport(reason))
                 if reason == "ssh known_hosts_path is invalid" =>
             {
+                first_rejected |= root == first_root;
                 std::fs::remove_dir_all(dir).unwrap();
             }
             Err(error) => panic!("unexpected scope error in missing pin fixture: {error}"),
         }
     }
-    panic!("no fixture directory with a valid absolute SSH pin path");
+    panic!("FIXTURE_UNREACHABLE: no fixture directory with a valid absolute SSH pin path");
 }
 
 fn assert_pin_refusal(run: &str, output: &std::process::Output) {

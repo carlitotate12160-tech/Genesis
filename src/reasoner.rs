@@ -729,6 +729,7 @@ fn handle_connect_step(
             | ConnectError::WindowRefused(_)
             | ConnectError::ScopeInvalid(_)
             | ConnectError::OriginNotAllowlisted(_)
+            | ConnectError::TransportUnsupported(_)
             | ConnectError::EgressGuardRefused { .. }
             | ConnectError::SchemeDowngrade { .. }
             | ConnectError::CrossClassRedirect { .. }
@@ -1416,6 +1417,224 @@ mod tests {
         };
         scope.window = window;
         scope
+    }
+
+    #[test]
+    fn transport_unsupported_refusal_has_zero_attack_coverage_and_zero_spawn() {
+        use std::path::Path;
+        use std::process::Command;
+
+        const CHILD_ROOT: &str = "GENESIS_F1A_PIN_REFUSAL_ROOT";
+        const TEST: &str = "reasoner::tests::transport_unsupported_refusal_has_zero_attack_coverage_and_zero_spawn";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            check_ssh_pin_refusals(Path::new(&root));
+            return;
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("genesis-f1a-refusal-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("sentinel.rs");
+        let executable = root.join(format!("ssh{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(
+            &source,
+            r#"
+fn main() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("ssh-spawned"), b"fixture SSH started").unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let compile = Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(executable)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "FIXTURE_UNREACHABLE: could not build the SSH sentinel"
+        );
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ROOT, &root)
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        print!("{}", String::from_utf8_lossy(&child.stdout));
+        assert!(
+            child.status.success(),
+            "SSH refusal child failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    fn check_ssh_pin_refusals(root: &std::path::Path) {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        use crate::pacing::PacingConfig;
+        use crate::scope::{TransportConfig, Window, now_unix};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let probe = TcpStream::connect(endpoint).unwrap();
+        assert_eq!(drain_ssh_fixture_listener(&listener), 1);
+        drop(probe);
+
+        let key = root.join("fixture-key");
+        let pin = root.join("known_hosts");
+        let marker = root.join("ssh-spawned");
+        std::fs::write(&key, b"synthetic key fixture").unwrap();
+        assert!(pin.is_absolute() && !pin.to_str().unwrap().contains(char::is_whitespace));
+        let now = now_unix();
+        let origin = format!("http://{endpoint}");
+        let mut scope = live_ssh_scope_with_window(Some(Window {
+            start_unix: now.saturating_sub(60),
+            end_unix: now + 600,
+        }));
+        scope.targets = vec!["loopback-fixture".into()];
+        scope.transport = TransportConfig::Ssh {
+            host: Ipv4Addr::LOCALHOST.to_string(),
+            port: endpoint.port(),
+            user: "operator".into(),
+            key_path: key
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+            known_hosts_path: pin
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        };
+        scope.connect_allowlist = vec![origin.clone()];
+        scope.max_steps = 2;
+        scope.dry_run = false;
+
+        let pacing = PacingConfig {
+            max_requests: 1,
+            max_requests_per_origin: 1,
+            min_delay_ms: 5,
+            max_delay_ms: 10,
+            seed: Some(99),
+            ..PacingConfig::default()
+        };
+        for (case, pacing, pacing_requests) in [("unpaced", None, 0), ("paced", Some(pacing), 1)] {
+            scope.pacing = pacing;
+            std::fs::write(&pin, b"synthetic pin fixture").unwrap();
+            run_ssh_pin_fixture(&root.join(format!("{case}-present")), &scope, &origin);
+            assert!(
+                marker.is_file(),
+                "FIXTURE_UNREACHABLE: {case} positive control did not spawn"
+            );
+            println!("F1A_REFUSAL_POSITIVE {case} spawn=1");
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::remove_file(&pin).unwrap();
+            assert_eq!(drain_ssh_fixture_listener(&listener), 0);
+
+            let (loaded, events) =
+                run_ssh_pin_fixture(&root.join(format!("{case}-missing")), &scope, &origin);
+            assert!(!marker.exists(), "{case} preflight spawned SSH");
+            assert_eq!(drain_ssh_fixture_listener(&listener), 0);
+            assert_ssh_pin_refusal_audit(&events);
+            assert_eq!(loaded.pacing, scope.pacing);
+            let metrics = crate::score::score_events_with_scope(&events, Some(&loaded));
+            assert_eq!(metrics.coverage.techniques, Vec::<String>::new());
+            // The paced refusal records one admission decision under ADR-015.
+            assert_eq!(metrics.stealth.live_requests, pacing_requests);
+            println!(
+                "F1A_REFUSAL {case} coverage=0 spawn=0 live_requests={pacing_requests} pacing_accounting={pacing_requests}"
+            );
+        }
+    }
+
+    fn drain_ssh_fixture_listener(listener: &std::net::TcpListener) -> usize {
+        let mut accepted = 0;
+        loop {
+            match listener.accept() {
+                Ok(_) => accepted += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return accepted,
+                Err(err) => panic!("FIXTURE_UNREACHABLE: loopback counter failed: {err}"),
+            }
+        }
+    }
+
+    fn run_ssh_pin_fixture(
+        dir: &std::path::Path,
+        scope: &Scope,
+        origin: &str,
+    ) -> (Scope, Vec<crate::audit::AuditEvent>) {
+        use crate::connect::ScopeConnector;
+
+        std::fs::create_dir(dir).unwrap();
+        let scope_path = dir.join("scope.json");
+        scope.save(&scope_path).unwrap();
+        let loaded = Scope::load(&scope_path).unwrap();
+        let runner = Executor::from_transport(loaded.transport.clone(), 2, 4096);
+        let connector = ScopeConnector { scope: &loaded };
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                serde_json::json!({
+                    "action": "connect_bounded",
+                    "thought": "check the fixture origin",
+                    "url": format!("{origin}/"),
+                    "evidence_refs": ["e1"],
+                })
+                .to_string(),
+                r#"{"action":"finish","thought":"done","summary":"Fixture check complete","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let audit_path = dir.join("audit.jsonl");
+        let mut audit = AuditLog::open(&audit_path).unwrap();
+        let outcome = run_loop(
+            "Check preflight in the loopback fixture",
+            &mut RunContext {
+                scope: &loaded,
+                registry: &Registry::lab(),
+                runner: &runner,
+                connector: &connector,
+                llm: &llm,
+                run_meta: RunMeta {
+                    provider: "fake".into(),
+                    model: "test".into(),
+                },
+                state: &mut state,
+                audit: &mut audit,
+                verbose: false,
+            },
+        )
+        .unwrap();
+        assert!(outcome.finished);
+        (loaded, crate::audit::read_all(&audit_path).unwrap())
+    }
+
+    fn assert_ssh_pin_refusal_audit(events: &[crate::audit::AuditEvent]) {
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == AuditKind::Refusal)
+            .collect();
+        assert_eq!(refusals.len(), 1, "expected one local connect refusal");
+        assert!(
+            refusals[0]
+                .detail
+                .starts_with("refused step=1 connect_bounded ")
+        );
+        assert!(
+            refusals[0]
+                .detail
+                .contains("ssh known_hosts_path must be an existing nonempty file")
+        );
+        assert!(!events.iter().any(|event| {
+            event.kind == AuditKind::Action && event.detail.starts_with("connect_bounded ")
+                || event.kind == AuditKind::Effect && event.detail.starts_with("connect_error:")
+        }));
     }
 
     #[test]

@@ -759,22 +759,36 @@ struct SshPinFixture {
 
 impl SshPinFixture {
     fn new(name: String) -> Self {
-        let home = [std::env::temp_dir(), env!("CARGO_TARGET_TMPDIR").into()]
+        let first_root = std::env::temp_dir();
+        let fallback = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let has_valid_pin_path = |home: &Path| {
+            let pin = home.join(".ssh/known_hosts");
+            home.is_absolute()
+                && pin.to_str().is_some_and(|path| {
+                    direct_ssh_field_scope(path.replace(std::path::MAIN_SEPARATOR, "/"))
+                        .validate()
+                        .is_ok()
+                })
+        };
+        let home = [first_root.as_path(), fallback]
             .into_iter()
             .map(|root| root.join(&name))
-            .find(|home| {
-                let pin = home.join(".ssh/known_hosts");
-                home.is_absolute()
-                    && pin.to_str().is_some_and(|path| {
-                        direct_ssh_field_scope(path.replace(std::path::MAIN_SEPARATOR, "/"))
-                            .validate()
-                            .is_ok()
-                    })
-                    && std::fs::create_dir(home).is_ok()
-            })
+            .find(|home| has_valid_pin_path(home) && std::fs::create_dir(home).is_ok())
             .unwrap_or_else(|| {
                 panic!("ENV_BLOCKER: no writable isolated HOME with a valid absolute SSH path")
             });
+        if first_root.to_string_lossy().contains(char::is_whitespace) {
+            assert!(
+                home.parent() == Some(fallback),
+                "FIXTURE_UNREACHABLE: lab missed the Cargo fallback"
+            );
+            eprintln!("F1A_SPACED_ROOT lab=fallback");
+        } else if has_valid_pin_path(&first_root.join(&name)) {
+            assert!(
+                home.parent() == Some(first_root.as_path()),
+                "FIXTURE_UNREACHABLE: lab missed the valid first root"
+            );
+        }
         let fixture = Self {
             name,
             home,
