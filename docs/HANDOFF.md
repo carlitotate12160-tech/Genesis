@@ -6,12 +6,19 @@ history**, and update it in the same docs PR/commit as the state change it recor
 
 Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
-## 1. Current state (2026-12-18)
+## 1. Current state (2026-12-19)
 
-- **main HEAD**: `a29bd6dc88da564ffcb372859dc6e035b3e352a1` (squash of PR #62).
-- **Last merged slice**: orphan-pub-fns removal (PR #62).
+- **main HEAD**: `7a1042495a357faf9c3d91b9bf66c37c4adf4c6a` (squash of PR #63).
+- **Last merged slice**: secret isolation (PR #63).
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Open PRs**: secret isolation (this PR).
+- **Candidate**: F1a direct SSH host-key pinning. The candidate is pending review and merge.
+  On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
+  simple relative paths such as `.ssh/known_hosts`. Separators are forward
+  slashes. Root-relative, drive-relative, UNC, device and stream paths are
+  rejected, as are empty segments, `.` and `..` segments, and segments ending in
+  a dot. Paths must be space-free. Quoting cannot make a rejected path valid.
+  With either path relative, preflight and OpenSSH share the working directory
+  captured at the start of the transport operation.
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
@@ -24,14 +31,14 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   only (fmt, fmt --check, clippy `-D warnings`, test, doctest, lab-up + lab-gated test,
   release build); re-scoring and API-diff checks are per-slice, defined in the brief.
 
-## 2. Next slice queue (order; updated 2026-12-18)
+## 2. Next slice queue (order; updated 2026-12-19)
 
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
 2. **URL leaf refactor**: DONE, merged in PR #60.
 3. **Move `Evidence`/`ActionEffect`/`Trap` from score to audit**: DONE, merged in PR #61.
 4. **Orphan-pub-fns removal**: DONE, merged in PR #62. Placement for
    `reasoner.rs` and `scope.rs` remains monitor only.
-5. **Secret isolation (this PR)**: memory-only `.env` parsing, explicit LLM key
+5. **Secret isolation (merged in PR #63)**: memory-only `.env` parsing, explicit LLM key
    passing, `env_clear` and a per-child allowlist, zero production `unsafe`.
    Owner decisions (2026-12-18 FIX GO, ratified): the `.env` map is
    LLM-configuration-only; it is never forwarded to child processes and child
@@ -58,8 +65,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
    real-entrypoint dynamic controls (evidence kept outside the repo). The two
    `#[allow(clippy::must_use_candidate)]` attributes on `dotenv::load` and
    `dotenv::load_from` are ratified; no `#[must_use]` on those functions.
-6. **Roadmap v3.2 is next**: E1 detection harness, then F1 typed audit (R6 is the
-   preparatory milestone).
+6. **F1 before E1** (owner decision 2026-12-19). F1a is the current candidate
+   and introduces owner-declared host-key pinning and scope schema versioning.
+   See [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md)
+   for the direct SSH contract.
+7. **E1 detection harness** follows F1.
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
 batching rule, never standalone PRs): trailing-dot token trim in `extract_tokens` (S20
