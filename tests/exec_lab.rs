@@ -138,6 +138,154 @@ fn ssh_lab_exec_runs_as_non_root_operator_when_lab_running() {
 
 const F1A_TEST: &str = "ssh_direct_host_key_pinning_negative_control";
 const F1A_CASE: &str = "GENESIS_F1A_CASE";
+const F1A_CASES: &[&str] = &[
+    "exec/matched",
+    "exec/unknown",
+    "exec/mismatched",
+    "tunnel/matched",
+    "tunnel/unknown",
+    "tunnel/mismatched",
+    #[cfg(windows)]
+    "exec/relative-key/matched",
+    #[cfg(windows)]
+    "tunnel/relative-key/matched",
+    #[cfg(windows)]
+    "exec/relative-pin/matched",
+    #[cfg(windows)]
+    "tunnel/relative-pin/matched",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixturePin {
+    Matched,
+    Unknown,
+    Mismatched,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureCwd {
+    Inherited,
+    KeyDirectory,
+    Home,
+}
+
+fn ssh_pin_case(case: &str) -> (bool, FixturePin, FixtureCwd) {
+    use FixtureCwd::{Home, Inherited, KeyDirectory};
+    use FixturePin::{Matched, Mismatched, Unknown};
+    assert!(
+        F1A_CASES.contains(&case),
+        "FIXTURE_UNREACHABLE: unknown SSH case"
+    );
+    match case {
+        "exec/matched" => (false, Matched, Inherited),
+        "exec/unknown" => (false, Unknown, Inherited),
+        "exec/mismatched" => (false, Mismatched, Inherited),
+        "tunnel/matched" => (true, Matched, Inherited),
+        "tunnel/unknown" => (true, Unknown, Inherited),
+        "tunnel/mismatched" => (true, Mismatched, Inherited),
+        "exec/relative-key/matched" => (false, Matched, KeyDirectory),
+        "tunnel/relative-key/matched" => (true, Matched, KeyDirectory),
+        "exec/relative-pin/matched" => (false, Matched, Home),
+        "tunnel/relative-pin/matched" => (true, Matched, Home),
+        _ => panic!("FIXTURE_UNREACHABLE: unknown SSH case"),
+    }
+}
+
+struct FixtureEvidence {
+    mode: String,
+    #[cfg(windows)]
+    sha: String,
+    #[cfg(windows)]
+    tree: String,
+}
+
+impl FixtureEvidence {
+    #[cfg(windows)]
+    fn load() -> Self {
+        let mode = std::env::var("GENESIS_F1A_EXPECT").unwrap_or_default();
+        assert!(
+            matches!(mode.as_str(), "WORKTREE" | "HEAD"),
+            "ENV_BLOCKER: expected WORKTREE or HEAD evidence mode"
+        );
+        let sha = std::env::var("GENESIS_F1A_EXPECT_SHA").unwrap_or_default();
+        let tree = std::env::var("GENESIS_F1A_TREE_ID").unwrap_or_default();
+        assert!(
+            [&sha, &tree]
+                .iter()
+                .all(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "ENV_BLOCKER: missing or malformed F1a SHA or tree identity"
+        );
+        if mode == "WORKTREE" {
+            assert_eq!(
+                sha, "f349706402f7dc461f8dcd2f66e76d21619c7229",
+                "ENV_BLOCKER: wrong WORKTREE parent"
+            );
+        }
+        Self { mode, sha, tree }
+    }
+
+    #[cfg(not(windows))]
+    fn load() -> Self {
+        Self {
+            mode: std::env::var("GENESIS_F1A_EXPECT").unwrap_or_else(|_| "HEAD".into()),
+        }
+    }
+
+    fn label(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!("{} sha={} tree={}", self.mode, self.sha, self.tree)
+        }
+        #[cfg(not(windows))]
+        self.mode.clone()
+    }
+
+    fn verify(&self) {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                fixture_git(&["rev-parse", "HEAD"]),
+                self.sha,
+                "ENV_BLOCKER: wrong F1a HEAD"
+            );
+            let tree = if self.mode == "WORKTREE" {
+                fixture_git(&["diff", "--exit-code"]);
+                fixture_git(&["write-tree"])
+            } else {
+                assert!(
+                    fixture_git(&["status", "--porcelain=v1", "--untracked-files=all"]).is_empty(),
+                    "ENV_BLOCKER: HEAD evidence needs a clean worktree"
+                );
+                fixture_git(&["rev-parse", "HEAD^{tree}"])
+            };
+            assert_eq!(tree, self.tree, "ENV_BLOCKER: wrong F1a tree");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            self.mode, "HEAD",
+            "ENV_BLOCKER: expected HEAD evidence mode"
+        );
+    }
+
+    fn set_child_env(&self, child: &mut Command) {
+        child
+            .env("GENESIS_F1A_EXPECT", &self.mode)
+            .env("GENESIS_LAB_REQUIRED", "1");
+        #[cfg(windows)]
+        child
+            .env("GENESIS_F1A_EXPECT_SHA", &self.sha)
+            .env("GENESIS_F1A_TREE_ID", &self.tree);
+    }
+}
+
+#[cfg(windows)]
+fn fixture_git(args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    command.args(["-C", env!("CARGO_MANIFEST_DIR")]).args(args);
+    let (status, result, _) = bounded_output(command, 10, "ENV_BLOCKER: F1a Git probe timed out");
+    assert!(status.success(), "ENV_BLOCKER: F1a Git {} failed", args[0]);
+    result.trim().to_owned()
+}
 
 #[test]
 fn invalid_direct_ssh_fields_refuse_before_spawn_or_connect() {
@@ -157,7 +305,9 @@ fn invalid_direct_ssh_fields_refuse_before_spawn_or_connect() {
         r#"
 fn main() {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-    std::fs::write(home.join("spawned"), b"ssh spawned").unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    std::fs::write(home.join("spawned"), format!("{}\n{}", cwd.display(), args.join("\n"))).unwrap();
 }
 "#,
     )
@@ -195,7 +345,11 @@ fn check_direct_ssh_field_matrix(home: &Path) {
 
     let marker = home.join("spawned");
     assert!(Command::new("ssh").status().unwrap().success());
-    assert_eq!(std::fs::read(&marker).unwrap(), b"ssh spawned");
+    let recorded = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(recorded.lines().next().unwrap()).unwrap(),
+        std::fs::canonicalize(home).unwrap()
+    );
     std::fs::remove_file(&marker).unwrap();
 
     let pin = home.join(".ssh/known_hosts");
@@ -227,6 +381,16 @@ fn check_direct_ssh_field_matrix(home: &Path) {
     let control = TcpStream::connect(addr).unwrap();
     assert_eq!(count_loopback_connections(&listener), 1);
     drop(control);
+    check_direct_ssh_rejections(&scope, home, &listener);
+    #[cfg(windows)]
+    check_relative_ssh_preflight(home, &scope, &listener);
+}
+
+fn check_direct_ssh_rejections(scope: &Scope, home: &Path, listener: &std::net::TcpListener) {
+    use genesis::scope::TransportConfig;
+
+    let marker = home.join("spawned");
+    let port_number = listener.local_addr().unwrap().port();
 
     let destination_cases = [
         ("host", "ssh://127.0.0.1"),
@@ -256,9 +420,40 @@ fn check_direct_ssh_field_matrix(home: &Path) {
         "key\\suffix",
         "key#suffix",
     ];
+    #[cfg(windows)]
+    let windows_paths = [
+        "/known_hosts",
+        "//server/share/known_hosts",
+        "//?/C:/known_hosts",
+        "//./C:/known_hosts",
+        "C:known_hosts",
+        "C:\\",
+        "C:/",
+        "C:/keys//known_hosts",
+        "C:/keys/",
+        "./known_hosts",
+        "../known_hosts",
+        "keys/./known_hosts",
+        "keys/../known_hosts",
+        "keys//known_hosts",
+        "keys/",
+        "keys:stream",
+        "C:/keys:stream",
+        "keys./known_hosts",
+        "keys/known_hosts.",
+        "C:/keys./known_hosts",
+        "C:/keys/known_hosts.",
+    ];
+    #[cfg(not(windows))]
+    let windows_paths = [];
     let path_cases = ["key_path", "known_hosts_path"]
         .into_iter()
-        .flat_map(|field| invalid_paths.map(|value| (field, value)));
+        .flat_map(|field| {
+            invalid_paths
+                .into_iter()
+                .chain(windows_paths)
+                .map(move |value| (field, value))
+        });
     for (field, value) in destination_cases.into_iter().chain(path_cases) {
         let mut invalid = scope.clone();
         let TransportConfig::Ssh {
@@ -271,7 +466,7 @@ fn check_direct_ssh_field_matrix(home: &Path) {
         else {
             unreachable!();
         };
-        *port = addr.port();
+        *port = port_number;
         match field {
             "host" => *host = value.into(),
             "user" => *user = value.into(),
@@ -286,11 +481,97 @@ fn check_direct_ssh_field_matrix(home: &Path) {
             std::io::ErrorKind::NotFound
         );
         assert_eq!(
-            count_loopback_connections(&listener),
+            count_loopback_connections(listener),
             0,
             "unexpected connection for {field}"
         );
     }
+}
+
+#[cfg(windows)]
+fn check_relative_ssh_preflight(home: &Path, scope: &Scope, listener: &std::net::TcpListener) {
+    use genesis::exec::{ExecError, direct_tcpip_command};
+    use genesis::scope::TransportConfig;
+
+    let marker = home.join("spawned");
+    let absolute_key = home
+        .join("operator-key")
+        .to_str()
+        .unwrap()
+        .replace('\\', "/");
+    let absolute_pin = home
+        .join(".ssh/known_hosts")
+        .to_str()
+        .unwrap()
+        .replace('\\', "/");
+    for (key, pin) in [
+        ("keys/operator-key", absolute_pin.as_str()),
+        (absolute_key.as_str(), ".ssh/known_hosts"),
+        ("keys/operator-key", ".ssh/known_hosts"),
+    ] {
+        let mut transport = scope.transport.clone();
+        let TransportConfig::Ssh {
+            key_path,
+            known_hosts_path,
+            ..
+        } = &mut transport
+        else {
+            unreachable!()
+        };
+        *key_path = key.into();
+        *known_hosts_path = pin.into();
+        let executor = Executor::from_transport(transport.clone(), 3, 4096);
+        assert!(executor.run("id", &[], true).unwrap().dry_run);
+        assert!(!marker.exists());
+        assert_eq!(executor.run("id", &[], false).unwrap().exit_code, 0);
+        assert_relative_ssh_child(&marker, home, key, pin);
+
+        let mut tunnel = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap();
+        assert_eq!(tunnel.get_current_dir(), Some(home));
+        assert!(tunnel.status().unwrap().success());
+        assert_relative_ssh_child(&marker, home, key, pin);
+        assert_eq!(count_loopback_connections(listener), 0);
+    }
+
+    std::fs::write(home.join(".ssh/empty"), b"").unwrap();
+    for pin in [".ssh/missing", ".ssh/empty"] {
+        let mut transport = scope.transport.clone();
+        let TransportConfig::Ssh {
+            known_hosts_path, ..
+        } = &mut transport
+        else {
+            unreachable!()
+        };
+        *known_hosts_path = pin.into();
+        let executor = Executor::from_transport(transport.clone(), 3, 4096);
+        for dry_run in [true, false] {
+            assert!(
+                matches!(executor.run("id", &[], dry_run), Err(ExecError::UnsupportedTransport(reason))
+                if reason == "ssh known_hosts_path must be an existing nonempty file")
+            );
+        }
+        assert!(
+            matches!(direct_tcpip_command(&transport, "127.0.0.1", 22), Err(ExecError::UnsupportedTransport(reason))
+            if reason == "ssh known_hosts_path must be an existing nonempty file")
+        );
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(count_loopback_connections(listener), 0);
+    }
+}
+
+#[cfg(windows)]
+fn assert_relative_ssh_child(marker: &Path, home: &Path, key: &str, pin: &str) {
+    let recorded = std::fs::read_to_string(marker).unwrap();
+    let mut lines = recorded.lines();
+    assert_eq!(lines.next().map(Path::new), Some(home));
+    assert_eq!(lines.next(), Some("-i"));
+    assert_eq!(lines.next(), Some(key));
+    let option = format!("UserKnownHostsFile={pin}");
+    assert_eq!(lines.filter(|arg| arg == &option).count(), 1);
+    std::fs::remove_file(marker).unwrap();
 }
 
 fn count_loopback_connections(listener: &std::net::TcpListener) -> usize {
@@ -332,46 +613,55 @@ fn check_direct_ssh_field_refusal(scope: &Scope, field: &str, home: &Path) {
 
 #[test]
 fn ssh_direct_host_key_pinning_negative_control() {
+    let child_case = std::env::var_os(F1A_CASE);
     if !lab_required() {
+        assert!(
+            child_case.is_none(),
+            "ENV_BLOCKER: SSH case child requires the lab"
+        );
         return;
     }
-    if let Ok(case) = std::env::var(F1A_CASE) {
-        check_ssh_pin_case(&case);
+    let evidence = FixtureEvidence::load();
+    evidence.verify();
+    let label = evidence.label();
+    if let Some(case) = child_case {
+        let case = case
+            .to_str()
+            .unwrap_or_else(|| panic!("FIXTURE_UNREACHABLE: invalid case identifier"));
+        let selection = ssh_pin_case(case);
+        check_ssh_pin_case(selection);
+        eprintln!("F1A_CHILD {label} {case}");
         return;
     }
 
-    assert_eq!(
-        std::env::var("GENESIS_F1A_EXPECT")
-            .as_deref()
-            .unwrap_or("HEAD"),
-        "HEAD",
-        "ENV_BLOCKER: this fixture verifies the pinned candidate"
-    );
+    eprintln!("F1A_MATRIX_START {label}");
     let key = Path::new(env!("CARGO_MANIFEST_DIR")).join("lab/.keys/operator_ed25519");
     let key = std::env::var_os("GENESIS_F1A_KEY").map_or(key, std::path::PathBuf::from);
     assert!(
         key.is_absolute() && key.is_file() && key.with_extension("pub").is_file(),
         "ENV_BLOCKER: missing lab operator key pair"
     );
-    let pinned_path = fixture_ssh_path();
+    let pinned_path = fixture_ssh_path(&label);
     let image = docker_stdout(&["inspect", "--format", "{{.Config.Image}}", "genesis-target"]);
     let image = image.trim();
     assert!(
         !image.is_empty(),
         "ENV_BLOCKER: missing genesis-target image"
     );
+    run_ssh_pin_matrix(&key, &pinned_path, image, &evidence, &label);
+    evidence.verify();
+    eprintln!("F1A_MATRIX_END {label}");
+}
 
-    for (index, case) in [
-        "exec/matched",
-        "exec/unknown",
-        "exec/mismatched",
-        "tunnel/matched",
-        "tunnel/unknown",
-        "tunnel/mismatched",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+fn run_ssh_pin_matrix(
+    key: &Path,
+    pinned_path: &std::ffi::OsStr,
+    image: &str,
+    evidence: &FixtureEvidence,
+    label: &str,
+) {
+    for (index, &case) in F1A_CASES.iter().enumerate() {
+        let (_, trust, case_cwd) = ssh_pin_case(case);
         let name = format!("genesis-f1a-{}-{index}", std::process::id());
         let mut fixture = SshPinFixture::new(name);
         std::fs::write(
@@ -388,41 +678,61 @@ fn ssh_direct_host_key_pinning_negative_control() {
         let port = fixture.start(image, &key.with_extension("pub"));
         let (actual, mismatch) = fixture.public_keys();
         let address = format!("[127.0.0.1]:{port}");
-        let unrelated = format!("[192.0.2.1]:22 {mismatch}\n");
-        let original = match case.split_once('/').unwrap().1 {
-            "matched" => format!("{address} {actual}\n"),
-            "unknown" => unrelated,
-            "mismatched" => format!("{address} {mismatch}\n"),
-            _ => unreachable!(),
+        let original = match trust {
+            FixturePin::Matched => format!("{address} {actual}\n"),
+            FixturePin::Unknown => format!("[192.0.2.1]:22 {mismatch}\n"),
+            FixturePin::Mismatched => format!("{address} {mismatch}\n"),
         };
         let known_hosts = fixture.home.join(".ssh/known_hosts");
         std::fs::write(&known_hosts, &original).unwrap();
         let before_hash = genesis::scope::sha256_hex(original.as_bytes());
 
         let mut child = Command::new(std::env::current_exe().unwrap());
+        evidence.set_child_env(&mut child);
         child
             .args(["--exact", F1A_TEST, "--nocapture"])
             .env(F1A_CASE, case)
-            .env("GENESIS_F1A_KEY", &key)
+            .env("GENESIS_F1A_KEY", key)
             .env("GENESIS_F1A_PORT", port.to_string())
             .env("HOME", &fixture.home)
-            .env("PATH", &pinned_path);
+            .env("PATH", pinned_path);
+        match case_cwd {
+            FixtureCwd::Inherited => {}
+            FixtureCwd::KeyDirectory => {
+                child.current_dir(key.parent().unwrap());
+            }
+            FixtureCwd::Home => {
+                child.current_dir(&fixture.home);
+            }
+        }
         let (status, stdout, stderr) =
             bounded_output(child, 35, "FIXTURE_UNREACHABLE: case timed out");
         assert!(status.success(), "{case} child failed:\n{stdout}\n{stderr}");
+        let child_evidence = format!("F1A_CHILD {label} {case}");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| *line == child_evidence)
+                .count(),
+            1,
+            "ENV_BLOCKER: missing or duplicate SSH case evidence"
+        );
+        eprintln!("{child_evidence}");
         let after = std::fs::read(&known_hosts).unwrap();
         assert!(
             after == original.as_bytes(),
             "FIXTURE_UNREACHABLE: isolated file changed"
         );
-        let outcome = if case.ends_with("/matched") {
+        let outcome = if trust == FixturePin::Matched {
             "success"
         } else {
             "host-key-refused"
         };
         let after_hash = genesis::scope::sha256_hex(&after);
         assert_eq!(before_hash, after_hash);
-        eprintln!("HEAD {case} {outcome}, isolated file unchanged, SHA-256 {after_hash}");
+        eprintln!(
+            "F1A_CASE_RESULT {label} {case} {outcome} pin_before={before_hash} pin_after={after_hash}"
+        );
     }
 }
 
@@ -629,7 +939,7 @@ fn docker_stdout(args: &[&str]) -> String {
     stdout
 }
 
-fn fixture_ssh_path() -> std::ffi::OsString {
+fn fixture_ssh_path(label: &str) -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
     #[cfg(windows)]
     {
@@ -660,15 +970,18 @@ fn fixture_ssh_path() -> std::ffi::OsString {
                 && version.starts_with("OpenSSH_for_Windows_") == (client == "native"),
             "ENV_BLOCKER: unexpected {client} OpenSSH identity"
         );
-        eprintln!("HEAD {client} SSH client: {}", version.trim());
+        eprintln!("F1A_CLIENT {label} {client} {}", version.trim());
         std::env::join_paths(std::iter::once(directory).chain(std::env::split_paths(&path)))
             .unwrap()
     }
     #[cfg(not(windows))]
-    path
+    {
+        let _ = label;
+        path
+    }
 }
 
-fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16) {
+fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16, cwd: &Path, expected_pin: &Path) {
     #[cfg(windows)]
     {
         let path = std::env::var_os("PATH").unwrap();
@@ -701,7 +1014,7 @@ fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16) {
             ssh.env(var, value);
         }
     }
-    ssh.args([
+    ssh.current_dir(cwd).args([
         "-G",
         "-i",
         key,
@@ -751,9 +1064,9 @@ fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16) {
         } else {
             resolved.to_owned()
         };
-        std::fs::canonicalize(resolved)
+        std::fs::canonicalize(cwd.join(resolved))
             .ok()
-            .zip(std::fs::canonicalize(pin).ok())
+            .zip(std::fs::canonicalize(expected_pin).ok())
             .is_some_and(|(actual, expected)| actual == expected)
     });
     assert!(
@@ -762,16 +1075,36 @@ fn check_isolated_ssh_profile(key: &str, pin: &str, port: u16) {
     );
 }
 
-fn check_ssh_pin_case(case: &str) {
+fn check_ssh_pin_case((tunnel, trust, case_cwd): (bool, FixturePin, FixtureCwd)) {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-    let key = std::env::var("GENESIS_F1A_KEY").unwrap().replace('\\', "/");
-    let pin = home.join(".ssh/known_hosts");
-    let pin = pin.to_str().unwrap().replace('\\', "/");
+    let absolute_key = std::env::var("GENESIS_F1A_KEY").unwrap().replace('\\', "/");
+    let absolute_pin = home.join(".ssh/known_hosts");
+    let absolute_pin_arg = absolute_pin.to_str().unwrap().replace('\\', "/");
+    let cwd = std::env::current_dir().unwrap();
+    let (key, pin, expected_pin) = match case_cwd {
+        FixtureCwd::Inherited => (
+            absolute_key.as_str(),
+            absolute_pin_arg.as_str(),
+            absolute_pin,
+        ),
+        FixtureCwd::KeyDirectory => {
+            assert_eq!(Some(cwd.as_path()), Path::new(&absolute_key).parent());
+            ("operator_ed25519", absolute_pin_arg.as_str(), absolute_pin)
+        }
+        FixtureCwd::Home => {
+            assert_eq!(cwd, home);
+            (
+                absolute_key.as_str(),
+                ".ssh/known_hosts",
+                cwd.join(".ssh/known_hosts"),
+            )
+        }
+    };
     let port = std::env::var("GENESIS_F1A_PORT")
         .unwrap()
         .parse::<u16>()
         .unwrap();
-    check_isolated_ssh_profile(&key, &pin, port);
+    check_isolated_ssh_profile(key, pin, port, &cwd, &expected_pin);
     wait_for_fixture_banner(port);
     let transport = serde_json::from_value(serde_json::json!({
         "kind": "ssh",
@@ -782,8 +1115,12 @@ fn check_ssh_pin_case(case: &str) {
         "known_hosts_path": pin,
     }))
     .unwrap();
-    let should_succeed = case.ends_with("/matched");
-    if case.starts_with("exec/") {
+    let should_succeed = trust == FixturePin::Matched;
+    if tunnel {
+        let command = genesis::exec::direct_tcpip_command(&transport, "127.0.0.1", 22)
+            .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: tunnel builder rejected the fixture"));
+        check_tunnel(command, should_succeed);
+    } else {
         let result = Executor::from_transport(transport, 10, 4096)
             .run("id", &["-u".into()], false)
             .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: executor failed before child result"));
@@ -799,10 +1136,6 @@ fn check_ssh_pin_case(case: &str) {
                 "FIXTURE_UNREACHABLE: exec did not fail at host key verification"
             );
         }
-    } else {
-        let command = genesis::exec::direct_tcpip_command(&transport, "127.0.0.1", 22)
-            .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: tunnel builder rejected the fixture"));
-        check_tunnel(command, should_succeed);
     }
 }
 

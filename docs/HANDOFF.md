@@ -12,8 +12,13 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 - **Last merged slice**: secret isolation (PR #63).
 - **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
 - **Candidate**: F1a direct SSH host-key pinning. The candidate is pending review and merge.
-  Direct SSH key and pin paths must be space-free and use forward slashes on
-  Windows. Quoting cannot make an otherwise rejected path valid.
+  On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
+  simple relative paths such as `.ssh/known_hosts`. Separators are forward
+  slashes. Root-relative, drive-relative, UNC, device and stream paths are
+  rejected, as are empty segments, `.` and `..` segments, and segments ending in
+  a dot. Paths must be space-free. Quoting cannot make a rejected path valid.
+  With either path relative, preflight and OpenSSH share the working directory
+  captured at the start of the transport operation.
 - **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the

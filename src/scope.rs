@@ -733,8 +733,23 @@ pub(crate) fn validate_direct_ssh_fields(transport: &TransportConfig) -> Result<
         {
             return Err(invalid(field));
         }
+        #[cfg(windows)]
+        if !valid_windows_ssh_path(path) {
+            return Err(invalid(field));
+        }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn valid_windows_ssh_path(path: &str) -> bool {
+    let segments = match path.as_bytes() {
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &path[3..],
+        _ => path,
+    };
+    segments
+        .split('/')
+        .all(|segment| !segment.is_empty() && !segment.contains(':') && !segment.ends_with('.'))
 }
 
 fn validate_targets_transport(
@@ -1362,7 +1377,76 @@ mod tests {
         };
         *port = 0;
         assert_ssh_scope_rejection(&scope, &path, "port");
+        #[cfg(windows)]
+        check_ssh_scope_path_matrix(
+            &path,
+            &[
+                "C:/keys/op",
+                "c:/Keys/Op",
+                "keys/op",
+                ".ssh/known_hosts",
+                "keys/known_hosts.primary",
+            ],
+            &[
+                "/known_hosts",
+                "//server/share/known_hosts",
+                "//?/C:/known_hosts",
+                "//./C:/known_hosts",
+                "C:known_hosts",
+                "C:\\",
+                "C:/",
+                "C:/keys//known_hosts",
+                "C:/keys/",
+                "./known_hosts",
+                "../known_hosts",
+                "keys/./known_hosts",
+                "keys/../known_hosts",
+                "keys//known_hosts",
+                "keys/",
+                "keys:stream",
+                "C:/keys:stream",
+                "keys./known_hosts",
+                "keys/known_hosts.",
+                "C:/keys./known_hosts",
+                "C:/keys/known_hosts.",
+            ],
+        );
+        #[cfg(not(windows))]
+        check_ssh_scope_path_matrix(&path, &["/home/operator/known_hosts"], &[]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check_ssh_scope_path_matrix(file: &Path, accepted: &[&str], rejected: &[&str]) {
+        for (field, key) in [("key_path", true), ("known_hosts_path", false)] {
+            for (&value, valid) in accepted
+                .iter()
+                .map(|path| (path, true))
+                .chain(rejected.iter().map(|path| (path, false)))
+            {
+                let mut scope = live_scope(None);
+                let TransportConfig::Ssh {
+                    key_path,
+                    known_hosts_path,
+                    ..
+                } = &mut scope.transport
+                else {
+                    unreachable!();
+                };
+                *(if key { key_path } else { known_hosts_path }) = value.into();
+                scope.save(file).unwrap();
+                if valid {
+                    scope.validate().unwrap();
+                    assert_eq!(Scope::load(file).unwrap().transport, scope.transport);
+                } else {
+                    let expected = format!("ssh {field} is invalid");
+                    for result in [scope.validate(), Scope::load(file).map(|_| ())] {
+                        assert!(
+                            matches!(result, Err(ScopeError::InvalidTargetTransport(reason)) if reason == expected)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn assert_ssh_scope_rejection(scope: &Scope, path: &Path, field: &str) {

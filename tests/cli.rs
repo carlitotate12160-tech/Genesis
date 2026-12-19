@@ -273,6 +273,8 @@ fn ssh_exec_preflight_refusal_is_audited_in_both_dry_run_settings() {
         assert_pin_refusal(&run, &output);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(windows)]
+    assert_windows_lexical_pin_refusal("exec", "id");
 }
 
 #[test]
@@ -295,5 +297,73 @@ fn ssh_connect_refuses_missing_pin_after_dry_run_boundary() {
         .output()
         .unwrap();
     assert_pin_refusal(&run, &output);
+    std::fs::remove_dir_all(dir).unwrap();
+    #[cfg(windows)]
+    assert_windows_lexical_pin_refusal("connect", url);
+}
+
+#[cfg(windows)]
+fn assert_windows_lexical_pin_refusal(verb: &str, target: &str) {
+    let (dir, run) = fresh_run(&format!("{verb}-pin-lexical"));
+    write_scope_with_missing_pin(&run);
+    let source = dir.join("sentinel.rs");
+    let sentinel = dir.join("ssh.exe");
+    let marker = dir.join("spawned");
+    std::fs::write(
+        &source,
+        r#"
+fn main() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("spawned"), b"ssh spawned").unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let compiled = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&sentinel)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "sentinel compiler failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    assert!(
+        Command::new(&sentinel)
+            .env("HOME", &dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"ssh spawned");
+    std::fs::remove_file(&marker).unwrap();
+
+    let file = Path::new(&run).join("scope.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for pin in ["/known_hosts", "keys/known_hosts."] {
+        config["transport"]["known_hosts_path"] = serde_json::json!(pin);
+        std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        for flags in [&[][..], &["--dry-run"][..]] {
+            let output = Command::new(bin())
+                .args([verb, &run])
+                .args(flags)
+                .arg(target)
+                .env("HOME", &dir)
+                .env("PATH", &dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("ssh known_hosts_path is invalid") && !stderr.contains(pin));
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
