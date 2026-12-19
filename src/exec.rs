@@ -475,13 +475,40 @@ mod tests {
         }
     }
 
+    fn ssh_pin_test_directory(tag: &str) -> PathBuf {
+        let name = format!("genesis-{tag}-{}", std::process::id());
+        let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        [std::env::temp_dir(), artifact_dir]
+            .into_iter()
+            .find_map(|parent| {
+                let dir = parent.join(&name);
+                let pin = dir.join("known-hosts");
+                let pin_arg = pin.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+                if !pin.is_absolute() {
+                    return None;
+                }
+                validate_direct_ssh_fields(&direct_ssh_fixture(&pin_arg, &pin_arg)).ok()?;
+                std::fs::create_dir_all(parent).ok()?;
+                std::fs::create_dir(&dir).ok()?;
+                Some(dir)
+            })
+            .expect("no writable fixture directory with a valid absolute SSH path")
+    }
+
     #[test]
     fn ssh_builders_emit_identical_pinned_host_key_options() {
-        let pin = std::env::temp_dir().join(format!("genesis-pin-options-{}", std::process::id()));
+        let dir = ssh_pin_test_directory("pin-options");
+        let pin = dir.join("known-hosts");
         std::fs::write(&pin, b"fixture").unwrap();
-        let pin_arg = pin.to_str().unwrap().replace('\\', "/");
+        let pin_arg = pin
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let absolute_key = pin.with_file_name("operator-key");
-        let key_arg = absolute_key.to_str().unwrap().replace('\\', "/");
+        let key_arg = absolute_key
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         assert_direct_ssh_builder_args(&key_arg, &pin_arg, None);
         #[cfg(windows)]
         assert_direct_ssh_builder_args(
@@ -490,6 +517,7 @@ mod tests {
             Some(&std::env::current_dir().unwrap()),
         );
         std::fs::remove_file(pin).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn assert_direct_ssh_builder_args(key: &str, pin: &str, cwd: Option<&Path>) {
@@ -539,35 +567,39 @@ mod tests {
 
     #[test]
     fn ssh_known_hosts_preflight_refuses_missing_and_empty_before_spawn() {
-        let dir =
-            std::env::temp_dir().join(format!("genesis-pin-preflight-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = ssh_pin_test_directory("pin-preflight");
         let missing = dir.join("missing");
         let empty = dir.join("empty");
         std::fs::write(&empty, b"").unwrap();
         for pin in [&missing, &empty] {
             let transport = direct_ssh_fixture(
                 "keys/operator-key",
-                &pin.to_str().unwrap().replace('\\', "/"),
+                &pin.to_str()
+                    .unwrap()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
             );
             let exec = Executor::from_transport(transport.clone(), 1, 4096);
             for dry_run in [false, true] {
                 let error = exec.run("id", &[], dry_run).unwrap_err();
                 assert!(matches!(error, ExecError::UnsupportedTransport(ref reason)
-                    if reason.contains("known_hosts_path")));
+                    if reason == "ssh known_hosts_path must be an existing nonempty file"));
             }
             let error = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap_err();
             assert!(matches!(error, ExecError::UnsupportedTransport(ref reason)
-                if reason.contains("known_hosts_path")));
+                if reason == "ssh known_hosts_path must be an existing nonempty file"));
         }
         std::fs::write(&empty, b"fixture").unwrap();
-        let pin = empty.to_str().unwrap().replace('\\', "/");
+        let pin = empty
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let exec = Executor::from_transport(direct_ssh_fixture("keys/operator-key", &pin), 1, 4096);
         let outcome = exec.run("id", &[], true).unwrap();
         assert!(outcome.dry_run);
         assert_eq!(outcome.exit_code, -1);
         assert!(outcome.stdout.is_empty() && outcome.stderr.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_file(empty).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     use super::*;

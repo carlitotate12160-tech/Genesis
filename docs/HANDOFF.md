@@ -27,9 +27,27 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   byte-identical to the previously gitignored workstation-local
   `target/gate/refgate.ps1`, SHA-256
   `58F4F3BF9CDC00F50615D93C159A46575823125FDEC3C5FEBA29FA513015E9E9`). Run from the
-  repo root: `powershell -NoProfile -File scripts/refgate.ps1`. It gates code health
-  only (fmt, fmt --check, clippy `-D warnings`, test, doctest, lab-up + lab-gated test,
-  release build); re-scoring and API-diff checks are per-slice, defined in the brief.
+  repo root using the Windows evidence setup below. It gates code health
+  (formatting, Clippy, tests, doctests, the required lab, and the release build).
+  The slice brief governs re-scoring and API-diff checks.
+
+From a clean committed checkout at `D:\genesis`, set the F1a evidence inputs before
+refgate or an all-targets run with `GENESIS_LAB_REQUIRED=1`. These inputs are
+inherited by the lab tests and bind the run to the checked-out commit and tree.
+
+```powershell
+$status = git status --porcelain=v1 --untracked-files=all
+if ($LASTEXITCODE -ne 0 -or $status) { throw 'Expected a clean committed checkout' }
+$candidateSha = git rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read the candidate commit' }
+$candidateTree = git rev-parse --verify 'HEAD^{tree}'
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read the candidate tree' }
+$env:GENESIS_F1A_EXPECT = 'HEAD'
+$env:GENESIS_F1A_EXPECT_SHA = $candidateSha
+$env:GENESIS_F1A_TREE_ID = $candidateTree
+Remove-Item Env:GENESIS_F1A_CASE -ErrorAction SilentlyContinue
+powershell -NoProfile -File scripts/refgate.ps1
+```
 
 ## 2. Next slice queue (order; updated 2026-12-19)
 

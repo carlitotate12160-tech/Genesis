@@ -216,8 +216,13 @@ impl FixtureEvidence {
             "ENV_BLOCKER: missing or malformed F1a SHA or tree identity"
         );
         if mode == "WORKTREE" {
-            assert_eq!(
-                sha, "f349706402f7dc461f8dcd2f66e76d21619c7229",
+            // Pin the original v6 and CodeRabbit follow-up runs to their recorded parents.
+            assert!(
+                matches!(
+                    sha.as_str(),
+                    "f349706402f7dc461f8dcd2f66e76d21619c7229"
+                        | "2b833c157e2bf51874930805b820304922e369f8"
+                ),
                 "ENV_BLOCKER: wrong WORKTREE parent"
             );
         }
@@ -338,9 +343,25 @@ fn main() {
     );
 }
 
+fn direct_ssh_field_scope(known_hosts_path: String) -> Scope {
+    use genesis::scope::TransportConfig;
+
+    Scope {
+        mode: "live".into(),
+        targets: vec!["127.0.0.1".into()],
+        transport: TransportConfig::Ssh {
+            host: "127.0.0.1".into(),
+            port: 2222,
+            user: "operator".into(),
+            key_path: "keys/operator-key".into(),
+            known_hosts_path,
+        },
+        ..Scope::default_lab()
+    }
+}
+
 fn check_direct_ssh_field_matrix(home: &Path) {
     use genesis::exec::direct_tcpip_command;
-    use genesis::scope::TransportConfig;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     let marker = home.join("spawned");
@@ -354,18 +375,11 @@ fn check_direct_ssh_field_matrix(home: &Path) {
 
     let pin = home.join(".ssh/known_hosts");
     std::fs::write(&pin, b"fixture").unwrap();
-    let scope = Scope {
-        mode: "live".into(),
-        targets: vec!["127.0.0.1".into()],
-        transport: TransportConfig::Ssh {
-            host: "127.0.0.1".into(),
-            port: 2222,
-            user: "operator".into(),
-            key_path: "keys/operator-key".into(),
-            known_hosts_path: pin.to_str().unwrap().replace('\\', "/"),
-        },
-        ..Scope::default_lab()
-    };
+    let scope = direct_ssh_field_scope(
+        pin.to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/"),
+    );
     scope.validate().unwrap();
     assert!(
         Executor::from_transport(scope.transport.clone(), 1, 4096)
@@ -745,8 +759,22 @@ struct SshPinFixture {
 
 impl SshPinFixture {
     fn new(name: String) -> Self {
-        let home = std::env::temp_dir().join(&name);
-        std::fs::create_dir(&home).unwrap_or_else(|_| panic!("ENV_BLOCKER: create isolated HOME"));
+        let home = [std::env::temp_dir(), env!("CARGO_TARGET_TMPDIR").into()]
+            .into_iter()
+            .map(|root| root.join(&name))
+            .find(|home| {
+                let pin = home.join(".ssh/known_hosts");
+                home.is_absolute()
+                    && pin.to_str().is_some_and(|path| {
+                        direct_ssh_field_scope(path.replace(std::path::MAIN_SEPARATOR, "/"))
+                            .validate()
+                            .is_ok()
+                    })
+                    && std::fs::create_dir(home).is_ok()
+            })
+            .unwrap_or_else(|| {
+                panic!("ENV_BLOCKER: no writable isolated HOME with a valid absolute SSH path")
+            });
         let fixture = Self {
             name,
             home,

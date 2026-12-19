@@ -9,7 +9,11 @@ fn bin() -> &'static str {
 }
 
 fn fresh_run(tag: &str) -> (std::path::PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("genesis-cli-test-{}-{tag}", std::process::id()));
+    fresh_run_in(&std::env::temp_dir(), tag)
+}
+
+fn fresh_run_in(root: &Path, tag: &str) -> (std::path::PathBuf, String) {
+    let dir = root.join(format!("genesis-cli-test-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let run_dir = dir.join("run1");
     let run = run_dir.to_str().unwrap().to_string();
@@ -239,15 +243,40 @@ fn write_scope_with_missing_pin(run: &str) {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     config["transport"]["host"] = serde_json::json!("127.0.0.1");
     let pin = Path::new(run).join("missing-known-hosts");
-    config["transport"]["known_hosts_path"] =
-        serde_json::json!(pin.to_str().unwrap().replace('\\', "/"));
+    config["transport"]["known_hosts_path"] = serde_json::json!(
+        pin.to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    );
     config["connect_allowlist"] = serde_json::json!(["http://127.0.0.1:8080"]);
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
 }
 
+fn fresh_run_with_missing_pin(tag: &str) -> (std::path::PathBuf, String) {
+    use genesis::scope::{Scope, ScopeError};
+
+    for root in [std::env::temp_dir(), env!("CARGO_TARGET_TMPDIR").into()] {
+        let (dir, run) = fresh_run_in(&root, tag);
+        write_scope_with_missing_pin(&run);
+        match Scope::load(&Path::new(&run).join("scope.json")) {
+            Ok(_) => return (dir, run),
+            Err(ScopeError::InvalidTargetTransport(reason))
+                if reason == "ssh known_hosts_path is invalid" =>
+            {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            Err(error) => panic!("unexpected scope error in missing pin fixture: {error}"),
+        }
+    }
+    panic!("no fixture directory with a valid absolute SSH pin path");
+}
+
 fn assert_pin_refusal(run: &str, output: &std::process::Output) {
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("known_hosts_path"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("ssh known_hosts_path must be an existing nonempty file")
+    );
     let audit = std::fs::read_to_string(Path::new(run).join("audit.jsonl")).unwrap();
     assert!(
         audit
@@ -262,8 +291,7 @@ fn ssh_exec_preflight_refusal_is_audited_in_both_dry_run_settings() {
         ("exec-pin-live", &[][..]),
         ("exec-pin-preview", &["--dry-run"][..]),
     ] {
-        let (dir, run) = fresh_run(tag);
-        write_scope_with_missing_pin(&run);
+        let (dir, run) = fresh_run_with_missing_pin(tag);
         let output = Command::new(bin())
             .args(["exec", &run])
             .args(flags)
@@ -279,8 +307,7 @@ fn ssh_exec_preflight_refusal_is_audited_in_both_dry_run_settings() {
 
 #[test]
 fn ssh_connect_refuses_missing_pin_after_dry_run_boundary() {
-    let (dir, run) = fresh_run("connect-pin");
-    write_scope_with_missing_pin(&run);
+    let (dir, run) = fresh_run_with_missing_pin("connect-pin");
     let url = "http://127.0.0.1:8080/";
     let output = Command::new(bin())
         .args(["connect", &run, "--dry-run", url])
