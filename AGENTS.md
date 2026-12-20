@@ -79,7 +79,16 @@ When revising the template, update its version and compare the full text
 with the Genesis Knowledge copy. Report any outstanding mismatch.
 State each requirement once. Cite verified scripts by invocation. Keep
 revision history, future work and reviewer discussion outside the IDE brief.
-Completed briefs are historical examples. This section governs placement.
+Keep one active brief per slice, in Work or the agreed handoff location.
+Track a per-slice brief in the repository only when a durable handoff needs
+it and the change is authorized. After completion, record the final PR,
+verified outcome and remaining work in HANDOFF; use ADRs for lasting
+architecture decisions when needed. Keep the original approval and evidence
+in the existing chat, PR or Git history. Retire completed tracked briefs
+from the active tree in an authorized documentation closeout when practical.
+Do not expand a product slice merely to remove a brief, or add a cleanup
+gate. Historical briefs are evidence only, never active instructions. This
+section governs placement.
 
 Core principle: organize code around cohesive responsibilities, information
 hiding, and independent reasons to change. File size is an advisory review
