@@ -73,6 +73,14 @@ Hardening (stricter validators, automated Judge harnesses, live target windows) 
 
 ## 9. Module growth and responsibility checks
 
+Use [Genesis Slice Brief](docs/briefs/slice-brief-template.md) for new briefs.
+The repository template governs the format. Knowledge copies are mirrors.
+When revising the template, update its version and compare the full text
+with the Genesis Knowledge copy. Report any outstanding mismatch.
+State each requirement once. Cite verified scripts by invocation. Keep
+revision history, future work and reviewer discussion outside the IDE brief.
+Completed briefs are historical examples. This section governs placement.
+
 Core principle: organize code around cohesive responsibilities, information
 hiding, and independent reasons to change. File size is an advisory review
 signal only: never a CI limit, never a mandatory extraction threshold, and
