@@ -6,12 +6,13 @@ history**, and update it in the same docs PR/commit as the state change it recor
 
 Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
-## 1. Current state (2026-12-19)
+## 1. Current state (2026-12-21)
 
-- **main HEAD at F1a closeout**: `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3` (squash of PR #64).
-- **Last merged slice**: F1a direct SSH host-key pinning and scope schema versioning (PR #64).
-- **ADR status**: ADR-000 through ADR-023 are ACCEPTED.
-- **Next**: F1b brief for the window deadline clamp. No implementation GO is recorded here.
+- **main HEAD at Q0 start**: `f8104154c85037835620cf472576143c23fac2eb` (squash of PR #68).
+- **Last merged slice**: Consolidated local proof gate (PR #68).
+- **ADR status**: ADR-000 through ADR-023 are ACCEPTED. Q0 dependency remediation
+  ([ADR-025](adr/ADR-025-dependency-remediation.md)) is PROPOSED / NOT MERGED.
+- **Next**: Q0 dependency remediation. F1b follows Q0 and requires separate owner GO.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -39,9 +40,9 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
    2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.
 - **Gate script (consolidated 2026-12-21)**: [scripts/refgate.ps1](../scripts/refgate.ps1)
-  is the portable local proof entrypoint for a clean committed candidate based on
-  `881937a3a072c35f2adba830608dbf329dc8067a`. It binds BASE, candidate SHA and tree;
-  checks ancestry and initial/final cleanliness; and runs tool verification,
+  is the portable local proof entrypoint for a clean committed candidate. The active
+  slice brief supplies the approved full BASE SHA. The gate binds BASE, candidate
+  SHA and tree, checks ancestry and initial/final cleanliness, and runs tool verification,
   formatting, Clippy, doctests, exported-tree and Git-range secret scans, four-container
   lab health, the all-targets lab test, release build, and final identity/status checks.
   Slice-specific path allowlists and counts remain in the brief/IDE acceptance check.
@@ -51,14 +52,15 @@ Run from the candidate worktree root after confirming `origin/main` still equals
 approved BASE:
 
 ```powershell
-powershell -NoProfile -File scripts/refgate.ps1
+$base = '<approved-full-base-sha>'
+powershell -NoProfile -File scripts/refgate.ps1 -BaseSha $base
 ```
 
 From a different current directory, pass the clean worktree and full BASE explicitly:
 
 ```powershell
 $worktree = '<clean-candidate-worktree-path>'
-$base = '881937a3a072c35f2adba830608dbf329dc8067a'
+$base = '<approved-full-base-sha>'
 powershell -NoProfile -File (Join-Path $worktree 'scripts/refgate.ps1') -RepoRoot $worktree -BaseSha $base
 ```
 
@@ -76,7 +78,7 @@ sanitized log as slice evidence. `OVERALL fail=0` and `MARKER_REFGATE_DONE` appe
 after every gate and final cleanup pass. A failed gate or cleanup exits nonzero without
 the success marker.
 
-## 2. Next slice queue (order; updated 2026-12-19)
+## 2. Next slice queue (order; updated 2026-12-21)
 
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
 2. **URL leaf refactor**: DONE, merged in PR #60.
@@ -113,16 +115,19 @@ the success marker.
 6. **F1a - direct SSH host-key pinning and scope schema versioning**: DONE,
    merged in PR #64 as `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3`. See
    [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md).
-7. **F1b - window deadline clamp**: NEXT. Cover both `exec` and
+7. **Q0 dependency remediation**: PROPOSED / NOT MERGED. BASE
+   `f8104154c85037835620cf472576143c23fac2eb`. See
+   [ADR-025](adr/ADR-025-dependency-remediation.md).
+8. **F1b - window deadline clamp**: after Q0. Cover both `exec` and
    `connect_bounded` so no running action crosses `window.end_unix`. The strict
    host-grammar addendum requires a separate brief addendum and a separate
    commit.
-8. **F1c - typed audit and typed timeout/backoff decisions**: after F1b. The
+9. **F1c - typed audit and typed timeout/backoff decisions**: after F1b. The
    slice brief must name the exact typed payloads and consumers before GO.
    Hash-chain remains in E3; a historical loader remains a separate slice.
-9. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
-10. **F3 - Egress Metering & Repeatability Baseline**: after F2.
-11. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
+10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
+11. **F3 - Egress Metering & Repeatability Baseline**: after F2.
+12. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
     F1, F2, and F3 are complete. Owner amendment 2026-12-19: this supersedes
     the earlier "F1 before E1" and "E1 follows F1" queue clauses.
 
