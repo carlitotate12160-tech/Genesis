@@ -38,31 +38,37 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
    2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.
-- **Gate script**: [scripts/refgate.ps1](../scripts/refgate.ps1) (vendored 2026-12-17;
-  byte-identical to the previously gitignored workstation-local
-  `target/gate/refgate.ps1`, SHA-256
-  `58F4F3BF9CDC00F50615D93C159A46575823125FDEC3C5FEBA29FA513015E9E9`). Run from the
-  repo root using the Windows evidence setup below. It gates code health
-  (formatting, Clippy, tests, doctests, the required lab, and the release build).
-  The slice brief governs re-scoring and API-diff checks.
+- **Gate script (consolidated 2026-12-21)**: [scripts/refgate.ps1](../scripts/refgate.ps1)
+  is the portable local proof entrypoint for a clean committed candidate based on
+  `881937a3a072c35f2adba830608dbf329dc8067a`. It binds BASE, candidate SHA and tree;
+  checks ancestry and initial/final cleanliness; and runs tool verification,
+  formatting, Clippy, doctests, exported-tree and Git-range secret scans, four-container
+  lab health, the all-targets lab test, release build, and final identity/status checks.
+  Slice-specific path allowlists and counts remain in the brief/IDE acceptance check.
+  CI remains the independent merge verifier.
 
-From a clean committed checkout at `D:\genesis`, set the F1a evidence inputs before
-refgate or an all-targets run with `GENESIS_LAB_REQUIRED=1`. These inputs are
-inherited by the lab tests and bind the run to the checked-out commit and tree.
+Run from the candidate worktree root after confirming `origin/main` still equals the
+approved BASE:
 
 ```powershell
-$status = git status --porcelain=v1 --untracked-files=all
-if ($LASTEXITCODE -ne 0 -or $status) { throw 'Expected a clean committed checkout' }
-$candidateSha = git rev-parse --verify HEAD
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read the candidate commit' }
-$candidateTree = git rev-parse --verify 'HEAD^{tree}'
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read the candidate tree' }
-$env:GENESIS_F1A_EXPECT = 'HEAD'
-$env:GENESIS_F1A_EXPECT_SHA = $candidateSha
-$env:GENESIS_F1A_TREE_ID = $candidateTree
-Remove-Item Env:GENESIS_F1A_CASE -ErrorAction SilentlyContinue
 powershell -NoProfile -File scripts/refgate.ps1
 ```
+
+From a different current directory, pass the clean worktree and full BASE explicitly:
+
+```powershell
+$worktree = '<clean-candidate-worktree-path>'
+$base = '881937a3a072c35f2adba830608dbf329dc8067a'
+powershell -NoProfile -File (Join-Path $worktree 'scripts/refgate.ps1') -RepoRoot $worktree -BaseSha $base
+```
+
+Each invocation writes a UTF-8 evidence log outside the repository and prints its path.
+The log binds BASE, candidate SHA/tree, tool versions, every gate result, export file
+counts, expected and observed commit-scan counts, and all four health results. Archives
+and exports are removed after the run; scan output uses gitleaks redaction. Retain the
+sanitized log as slice evidence. `OVERALL fail=0` and `MARKER_REFGATE_DONE` appear only
+after every gate and final cleanup pass. A failed gate or cleanup exits nonzero without
+the success marker.
 
 ## 2. Next slice queue (order; updated 2026-12-19)
 
