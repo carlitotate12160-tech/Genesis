@@ -16,7 +16,7 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a`, ADR-025) is retained as history
   (see section 5).
 - **Active product authorization**: None. No product slice is authorized or in
-  progress. The F1b documentation closeout (this PR, `docs/HANDOFF.md` only) is
+  progress. The F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) is
   documentation history, not a product slice.
 - **F1b verification**: F1b BASE `2f38d6deef64189ac6473def75b8ee4974113af9`;
   candidate `db6f39beb01b0d2556654fe61fbaee96b52702cf`, candidate tree
@@ -41,7 +41,8 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   outcome in this repository; the owner merged on the recorded candidate PASS
   evidence above. Q0 history: its independent Work targeted rerun also remains
   unrecorded. This closeout PR's Work review (exact HEAD, full diff,
-  fresh-reader outcome) is pending before owner merge.
+  fresh-reader outcome) remains unrecorded; the owner authorized the
+  squash merge on green CI (2026-12-21).
 - **ADR status**: ADR-000 through ADR-023 and
   [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
   [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) remains
@@ -283,7 +284,7 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
     squash `d4d8227ad8917c6a1b97473a78f516a741b557e2` (candidate
     `db6f39beb01b0d2556654fe61fbaee96b52702cf`, tree
     `fa8253837848d210e7b29e4b4cd5924848bbb46c`).
-12. 2026-12-21: F1b documentation closeout (this PR, `docs/HANDOFF.md` only) -
+12. 2026-12-21: F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) -
     F1b recorded DONE, active product authorization set to None, Next set to
     F1c pending owner GO, strict host grammar recorded as a separate
     unscheduled brief, and the standing handoff closeout rule added to
