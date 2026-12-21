@@ -387,9 +387,9 @@ fn local_ssh_pid(parent: u32) -> Option<u32> {
     #[cfg(not(windows))]
     rows.lines().find_map(|line| {
         let mut row = line.split_whitespace();
-        let ppid = row.next()?.parse::<u32>().ok()?;
-        let pid = row.next()?.parse::<u32>().ok()?;
-        (ppid == parent && row.next()? == "ssh").then_some(pid)
+        let parent_id = row.next()?.parse::<u32>().ok()?;
+        let child_id = row.next()?.parse::<u32>().ok()?;
+        (parent_id == parent && row.next()? == "ssh").then_some(child_id)
     })
 }
 
