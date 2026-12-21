@@ -29,6 +29,21 @@ pub struct Window {
     pub end_unix: u64,
 }
 
+/// The inclusive last second ends at the next whole second. Subtract in
+/// Duration space so even dates outside `SystemTime`'s range are safe.
+pub(crate) fn remaining_window(window: Option<Window>, now: SystemTime) -> Option<Duration> {
+    window.map(|w| {
+        let cutoff = Duration::from_secs(w.end_unix).saturating_add(Duration::from_secs(1));
+        cutoff.saturating_sub(now.duration_since(UNIX_EPOCH).unwrap_or_default())
+    })
+}
+
+/// Timeout payload only. Enforcement always uses the full precision budget.
+pub(crate) fn timeout_secs_ceil(duration: Duration) -> u64 {
+    let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    ms.div_ceil(1000)
+}
+
 /// Current unix time (seconds) for window checks.
 #[must_use]
 pub fn now_unix() -> u64 {
@@ -1538,6 +1553,53 @@ mod tests {
         let raw = r#"{"kind":"direct"}"#;
         let t: TransportConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(t, TransportConfig::Direct);
+    }
+
+    #[test]
+    fn scope_window_deadline_math_preserves_inclusive_bounds() {
+        let mut scope = Scope::default_lab();
+        let cutoff = UNIX_EPOCH + Duration::from_secs(21);
+        assert_eq!(remaining_window(scope.window, cutoff), None);
+        scope.window = Some(Window {
+            start_unix: 10,
+            end_unix: 20,
+        });
+        assert!(scope.check_window(9).is_err());
+        scope.check_window(10).unwrap();
+        scope.check_window(20).unwrap();
+        assert!(scope.check_window(21).is_err());
+        for delta in [
+            Duration::from_nanos(100),
+            Duration::from_micros(999),
+            Duration::from_secs(1),
+        ] {
+            assert_eq!(remaining_window(scope.window, cutoff - delta), Some(delta));
+            assert_eq!(
+                remaining_window(scope.window, cutoff + delta),
+                Some(Duration::ZERO)
+            );
+        }
+        assert_eq!(remaining_window(scope.window, cutoff), Some(Duration::ZERO));
+        let json = serde_json::to_value(&scope).unwrap();
+        assert_eq!(
+            json["window"],
+            serde_json::json!({"start_unix":10, "end_unix":20})
+        );
+        assert_eq!(
+            serde_json::from_value::<Scope>(json).unwrap().window,
+            scope.window
+        );
+        for (us, secs) in [
+            (0, 0),
+            (1, 0),
+            (999, 0),
+            (1000, 1),
+            (1_000_000, 1),
+            (1_000_999, 1),
+            (1_001_000, 2),
+        ] {
+            assert_eq!(timeout_secs_ceil(Duration::from_micros(us)), secs);
+        }
     }
 
     #[test]

@@ -449,7 +449,23 @@ pub fn connect_bounded_paced(
     dry_run: bool,
     pacing: ConnectPacing<'_>,
 ) -> Result<ConnectOutcome, ConnectError> {
-    connect_bounded_paced_with(scope, raw_url, dry_run, pacing, &transport::http_get)
+    connect_bounded_paced_with(
+        scope,
+        raw_url,
+        dry_run,
+        pacing,
+        ConnectHooks {
+            fetcher: &transport::http_get,
+            now: &crate::scope::now_unix,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ConnectHooks<'a> {
+    fetcher:
+        &'a dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
+    now: &'a dyn Fn() -> u64,
 }
 
 fn connect_bounded_paced_with(
@@ -457,7 +473,7 @@ fn connect_bounded_paced_with(
     raw_url: &str,
     dry_run: bool,
     mut pacing: ConnectPacing<'_>,
-    fetcher: &dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
+    hooks: ConnectHooks<'_>,
 ) -> Result<ConnectOutcome, ConnectError> {
     // F9: reject malformed allowlists or pacing config even for library callers.
     scope
@@ -465,7 +481,7 @@ fn connect_bounded_paced_with(
         .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
     // Defense in depth (ADR-011): check owner window before any URL/origin work.
     scope
-        .check_window(crate::scope::now_unix())
+        .check_window((hooks.now)())
         .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
     let first = parse_http_url(raw_url).map_err(|e| sanitize_http_error(e, None))?;
     let first_class = check_origin(scope, &first.origin)?;
@@ -502,10 +518,10 @@ fn connect_bounded_paced_with(
         // F5: re-check owner authorization window immediately before EVERY
         // wire dispatch (hop 0 and every redirect hop), regardless of pacer/delay.
         scope
-            .check_window(crate::scope::now_unix())
+            .check_window((hooks.now)())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
         let (wire, parsed, redirect_location) =
-            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), fetcher)?;
+            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), hooks.fetcher)?;
         if !is_redirect(parsed.0) {
             break (
                 parsed.0,
@@ -543,7 +559,7 @@ fn connect_bounded_paced_with(
         let next = validate_redirect_hop(scope, &current, first_class, &location)?;
         // P2-1: re-check owner window before debiting pacing budget for the redirect hop.
         scope
-            .check_window(crate::scope::now_unix())
+            .check_window((hooks.now)())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
         apply_pacing_step(
             scope,
@@ -1193,24 +1209,10 @@ mod tests {
 
     #[test]
     fn f5_window_expiry_mid_redirect_chain_blocks_next_hop_dispatch() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use crate::scope::Window;
-
-        // Hop 1 target listener: must NEVER receive a connection after window expires.
-        let hop1_hits = Arc::new(AtomicUsize::new(0));
-        let hop1_hits_bg = Arc::clone(&hop1_hits);
         let hop1_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hop1_port = hop1_listener.local_addr().unwrap().port();
         hop1_listener.set_nonblocking(true).unwrap();
-        let _bg1 = thread::spawn(move || {
-            for _ in 0..30 {
-                if hop1_listener.accept().is_ok() {
-                    hop1_hits_bg.fetch_add(1, Ordering::SeqCst);
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        });
 
         // Hop 0 listener: waits 2.2s (guaranteed past end_unix = now + 1)
         // before replying 302 to hop1 and shutting down write cleanly (FIN).
@@ -1250,13 +1252,85 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, ConnectError::WindowRefused(_)),
-            "expected WindowRefused before hop 1 dispatch, got {err:?}"
+            matches!(err, ConnectError::ResponseTimeout(_)),
+            "expected ResponseTimeout during hop 0, got {err:?}"
         );
         assert_eq!(
-            hop1_hits.load(Ordering::SeqCst),
-            0,
-            "hop 1 must never be dispatched after window expired"
+            hop1_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn f5_window_expiry_after_redirect_before_next_hop_returns_window_refused() {
+        use std::cell::Cell;
+        use std::net::TcpListener;
+
+        struct Audit<'a> {
+            clock: &'a Cell<u64>,
+            end: u64,
+            hops: Vec<ConnectOutcome>,
+        }
+        impl ConnectAuditSink for Audit<'_> {
+            fn on_pacing(&mut self, _: &PacingRecord) -> Result<(), AuditError> {
+                panic!("no pacing configured")
+            }
+            fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
+                self.hops.push(hop.clone());
+                self.clock.set(self.end + 1);
+                Ok(())
+            }
+        }
+        let next = TcpListener::bind("127.0.0.1:0").unwrap();
+        next.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", next.local_addr().unwrap());
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut scope = direct_scope(first.local_addr().unwrap().port());
+        scope.connect_allowlist.push(origin.clone());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = first.accept().unwrap();
+            let mut buf = [0; 4096];
+            assert!(stream.read(&mut buf).unwrap() > 0);
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: {origin}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let now = crate::scope::now_unix();
+        let clock = Cell::new(now);
+        let end = now + 60;
+        scope.window = Some(crate::scope::Window {
+            start_unix: now,
+            end_unix: end,
+        });
+        let mut audit = Audit {
+            clock: &clock,
+            end,
+            hops: Vec::new(),
+        };
+        let url = format!("{}/start", scope.connect_allowlist[0]);
+        let err = connect_bounded_paced_with(
+            &scope,
+            &url,
+            false,
+            ConnectPacing {
+                pacer: None,
+                proposed_delay_ms: None,
+                origin_class: None,
+                window_end_unix: Some(end),
+                audit: &mut audit,
+            },
+            ConnectHooks {
+                fetcher: &transport::http_get,
+                now: &|| clock.get(),
+            },
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, ConnectError::WindowRefused(_)), "{err:?}");
+        assert_eq!(audit.hops.len(), 1);
+        assert_eq!(audit.hops[0].status, 302);
+        assert_eq!(audit.hops[0].url, url);
+        assert_eq!(
+            next.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -1535,7 +1609,7 @@ mod tests {
                     s,
                     u,
                     req,
-                    &|_h, p| Ok(vec![SocketAddr::new(ip, p)]),
+                    Arc::new(move |_h, p| Ok(vec![SocketAddr::new(ip, p)])),
                     &|_addr, _rem| {
                         dial_calls_bg.fetch_add(1, Ordering::SeqCst);
                         Err(std::io::Error::other("must not dial"))
@@ -1554,7 +1628,10 @@ mod tests {
                     window_end_unix: live_scope.window.map(|w| w.end_unix),
                     audit: &mut noop,
                 },
-                &fetcher,
+                ConnectHooks {
+                    fetcher: &fetcher,
+                    now: &crate::scope::now_unix,
+                },
             )
             .unwrap_err();
             assert_eq!(dial_calls.load(Ordering::SeqCst), 0);
@@ -1592,15 +1669,18 @@ mod tests {
                 s,
                 u,
                 req,
-                &|_h, p| {
-                    let n = lookups_bg.fetch_add(1, Ordering::SeqCst);
-                    let ip: IpAddr = if n == 0 {
-                        "93.184.216.34".parse().unwrap()
-                    } else {
-                        "10.0.0.1".parse().unwrap()
-                    };
-                    Ok(vec![SocketAddr::new(ip, p)])
-                },
+                Arc::new({
+                    let lookups_bg = Arc::clone(&lookups_bg);
+                    move |_h, p| {
+                        let n = lookups_bg.fetch_add(1, Ordering::SeqCst);
+                        let ip: IpAddr = if n == 0 {
+                            "93.184.216.34".parse().unwrap()
+                        } else {
+                            "10.0.0.1".parse().unwrap()
+                        };
+                        Ok(vec![SocketAddr::new(ip, p)])
+                    }
+                }),
                 &|addr, rem| {
                     dialed_bg.lock().unwrap().push(addr);
                     TcpStream::connect_timeout(
@@ -1622,7 +1702,10 @@ mod tests {
                 window_end_unix: live_scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
             },
-            &fetcher,
+            ConnectHooks {
+                fetcher: &fetcher,
+                now: &crate::scope::now_unix,
+            },
         )
         .unwrap();
         assert_eq!(out.status, 200);
@@ -1660,14 +1743,14 @@ mod tests {
                 s,
                 u,
                 req,
-                &|h, p| {
+                Arc::new(|h, p| {
                     let ip: IpAddr = if h == "hop0.example.invalid" {
                         "93.184.216.34".parse().unwrap()
                     } else {
                         "10.0.0.9".parse().unwrap()
                     };
                     Ok(vec![SocketAddr::new(ip, p)])
-                },
+                }),
                 &|addr, rem| {
                     dialed_bg.lock().unwrap().push(addr);
                     TcpStream::connect_timeout(
@@ -1689,7 +1772,10 @@ mod tests {
                 window_end_unix: scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
             },
-            &fetcher,
+            ConnectHooks {
+                fetcher: &fetcher,
+                now: &crate::scope::now_unix,
+            },
         )
         .unwrap_err();
         assert!(matches!(
@@ -1733,14 +1819,14 @@ mod tests {
                 s,
                 u,
                 req,
-                &|h, p| {
+                Arc::new(|h, p| {
                     let ip: IpAddr = if h == "hop0.example.invalid" {
                         "93.184.216.34".parse().unwrap()
                     } else {
                         "93.184.216.35".parse().unwrap()
                     };
                     Ok(vec![SocketAddr::new(ip, p)])
-                },
+                }),
                 &|addr, rem| {
                     dialed_bg.lock().unwrap().push(addr);
                     TcpStream::connect_timeout(
@@ -1762,7 +1848,10 @@ mod tests {
                 window_end_unix: scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
             },
-            &fetcher,
+            ConnectHooks {
+                fetcher: &fetcher,
+                now: &crate::scope::now_unix,
+            },
         )
         .unwrap();
         assert_eq!(out.status, 200);

@@ -182,6 +182,7 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
         scope.transport.clone(),
         scope.max_timeout_secs,
         scope.max_output_bytes,
+        scope.window,
     );
     let outcome = match executor.run(program, &cmd_args, effective_dry_run) {
         Ok(o) => o,
@@ -379,6 +380,7 @@ fn run_loop_guarded(
         scope.transport.clone(),
         scope.max_timeout_secs,
         scope.max_output_bytes,
+        scope.window,
     );
     let registry = Registry::lab();
     let connector = ScopeConnector { scope };
