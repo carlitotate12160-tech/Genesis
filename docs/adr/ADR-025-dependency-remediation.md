@@ -1,6 +1,6 @@
 # ADR-025: Q0 dependency remediation
 
-Status: PROPOSED
+Status: ACCEPTED
 
 Date: 2026-12-21
 
