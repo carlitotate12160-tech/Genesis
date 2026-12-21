@@ -160,6 +160,34 @@ function Protect-LabPrivateKeyAcl {
     }
 }
 
+function Get-DeletionOnlyExemptCount {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$Range
+    )
+    $list = Invoke-Native -FilePath 'git' -Arguments @('-C', $RepoRoot, 'rev-list', $Range)
+    if ($list.Code -ne 0) { throw 'git rev-list range enumeration failed' }
+    $exempt = 0
+    foreach ($sha in @($list.Output | Where-Object { $_ -match '^[0-9a-fA-F]{40}$' })) {
+        $commit = $sha.Trim()
+        $parents = Invoke-Native -FilePath 'git' -Arguments @('-C', $RepoRoot, 'rev-list', '--parents', '-n', '1', $commit)
+        if ($parents.Code -ne 0 -or $parents.Output.Count -eq 0) { throw 'git parent enumeration failed' }
+        $tokens = @($parents.Output[0].Trim() -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($tokens.Count -ne 2) { continue }
+        $diff = Invoke-Native -FilePath 'git' -Arguments @('-C', $RepoRoot, 'diff', '--name-status', $tokens[1], $tokens[0])
+        if ($diff.Code -ne 0) { throw 'git deletion-only classification failed' }
+        $entries = @($diff.Output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($entries.Count -eq 0) { continue }
+        $allDeleted = $true
+        foreach ($entry in $entries) {
+            $status = ($entry -split "`t")[0].Trim()
+            if ($status -cne 'D') { $allDeleted = $false; break }
+        }
+        if ($allDeleted) { $exempt++ }
+    }
+    return $exempt
+}
+
 function Remove-TemporaryArtifacts {
     if ($archivePath -and (Test-Path -LiteralPath $archivePath)) {
         Remove-Item -LiteralPath $archivePath -Force -ErrorAction Stop
@@ -360,6 +388,21 @@ try {
     if ($countCode -ne 0) { throw 'GATE_FAIL: could not calculate the independent commit count' }
     Write-Evidence "GITLEAKS_GIT_EXPECT=$expectedCommits"
 
+    $exemptCommits = 0
+    $expectedScanned = $expectedCommits
+    if ($expectedCommits -gt 0) {
+        try {
+            $exemptCommits = Get-DeletionOnlyExemptCount -RepoRoot $resolvedRoot -Range $range
+            $expectedScanned = $expectedCommits - $exemptCommits
+        }
+        catch {
+            Write-GateResult -Name 'gitleaks-git' -Code 1
+            throw 'GATE_FAIL: could not classify deletion-only commits'
+        }
+    }
+    Write-Evidence "GITLEAKS_GIT_DELETION_ONLY_EXEMPT=$exemptCommits"
+    Write-Evidence "GITLEAKS_GIT_EXPECT_SCANNED=$expectedScanned"
+
     if ($expectedCommits -gt 0) {
         $gitScan = Invoke-Native -FilePath 'gitleaks' -Arguments @('git', '-v', "--log-opts=$range", '--redact', '--exit-code', '1', $resolvedRoot)
         Show-NativeOutput -Result $gitScan -Tail 60
@@ -376,7 +419,7 @@ try {
         }
         $observedCounts = @()
         foreach ($match in $countMatches) { $observedCounts += [int]$match.Groups[1].Value }
-        if ($gitCode -eq 0 -and @($observedCounts | Where-Object { $_ -ne $expectedCommits }).Count -gt 0) {
+        if ($gitCode -eq 0 -and @($observedCounts | Where-Object { $_ -ne $expectedScanned }).Count -gt 0) {
             $gitCode = 1
             Write-Evidence 'GITLEAKS_GIT_COUNT_MISMATCH'
         }
@@ -386,6 +429,7 @@ try {
     }
     else {
         Write-Evidence 'GITLEAKS_GIT_RANGE=empty; git mode not invoked'
+        Write-Evidence 'GITLEAKS_GIT_OBSERVED=none'
         Write-GateResult -Name 'gitleaks-git' -Code 0
     }
 

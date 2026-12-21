@@ -64,7 +64,13 @@ powershell -NoProfile -File (Join-Path $worktree 'scripts/refgate.ps1') -RepoRoo
 
 Each invocation writes a UTF-8 evidence log outside the repository and prints its path.
 The log binds BASE, candidate SHA/tree, tool versions, every gate result, export file
-counts, expected and observed commit-scan counts, and all four health results. Archives
+counts, and all four health results. For the Git-range scan it records the full
+`git rev-list --count` (`GITLEAKS_GIT_EXPECT`), the count of proven deletion-only
+non-merge commits exempted from the scanned expectation
+(`GITLEAKS_GIT_DELETION_ONLY_EXEMPT`), the expected scanned count
+(`GITLEAKS_GIT_EXPECT_SCANNED` = EXPECT - EXEMPT), and the observed scanned commits
+(`GITLEAKS_GIT_OBSERVED`), which must equal EXPECT_SCANNED; binary, merge/no-patch,
+allowlist, mode-only, unexplained, or missing-evidence mismatches fail. Archives
 and exports are removed after the run; scan output uses gitleaks redaction. Retain the
 sanitized log as slice evidence. `OVERALL fail=0` and `MARKER_REFGATE_DONE` appear only
 after every gate and final cleanup pass. A failed gate or cleanup exits nonzero without
