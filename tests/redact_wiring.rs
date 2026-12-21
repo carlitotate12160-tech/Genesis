@@ -672,3 +672,162 @@ fn cli_connect_enforces_per_origin_budget_after_target_redacted_pacing_line() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_connect_typed_redacted_timeout_recovers_canonical_origin() {
+    use genesis::audit::{TimeoutAudit, TimeoutPhase};
+    use genesis::pacing::OriginClass;
+
+    let listener_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_ok = listener_ok.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener_ok.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = conn.flush();
+        }
+    });
+
+    let dir_ok = std::env::temp_dir().join(format!(
+        "genesis-f1c-redacted-timeout-ok-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_ok);
+    std::fs::create_dir_all(&dir_ok).unwrap();
+    let scope_ok = format!(
+        r#"{{"mode":"lab","targets":["localhost"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://localhost:{port_ok}"],"pacing":{{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":1,"max_delay_ms":10,"seed":1}},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}}"#
+    );
+    std::fs::write(dir_ok.join("scope.json"), scope_ok).unwrap();
+    let mut log_ok =
+        AuditLog::open_with_terms(&dir_ok.join("audit.jsonl"), &["localhost".to_string()]).unwrap();
+    log_ok
+        .append_timeout(&TimeoutAudit {
+            origin: format!("http://localhost:{port_ok}"),
+            origin_class: OriginClass::Connect,
+            phase: TimeoutPhase::Response,
+            timeout_secs: 1,
+            backoff_level: 1,
+        })
+        .unwrap();
+    drop(log_ok);
+
+    let out_ok = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "connect",
+            dir_ok.to_str().unwrap(),
+            &format!("http://localhost:{port_ok}/ok"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let events_ok = read_audit_all(&dir_ok.join("audit.jsonl")).unwrap();
+    let t_ev = events_ok.iter().find(|e| e.timeout.is_some()).unwrap();
+    assert_eq!(
+        t_ev.timeout.as_ref().unwrap().origin,
+        format!("http://[REDACTED:target]:{port_ok}")
+    );
+    let p_ev = events_ok.iter().find(|e| e.pacing.is_some()).unwrap();
+    assert_eq!(p_ev.pacing.as_ref().unwrap().backoff_level, 1);
+    assert_eq!(
+        p_ev.pacing.as_ref().unwrap().origin,
+        format!("http://[REDACTED:target]:{port_ok}")
+    );
+    let _ = std::fs::remove_dir_all(&dir_ok);
+}
+
+#[test]
+fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_base() {
+    use genesis::audit::{TimeoutAudit, TimeoutPhase};
+    use genesis::pacing::{OriginClass, PacingRecord};
+
+    let listener_ambig = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_ambig = listener_ambig.local_addr().unwrap().port();
+    listener_ambig.set_nonblocking(true).unwrap();
+
+    let dir_ambig = std::env::temp_dir().join(format!(
+        "genesis-f1c-redacted-timeout-ambig-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_ambig);
+    std::fs::create_dir_all(&dir_ambig).unwrap();
+    let scope_ambig = format!(
+        r#"{{"mode":"lab","targets":["localhost","127.0.0.1"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://localhost:{port_ambig}","http://127.0.0.1:{port_ambig}"],"pacing":{{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":1,"max_delay_ms":10,"seed":1}},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}}"#
+    );
+    std::fs::write(dir_ambig.join("scope.json"), &scope_ambig).unwrap();
+
+    let mut log_p = AuditLog::open_with_terms(
+        &dir_ambig.join("audit.jsonl"),
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )
+    .unwrap();
+    log_p
+        .append_pacing(&PacingRecord {
+            origin: format!("http://localhost:{port_ambig}"),
+            origin_class: OriginClass::Connect,
+            actual_delay_ms: 1,
+            enforced_delay_ms: 1,
+            proposed_delay_ms: None,
+            circadian_mult: 1.0,
+            burst_pos: 1,
+            backoff_level: 0,
+            budget_used: 1,
+            budget_max: 5,
+            origin_used: 1,
+            origin_max: 5,
+            dry_run: false,
+        })
+        .unwrap();
+    let out_pacing_ok = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "connect",
+            dir_ambig.to_str().unwrap(),
+            "--dry-run",
+            &format!("http://127.0.0.1:{port_ambig}/check"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_pacing_ok.status.success(),
+        "ambiguous typed pacing must keep BASE attribution, stderr={}",
+        String::from_utf8_lossy(&out_pacing_ok.stderr)
+    );
+
+    log_p
+        .append_timeout(&TimeoutAudit {
+            origin: format!("http://localhost:{port_ambig}"),
+            origin_class: OriginClass::Connect,
+            phase: TimeoutPhase::Response,
+            timeout_secs: 1,
+            backoff_level: 1,
+        })
+        .unwrap();
+    drop(log_p);
+
+    let out_ambig = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "connect",
+            dir_ambig.to_str().unwrap(),
+            &format!("http://127.0.0.1:{port_ambig}/check"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_ambig.status.success());
+    let stderr = String::from_utf8_lossy(&out_ambig.stderr);
+    assert!(
+        stderr.contains("invalid audit record"),
+        "expected InvalidAudit error, got: {stderr}"
+    );
+    assert_eq!(
+        listener_ambig.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "must fail closed before any network connection"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_ambig);
+}

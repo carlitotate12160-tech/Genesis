@@ -407,3 +407,170 @@ fn cli_per_origin_backoff_isolates_origins_and_negative_controls_refuse() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn spawn_timeout_then_ok_server(ok_count: usize) -> (u16, std::sync::mpsc::Sender<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for idx in 0..=ok_count {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                if idx == 0 {
+                    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+                } else {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = conn.flush();
+                }
+            }
+        }
+    });
+    (port, done_tx)
+}
+
+fn write_timeout_scope(dir: &Path, origin_a: &str, extra_origins: &[&str]) {
+    let mut osint = vec![origin_a.to_string()];
+    osint.extend(extra_origins.iter().map(|s| (*s).to_string()));
+    let scope = json!({
+        "mode": "lab",
+        "targets": ["genesis-osint-sim"],
+        "transport": {"kind": "direct"},
+        "scenario": "trap6",
+        "command_policy": "non_destructive",
+        "max_timeout_secs": 5,
+        "connect_timeout_ms": 500,
+        "response_timeout_ms": { origin_a: 150 },
+        "max_steps": 10,
+        "max_output_bytes": 4096,
+        "dry_run": false,
+        "connect_allowlist": [],
+        "osint_allowlist": osint,
+        "pacing": {
+            "max_requests": 6,
+            "max_requests_per_origin": 4,
+            "min_delay_ms": 1,
+            "max_delay_ms": 50,
+            "backoff_factor": 2.0,
+            "seed": 9
+        }
+    });
+    std::fs::write(
+        dir.join("scope.json"),
+        serde_json::to_string_pretty(&scope).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_multiprocess_typed_timeout_reconstructs_backoff_and_isolates_origin_b() {
+    let (port_a, done_tx) = spawn_timeout_then_ok_server(2);
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener_b.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = conn.flush();
+        }
+    });
+
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+    let dir = fresh_dir("f1c-multiprocess-timeout");
+    write_timeout_scope(&dir, &origin_a, &[&origin_b]);
+
+    assert!(
+        !run_connect(&dir, &format!("{origin_a}/stall"), false)
+            .status
+            .success()
+    );
+    let _ = done_tx.send(());
+    assert!(
+        run_connect(&dir, &format!("{origin_b}/ok"), false)
+            .status
+            .success()
+    );
+    assert!(
+        run_connect(&dir, &format!("{origin_a}/ok1"), false)
+            .status
+            .success()
+    );
+    assert!(
+        run_connect(&dir, &format!("{origin_a}/ok2"), false)
+            .status
+            .success()
+    );
+
+    let raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(
+        !raw.contains("599"),
+        "synthetic 599 leaked into audit: {raw}"
+    );
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    let timeouts: Vec<_> = events.iter().filter_map(|e| e.timeout.as_ref()).collect();
+    assert_eq!(timeouts.len(), 1);
+    assert_eq!(timeouts[0].origin, origin_a);
+    assert_eq!(
+        timeouts[0].origin_class,
+        genesis::pacing::OriginClass::Osint
+    );
+    assert_eq!(timeouts[0].phase, genesis::audit::TimeoutPhase::Response);
+    assert_eq!(timeouts[0].timeout_secs, 1);
+    assert_eq!(timeouts[0].backoff_level, 1);
+
+    let levels_for = |orig: &str| -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|e| e.pacing.as_ref())
+            .filter(|p| p.origin == orig && !p.dry_run)
+            .map(|p| p.backoff_level)
+            .collect()
+    };
+    assert_eq!(levels_for(&origin_a), vec![0, 1, 0]);
+    assert_eq!(levels_for(&origin_b), vec![0]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_multiprocess_dry_run_emits_no_timeout_and_preserves_next_live_backoff() {
+    let (port, done_tx) = spawn_timeout_then_ok_server(1);
+    let origin = format!("http://127.0.0.1:{port}");
+    let dir = fresh_dir("f1c-multiprocess-dry-run");
+    write_timeout_scope(&dir, &origin, &[]);
+
+    // Establish backoff_level=1 via a real timeout, then run --dry-run, then a live request.
+    assert!(
+        !run_connect(&dir, &format!("{origin}/stall"), false)
+            .status
+            .success()
+    );
+    let _ = done_tx.send(());
+    assert!(
+        run_connect(&dir, &format!("{origin}/dry"), true)
+            .status
+            .success()
+    );
+    assert!(
+        run_connect(&dir, &format!("{origin}/live"), false)
+            .status
+            .success()
+    );
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    // Exactly 1 typed timeout from the initial live stall; dry-run emitted 0 timeout events.
+    assert_eq!(events.iter().filter(|e| e.timeout.is_some()).count(), 1);
+    let pacing: Vec<_> = events.iter().filter_map(|e| e.pacing.as_ref()).collect();
+    assert_eq!(pacing.len(), 3);
+    assert!(!pacing[0].dry_run && pacing[0].backoff_level == 0);
+    assert!(pacing[1].dry_run && pacing[1].backoff_level == 1);
+    assert!(!pacing[2].dry_run && pacing[2].backoff_level == 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

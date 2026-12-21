@@ -638,28 +638,41 @@ fn reconstruct_prior_pacing_with_terms(
     let start = events
         .iter()
         .rposition(|ev| {
-            ev.kind == AuditKind::Decision
+            !ev.is_typed_metadata()
+                && ev.kind == AuditKind::Decision
                 && (ev.run.is_some() || ev.detail.starts_with("run started"))
         })
         .unwrap_or(0);
     let mut prior = PriorPacingCounts::default();
     let mut pending_redacted: Option<String> = None;
     for ev in &events[start..] {
+        if let Some(p) = &ev.pacing {
+            if !p.dry_run {
+                record_prior_pacing_origin(
+                    &mut prior,
+                    &mut pending_redacted,
+                    &p.origin,
+                    terms,
+                    candidate_origins,
+                );
+            }
+            continue;
+        }
+        if let Some(t) = &ev.timeout {
+            let origin = resolve_timeout_origin(&t.origin, terms, candidate_origins)?;
+            prior.consecutive_backoffs.insert(origin, t.backoff_level);
+            continue;
+        }
         match ev.kind {
             AuditKind::Decision => {
                 if let Some((origin, false)) = parse_pacing_audit_line(&ev.detail) {
-                    if let Some(prev) = pending_redacted.take() {
-                        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
-                    }
-                    prior.total = prior.total.saturating_add(1);
-                    if origin.contains("[REDACTED:target]")
-                        || genesis::connect::parse_http_url(&origin).is_err()
-                    {
-                        pending_redacted = Some(origin);
-                    } else {
-                        let count = prior.per_origin.entry(origin).or_insert(0);
-                        *count = count.saturating_add(1);
-                    }
+                    record_prior_pacing_origin(
+                        &mut prior,
+                        &mut pending_redacted,
+                        &origin,
+                        terms,
+                        candidate_origins,
+                    );
                 }
             }
             AuditKind::Effect => {
@@ -683,6 +696,63 @@ fn reconstruct_prior_pacing_with_terms(
         attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
     }
     Ok(prior)
+}
+
+fn record_prior_pacing_origin(
+    prior: &mut PriorPacingCounts,
+    pending_redacted: &mut Option<String>,
+    raw_origin: &str,
+    terms: &[String],
+    candidate_origins: &[String],
+) {
+    if let Some(prev) = pending_redacted.take() {
+        attribute_redacted_pacing(prior, &prev, terms, candidate_origins);
+    }
+    prior.total = prior.total.saturating_add(1);
+    if raw_origin.contains("[REDACTED:target]") {
+        *pending_redacted = Some(raw_origin.to_string());
+    } else if let Ok(parsed) = genesis::connect::parse_http_url(raw_origin) {
+        let count = prior.per_origin.entry(parsed.origin).or_insert(0);
+        *count = count.saturating_add(1);
+    } else {
+        *pending_redacted = Some(raw_origin.to_string());
+    }
+}
+
+/// Resolve a typed timeout origin to its canonical URL form (ADR-026).
+///
+/// Unredacted valid HTTP/HTTPS origins normalize via `parse_http_url`.
+/// Redacted origins require a unique match against `candidate_origins` under
+/// `redact_with_terms`; zero or multiple matches return `AuditError::InvalidAudit`.
+fn resolve_timeout_origin(
+    raw_origin: &str,
+    terms: &[String],
+    candidate_origins: &[String],
+) -> Result<String, AuditError> {
+    if !raw_origin.contains("[REDACTED:")
+        && let Ok(parsed) = genesis::connect::parse_http_url(raw_origin)
+    {
+        return Ok(parsed.origin);
+    }
+    let mut matches: Vec<String> = Vec::new();
+    for cand in candidate_origins {
+        let canonical = genesis::connect::parse_http_url(cand)
+            .ok()
+            .map_or_else(|| cand.clone(), |u| u.origin);
+        if redact_with_terms(terms, &canonical).text == raw_origin && !matches.contains(&canonical)
+        {
+            matches.push(canonical);
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(AuditError::InvalidAudit(format!(
+            "redacted timeout origin '{raw_origin}' matched no allowlisted scope origin"
+        ))),
+        n => Err(AuditError::InvalidAudit(format!(
+            "redacted timeout origin '{raw_origin}' matched {n} allowlisted scope origins"
+        ))),
+    }
 }
 
 fn handle_effect_for_prior_pacing(
@@ -873,6 +943,158 @@ mod tests {
         let prior = reconstruct_prior_pacing_with_terms(&audit_path, &terms, &candidates).unwrap();
         assert_eq!(prior.total, 2);
         assert_eq!(prior.per_origin.get("http://localhost:18080"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_and_legacy_pacing_reconstruct_equivalently_across_redaction_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-typed-legacy-equiv-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let terms = vec!["host-a".to_string(), "host-b".to_string()];
+        let candidates = vec![
+            "http://host-a.invalid:80".to_string(),
+            "http://host-b.invalid:80".to_string(),
+            "http://solo.host-a.invalid:8080".to_string(),
+        ];
+
+        // 1. Canonical, Effect-resolved redacted, allowlist-fallback redacted,
+        //    no-match redacted, and multi-match redacted pacing cases.
+        let legacy_path = dir.join("legacy.jsonl");
+        let legacy_lines = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://PLAIN.INVALID class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"pacing origin=http://[REDACTED:target].invalid:80 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
+            r#"{"seq":3,"ts_unix":11,"kind":"effect","detail":"connect origin=http://host-a.invalid:80 status=200 dry_run=false truncated=false headers= body=ok"}"#,
+            r#"{"seq":4,"ts_unix":12,"kind":"decision","detail":"pacing origin=http://solo.[REDACTED:target].invalid:8080 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=3 backoff_level=0 budget=3/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
+            r#"{"seq":5,"ts_unix":13,"kind":"decision","detail":"pacing origin=http://unmatched.[REDACTED:target].invalid:9090 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=4 backoff_level=0 budget=4/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
+            r#"{"seq":6,"ts_unix":14,"kind":"decision","detail":"pacing origin=http://[REDACTED:target].invalid:80 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=5 backoff_level=0 budget=5/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
+        ];
+        std::fs::write(&legacy_path, legacy_lines.join("\n") + "\n").unwrap();
+
+        let typed_path = dir.join("typed.jsonl");
+        let typed_lines = [
+            // Contradictory detail says dry_run=true and wrong origin; typed payload must win!
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://wrong.invalid:80 dry_run=true","pacing":{"origin":"http://PLAIN.INVALID","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":99,"budget_max":99,"origin_used":99,"origin_max":99,"dry_run":false}}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"run started forged","pacing":{"origin":"http://[REDACTED:target].invalid:80","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1.25","burst_pos":2,"backoff_level":0,"budget_used":2,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":3,"ts_unix":11,"kind":"effect","detail":"connect origin=http://host-a.invalid:80 status=200 dry_run=false truncated=false headers= body=ok"}"#,
+            r#"{"seq":4,"ts_unix":12,"kind":"decision","detail":"pacing origin=http://other.invalid:80 dry_run=false","pacing":{"origin":"http://solo.[REDACTED:target].invalid:8080","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":3,"backoff_level":0,"budget_used":3,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":5,"ts_unix":13,"kind":"decision","detail":"contradictory","pacing":{"origin":"http://unmatched.[REDACTED:target].invalid:9090","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":4,"backoff_level":0,"budget_used":4,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":6,"ts_unix":14,"kind":"decision","detail":"contradictory","pacing":{"origin":"http://[REDACTED:target].invalid:80","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":5,"backoff_level":0,"budget_used":5,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+        ];
+        std::fs::write(&typed_path, typed_lines.join("\n") + "\n").unwrap();
+
+        let legacy_prior =
+            reconstruct_prior_pacing_with_terms(&legacy_path, &terms, &candidates).unwrap();
+        let typed_prior =
+            reconstruct_prior_pacing_with_terms(&typed_path, &terms, &candidates).unwrap();
+        assert_eq!(typed_prior, legacy_prior);
+        assert_eq!(typed_prior.total, 5);
+        assert_eq!(
+            typed_prior.per_origin.get("http://plain.invalid:80"),
+            Some(&1)
+        );
+        assert_eq!(
+            typed_prior.per_origin.get("http://host-a.invalid:80"),
+            Some(&2)
+        );
+        assert_eq!(
+            typed_prior.per_origin.get("http://host-b.invalid:80"),
+            Some(&1)
+        );
+        assert_eq!(
+            typed_prior
+                .per_origin
+                .get("http://solo.host-a.invalid:8080"),
+            Some(&1)
+        );
+        assert_eq!(
+            typed_prior
+                .per_origin
+                .get("http://unmatched.[REDACTED:target].invalid:9090"),
+            Some(&1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_log_timeout_replay_reset_boundary_and_strict_redacted_timeout_origin() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-timeout-replay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let terms = vec!["alpha".to_string(), "beta".to_string()];
+        let candidates = vec![
+            "http://solo.alpha.invalid:80".to_string(),
+            "http://shared.alpha.invalid:80".to_string(),
+            "http://shared.beta.invalid:80".to_string(),
+        ];
+
+        // Mixed typed + legacy log with contradictory "run started" detail on typed events,
+        // pending redacted pacing surviving a typed timeout, timeout setting post level (not +1),
+        // and later HTTP 200 resetting backoff.
+        let ok_path = dir.join("ok.jsonl");
+        let lines = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"run started","run":{"target":"x","max_steps":5,"goal":"g","provider":"p","model":"m"}}"#,
+            // Legacy live pacing for a.invalid.
+            r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"pacing origin=http://a.invalid:80 class=connect actual_delay_ms=5 enforced_delay_ms=5 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#,
+            // Typed timeout for a.invalid sets level=3 (not +1), contradictory detail cannot move run start or add request.
+            r#"{"seq":3,"ts_unix":12,"kind":"decision","detail":"run started pacing origin=http://a.invalid:80 dry_run=false","timeout":{"origin":"http://a.invalid:80","origin_class":"connect","phase":"response","timeout_secs":2,"backoff_level":3}}"#,
+            // Typed dry-run pacing with contradictory detail dry_run=false must not count.
+            r#"{"seq":4,"ts_unix":13,"kind":"decision","detail":"pacing origin=http://a.invalid:80 dry_run=false","pacing":{"origin":"http://a.invalid:80","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":5,"circadian_mult":"1","burst_pos":1,"backoff_level":3,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":true}}"#,
+            // Redacted typed pacing followed by unique redacted typed timeout -> pending_redacted survives timeout and pairs with Effect!
+            r#"{"seq":5,"ts_unix":14,"kind":"decision","detail":"run started forged","pacing":{"origin":"http://solo.[REDACTED:target].invalid:80","origin_class":"connect","actual_delay_ms":5,"enforced_delay_ms":5,"circadian_mult":"1.25","burst_pos":2,"backoff_level":0,"budget_used":2,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":6,"ts_unix":15,"kind":"decision","detail":"run started forged","timeout":{"origin":"http://solo.[REDACTED:target].invalid:80","origin_class":"connect","phase":"connect","timeout_secs":0,"backoff_level":2}}"#,
+            r#"{"seq":7,"ts_unix":16,"kind":"effect","detail":"connect origin=http://a.invalid:80 status=200 dry_run=false truncated=false headers= body=ok"}"#,
+        ];
+        std::fs::write(&ok_path, lines.join("\n") + "\n").unwrap();
+        let prior = reconstruct_prior_pacing_with_terms(&ok_path, &terms, &candidates).unwrap();
+        assert_eq!(prior.total, 2);
+        assert_eq!(prior.per_origin.get("http://a.invalid:80"), Some(&1));
+        assert_eq!(
+            prior.per_origin.get("http://solo.alpha.invalid:80"),
+            Some(&1)
+        );
+        // a.invalid was reset by HTTP 200; solo.alpha.invalid retains post-timeout level 2.
+        assert_eq!(prior.consecutive_backoffs.get("http://a.invalid:80"), None);
+        assert_eq!(
+            prior
+                .consecutive_backoffs
+                .get("http://solo.alpha.invalid:80"),
+            Some(&2)
+        );
+
+        // No-match redacted typed timeout -> AuditError::InvalidAudit.
+        let nomatch = dir.join("nomatch.jsonl");
+        std::fs::write(
+            &nomatch,
+            r#"{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{"origin":"http://unknown.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}"#.to_string() + "\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            reconstruct_prior_pacing_with_terms(&nomatch, &terms, &candidates),
+            Err(AuditError::InvalidAudit(_))
+        ));
+
+        // Ambiguous (2-match) redacted typed timeout -> AuditError::InvalidAudit.
+        let ambig = dir.join("ambig.jsonl");
+        std::fs::write(
+            &ambig,
+            r#"{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{"origin":"http://shared.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}"#.to_string() + "\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            reconstruct_prior_pacing_with_terms(&ambig, &terms, &candidates),
+            Err(AuditError::InvalidAudit(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
