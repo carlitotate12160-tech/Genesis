@@ -162,16 +162,7 @@ impl Executor {
                     .to_string(),
             ));
         }
-        let operation_cwd = if let TransportConfig::Ssh {
-            key_path,
-            known_hosts_path,
-            ..
-        } = &self.transport
-        {
-            preflight_direct_ssh(&self.transport, key_path, known_hosts_path)?
-        } else {
-            None
-        };
+        let operation_cwd = self.preflight(deadline, Instant::now)?;
         if dry_run {
             return Ok(ExecOutcome {
                 command: display,
@@ -190,6 +181,27 @@ impl Executor {
             .stderr(Stdio::piped());
 
         self.run_child(&mut cmd, display, deadline)
+    }
+
+    fn preflight(
+        &self,
+        deadline: Option<ExecDeadline>,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Option<PathBuf>, ExecError> {
+        let TransportConfig::Ssh {
+            key_path,
+            known_hosts_path,
+            ..
+        } = &self.transport
+        else {
+            return Ok(None);
+        };
+        let setup = preflight_direct_ssh(&self.transport, key_path, known_hosts_path);
+        // Check before propagating either outcome of the filesystem lookup.
+        if deadline.is_some_and(|d| now() >= d.cutoff) {
+            return Err(ExecError::Timeout(0));
+        }
+        setup
     }
 
     fn deadline_at(
@@ -722,6 +734,55 @@ mod tests {
         cmd
     }
 
+    fn check_preflight_cutoff(deadline: ExecDeadline) {
+        let dir = ssh_pin_test_directory("window-setup");
+        let pin = dir.join("pin");
+        let path = pin
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let window = Some(Window {
+            start_unix: 1,
+            end_unix: 10,
+        });
+        let exec = Executor::from_transport(
+            direct_ssh_fixture("keys/operator-key", &path),
+            3,
+            4096,
+            window,
+        );
+        let before = deadline
+            .cutoff
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        let original = |err| {
+            matches!(err, ExecError::UnsupportedTransport(reason)
+            if reason == "ssh known_hosts_path must be an existing nonempty file")
+        };
+        assert!(original(
+            exec.preflight(Some(deadline), || before).unwrap_err()
+        ));
+        assert!(original(exec.run("id", &[], true).unwrap_err()));
+        assert!(original(
+            exec.preflight(None, || panic!("windowless clock"))
+                .unwrap_err()
+        ));
+        for valid in [false, true] {
+            if valid {
+                std::fs::write(&pin, b"fixture").unwrap();
+                exec.preflight(Some(deadline), || before).unwrap();
+            }
+            for at in [deadline.cutoff, deadline.cutoff + Duration::from_millis(1)] {
+                let result = exec
+                    .preflight(Some(deadline), || at)
+                    .map(|_| panic!("expired setup reached command construction"));
+                assert!(matches!(result, Err(ExecError::Timeout(0))));
+            }
+        }
+        std::fs::remove_file(pin).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn exec_window_budget_recomputed_per_run_and_late_result_rejected() {
         const PROBE: &str = "GENESIS_F1B_EXEC_PROBE";
@@ -747,6 +808,7 @@ mod tests {
         assert_eq!(early.budget, Duration::from_secs(3));
         let short = Duration::from_micros(350_123);
         let late = exec.deadline_at(start, end - short).unwrap().unwrap();
+        check_preflight_cutoff(late);
         assert_eq!(late.cutoff, start + short);
         let before = late.cutoff.checked_sub(Duration::from_nanos(1)).unwrap();
         assert_eq!(late.accept(Ok("output"), before).unwrap(), "output");

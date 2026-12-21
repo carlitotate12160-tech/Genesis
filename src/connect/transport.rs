@@ -203,6 +203,17 @@ fn resolve_bounded(
     budget.receive(&rx, &OnceLock::new())?.map_err(map_error)
 }
 
+fn prepare_tunnel(
+    scope: &Scope,
+    url: &HttpUrl,
+    budget: HopBudget,
+    now: impl FnOnce() -> Instant,
+) -> Result<std::process::Command, ConnectError> {
+    let setup = direct_tcpip_command(&scope.transport, &url.host, url.port);
+    budget.check(None, now())?;
+    setup.map_err(|e| ConnectError::TransportUnsupported(e.to_string()))
+}
+
 pub(super) fn http_get_with(
     scope: &Scope,
     url: &HttpUrl,
@@ -260,8 +271,7 @@ pub(super) fn http_get_with(
             peer_addr: Some(peer_addr),
         });
     }
-    let mut cmd = direct_tcpip_command(&scope.transport, &url.host, url.port)
-        .map_err(|e| ConnectError::TransportUnsupported(e.to_string()))?;
+    let mut cmd = prepare_tunnel(scope, url, budget, Instant::now)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1185,6 +1195,47 @@ Connection: close\r\n\r\nedge-web01 ok",
         }
     }
 
+    fn check_tunnel_setup_cutoff(url: &HttpUrl, budget: HopBudget) {
+        use crate::connect::{SYNTHETIC_TIMEOUT_STATUS, dispatch_and_parse_hop};
+        use crate::pacing::{Pacer, PacingConfig};
+
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::DockerExec {
+            container: "unused".into(),
+        };
+        let cutoff = budget.connect_deadline;
+        let before = cutoff.checked_sub(Duration::from_nanos(1)).unwrap();
+        let mut pacer = Pacer::new(&PacingConfig::default());
+        assert_eq!(SYNTHETIC_TIMEOUT_STATUS, 599);
+        for (at, window, level) in [
+            (before, true, 0),
+            (cutoff, false, 0),
+            (cutoff, true, 1),
+            (cutoff + Duration::from_millis(1), true, 2),
+        ] {
+            let mut current = budget;
+            if !window {
+                current.window_cutoff = None;
+            }
+            let result = dispatch_and_parse_hop(&scope, url, Some(&mut pacer), &|s, u, _| {
+                prepare_tunnel(s, u, current, || at)?;
+                panic!("failed setup reached spawn")
+            });
+            if level == 0 {
+                assert!(matches!(result, Err(ConnectError::TransportUnsupported(_))));
+            } else {
+                assert!(matches!(result, Err(ConnectError::ConnectTimeout(2))));
+            }
+            assert_eq!(pacer.backoff_level(&url.origin), level);
+        }
+        let lab = Scope::default_lab();
+        assert!(prepare_tunnel(&lab, url, budget, || before).is_ok());
+        assert!(matches!(
+            prepare_tunnel(&lab, url, budget, || cutoff),
+            Err(ConnectError::ConnectTimeout(2))
+        ));
+    }
+
     #[test]
     fn connect_window_clamp_reaches_dns_dial_and_exchange() {
         let mut scope = direct_scope(80);
@@ -1213,6 +1264,7 @@ Connection: close\r\n\r\nedge-web01 ok",
             response_timeout: Duration::from_secs(10),
             window_cutoff: Some(cutoff),
         };
+        check_tunnel_setup_cutoff(&url, budget);
         let at = cutoff.checked_sub(Duration::from_millis(200)).unwrap();
         for result in [Ok("late"), Err("late error")] {
             for flushed in [None, Some(at)] {
