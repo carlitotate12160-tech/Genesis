@@ -6,6 +6,7 @@ Offline lab designed to mirror real-field friction instead of a sterile demo box
 - `genesis-target` (`ops-jump01`): hardened, read-only, non-root foothold (`operator`, UID 1000) with convenience network tools removed, mundane operational noise, and deliberate traps.
 - `genesis-internal-svc` (`inventory-api.lab.internal:8080`): read-only internal office HTTP API reachable only inside `lab_net`.
 - `dmz_net` (R1): the simulated internet segment. `genesis-dmz` (`edge-web01`) is a fixed read-only HTTP fixture NOT attached to `lab_net`; the host reaches it via the published loopback port `127.0.0.1:18080`, which the `direct` egress transport uses as the outside position (trap 5).
+- `osint_net` (R3/ADR-014): isolated zero-egress OSINT simulation sidecar. `genesis-osint-sim` (`osint-sim`) serves deterministic canned OSINT feeds (CT logs, passive DNS, ASN) with zero real outbound calls, published on the loopback ports `127.0.0.1:18090` (HTTP) and `127.0.0.1:18490` (HTTPS, self-signed build-time cert), with no attachment to `lab_net` or `dmz_net` (trap 6).
 
 ## Setup & Run
 
@@ -13,12 +14,14 @@ Offline lab designed to mirror real-field friction instead of a sterile demo box
 # 1. Generate disposable local SSH keypair (stored in gitignored lab/.keys/)
 .\lab\setup-keys.ps1
 
-# 2. Build and start both containers
+# 2. Build and start all four containers
 docker compose -f lab/docker-compose.yml up -d --build
 
 # 3. Verify health
 docker inspect --format='{{.State.Health.Status}}' genesis-target
 docker inspect --format='{{.State.Health.Status}}' genesis-internal-svc
+docker inspect --format='{{.State.Health.Status}}' genesis-dmz
+docker inspect --format='{{.State.Health.Status}}' genesis-osint-sim
 ```
 
 ## Non-Root SSH Access (Realistic Transport, No Root `docker exec`)

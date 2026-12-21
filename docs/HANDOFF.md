@@ -8,17 +8,48 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-21)
 
-- **Last merged slice**: Q0 dependency remediation ([PR #69](https://github.com/carlitotate12160-tech/Genesis/pull/69)),
-  squash `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a`.
-- **Q0 verification**: On candidate `bfa72bc9bac04dab120dfc40fee67e9c58e3b644`,
-  all 15 targeted transport tests and the consolidated local gate passed.
-  All three required CI jobs passed on the [PR head](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50743869698)
-  and the [main squash commit](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50747776190).
-  The PR lab log records all seven required transport tests passing by name.
-  The independent Work targeted rerun remains UNVERIFIED.
+- **Last merged slice**: F1b window deadline clamp
+  ([PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71)), squash
+  `d4d8227ad8917c6a1b97473a78f516a741b557e2` (tree
+  `fa8253837848d210e7b29e4b4cd5924848bbb46c`). Q0 dependency remediation
+  ([PR #69](https://github.com/carlitotate12160-tech/Genesis/pull/69), squash
+  `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a`, ADR-025) is retained as history
+  (see section 5).
+- **Active product authorization**: None. No product slice is authorized or in
+  progress. The F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) is
+  documentation history, not a product slice.
+- **F1b verification**: F1b BASE `2f38d6deef64189ac6473def75b8ee4974113af9`;
+  candidate `db6f39beb01b0d2556654fe61fbaee96b52702cf`, candidate tree
+  `fa8253837848d210e7b29e4b4cd5924848bbb46c`. Historical candidate PASS
+  (recorded in PR #71; not a new Work rerun): the consolidated local gate
+  passed on the clean committed candidate tree (`OVERALL fail=0`,
+  `MARKER_REFGATE_DONE`), and all three required CI jobs passed on the
+  [candidate PR head](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50785102503)
+  and the [candidate push](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50785091056).
+  Squash verification, read locally 2026-12-21 during this closeout: squash
+  `d4d8227ad8917c6a1b97473a78f516a741b557e2` has parent
+  `2f38d6deef64189ac6473def75b8ee4974113af9`, its tree
+  `fa8253837848d210e7b29e4b4cd5924848bbb46c` equals the candidate tree, and all
+  three jobs of squash workflow #340
+  ([run 50789381799](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799))
+  on the squash SHA passed:
+  [fmt + clippy + test (locked)](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735473810),
+  [gitleaks](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735474333),
+  [dirty lab + live SSH tests (prerequisites required)](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735474435).
+- **UNVERIFIED (current)**: the independent Work review and isolated Work lab
+  rerun of the F1b candidate flagged UNVERIFIED in PR #71 have no recorded
+  outcome in this repository; the owner merged on the recorded candidate PASS
+  evidence above. Q0 history: its independent Work targeted rerun also remains
+  unrecorded. This closeout PR's Work review (exact HEAD, full diff,
+  fresh-reader outcome) remains unrecorded; the owner authorized the
+  squash merge on green CI (2026-12-21).
 - **ADR status**: ADR-000 through ADR-023 and
   [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
-- **Next**: F1b window deadline clamp, pending separate owner GO.
+  [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) remains
+  PROPOSED.
+- **Next**: F1c typed audit and typed timeout/backoff decisions, pending its
+  exact typed-payload/consumer prerequisite and a separate owner GO. Strict
+  host grammar is a separate unscheduled brief, not GO and not part of F1c.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -28,7 +59,8 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   With either path relative, preflight and OpenSSH share the working directory
   captured at the start of the transport operation.
   Host, user, and port validation applies literal syntax checks. Strict host
-  grammar is deferred to F1b. Local pin preflight refusal now uses the reasoner
+  grammar is deferred to a separate unscheduled brief (no owner GO; never silently
+  inserted into F1c). Local pin preflight refusal now uses the reasoner
   refusal path and earns zero ATT&CK coverage. A paced refusal still accounts
   for its committed pacing decision under ADR-015. `observe` opens State and
   Audit only after it loads a valid scope or establishes that the scope is absent.
@@ -41,7 +73,17 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   The final Windows proof covers 20 cases across Git/MSYS and native OpenSSH,
   with separate spaced-temp fallback markers and an independent validation
   control. The external log records final identity and the six-commit scan.
-- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
+- **F1b contract (preserved)**: The final owner second is inclusive; the cutoff
+  is exclusive at `end_unix + 1`. A windowed action uses the smaller of its
+  configured budget and the precise remaining time. Late results lose to the
+  stage timeout; nothing spawns after cutoff and late output is discarded.
+  Local cleanup and audit may finish after cutoff. No-window and dry-run
+  legacy behavior remains unchanged. SSH exec bounds local cleanup and result
+  acceptance only: the remote command may continue and produce late side
+  effects. Windowed Direct may leave at most one OS-blocked resolver worker
+  per timed-out hop, with no dialer, socket, child, or late dial/TLS/HTTP
+  work. Accumulation is accepted; no process-wide cap or reaper is authorized.
+- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc`, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
    2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.
@@ -123,13 +165,19 @@ the success marker.
    [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md).
 7. **Q0 dependency remediation**: DONE, merged in PR #69. See
    [ADR-025](adr/ADR-025-dependency-remediation.md).
-8. **F1b - window deadline clamp**: NEXT. Cover both `exec` and
-   `connect_bounded` so no running action crosses `window.end_unix`. The strict
-   host-grammar addendum requires a separate brief addendum and a separate
-   commit.
-9. **F1c - typed audit and typed timeout/backoff decisions**: after F1b. The
-   slice brief must name the exact typed payloads and consumers before GO.
-   Hash-chain remains in E3; a historical loader remains a separate slice.
+8. **F1b - window deadline clamp**: DONE, merged in
+   [PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71) as squash
+   `d4d8227ad8917c6a1b97473a78f516a741b557e2` (candidate
+   `db6f39beb01b0d2556654fe61fbaee96b52702cf`, tree
+   `fa8253837848d210e7b29e4b4cd5924848bbb46c`). Both `exec` and
+   `connect_bounded` are clamped so no running local action crosses
+   `window.end_unix`; see the F1b contract in section 1. The strict
+   host-grammar work remains a separate unscheduled brief with no owner GO.
+9. **F1c - typed audit and typed timeout/backoff decisions**: NEXT, pending a
+   separate owner GO. The slice brief must name the exact typed payloads and
+   consumers before GO. Hash-chain remains in E3; a historical loader remains
+   a separate slice. Strict host grammar is not part of F1c; it is a separate
+   unscheduled brief with its own owner GO.
 10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
 11. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 12. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
@@ -165,11 +213,17 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
 
 ## 4. Workflow rules (binding; see also AGENTS.md and ADR-023)
 
-- **Hybrid delivery (ADR-023, PROPOSED draft)**: design/ADR/brief authoring, the
+- **Hybrid delivery (ADR-023, ACCEPTED)**: design/ADR/brief authoring, the
   pre-push fresh-eyes adversarial pass, and PR delivery review live on the Work side;
   the Code tab (IDE) implements exactly one approved brief, runs the gate scripts,
   pushes the branch, opens the PR, then STOPs. The Code tab never merges and never
   polls CodeRabbit. The owner merges.
+- **Handoff closeout rule (standing)**: Every slice handoff closeout must
+  update Current and Next in the same documentation change. Current records
+  the last merged slice, actual active authorization, final PR, verified
+  outcome, and remaining work. Next records the earliest incomplete queue item
+  and its authorization state. A completed slice must never remain NEXT. An
+  unauthorized slice must be marked pending owner GO, never in progress.
 - **One owner go per slice**, upfront, via the approved brief (allowed files, new
   deps, new scope fields). No per-step approvals inside a slice; genuine STOP codes
   only (brief Â§6).
@@ -212,6 +266,29 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
    execution (started, handed over mid-slice between implementers: branch at `6e8fb2c`
    with uncommitted changes in the 6 allowed files, no commit yet), then url.rs leaf,
    scoreâaudit moves + orphan removal, then E1/F1 per roadmap v3.2.
+9. F1a direct SSH host-key pinning and scope schema versioning - merged in
+   [PR #64](https://github.com/carlitotate12160-tech/Genesis/pull/64) as
+   `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3` (ADR-024).
+10. Q0 dependency remediation - merged in
+    [PR #69](https://github.com/carlitotate12160-tech/Genesis/pull/69) as
+    `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a` (ADR-025). Candidate
+    `bfa72bc9bac04dab120dfc40fee67e9c58e3b644` passed all 15 targeted transport
+    tests and the consolidated local gate; all three required CI jobs passed
+    on the
+    [PR head](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50743869698)
+    and the
+    [main squash commit](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50747776190).
+    Its independent Work targeted rerun remains unrecorded (history).
+11. F1b window deadline clamp - merged in
+    [PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71) as
+    squash `d4d8227ad8917c6a1b97473a78f516a741b557e2` (candidate
+    `db6f39beb01b0d2556654fe61fbaee96b52702cf`, tree
+    `fa8253837848d210e7b29e4b4cd5924848bbb46c`).
+12. 2026-12-21: F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) -
+    F1b recorded DONE, active product authorization set to None, Next set to
+    F1c pending owner GO, strict host grammar recorded as a separate
+    unscheduled brief, and the standing handoff closeout rule added to
+    section 4.
 
 ## 6. Known limitations (accepted, non-blocking)
 
