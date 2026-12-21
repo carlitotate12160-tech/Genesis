@@ -1576,7 +1576,7 @@ fn main() {
         let scope_path = dir.join("scope.json");
         scope.save(&scope_path).unwrap();
         let loaded = Scope::load(&scope_path).unwrap();
-        let runner = Executor::from_transport(loaded.transport.clone(), 2, 4096);
+        let runner = Executor::from_transport(loaded.transport.clone(), 2, 4096, loaded.window);
         let connector = ScopeConnector { scope: &loaded };
         let llm = FakeLlm {
             replies: RefCell::new(vec![

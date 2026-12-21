@@ -93,6 +93,7 @@ fn ssh_lab_exec_runs_as_non_root_operator_when_lab_running() {
         scope.transport,
         scope.max_timeout_secs,
         scope.max_output_bytes,
+        scope.window,
     );
 
     let id_out = ex.run("id", &[], false).unwrap();
@@ -292,15 +293,7 @@ fn fixture_git(args: &[&str]) -> String {
     result.trim().to_owned()
 }
 
-#[test]
-fn invalid_direct_ssh_fields_refuse_before_spawn_or_connect() {
-    const CHILD: &str = "GENESIS_F1A_FIELD_PROBE";
-    if let Some(home) = std::env::var_os(CHILD) {
-        check_direct_ssh_field_matrix(Path::new(&home));
-        return;
-    }
-
-    let fixture = SshPinFixture::new(format!("genesis-ssh-fields-{}", std::process::id()));
+fn compile_ssh_sentinel(fixture: &SshPinFixture) {
     let source = fixture.home.join("sentinel.rs");
     let executable = fixture
         .home
@@ -325,6 +318,260 @@ fn main() {
         status.success(),
         "ENV_BLOCKER: sentinel compile failed: {stderr}"
     );
+}
+
+fn assert_single_refusal(dir: &Path, action: &str, reason: &str) {
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&audit).unwrap();
+    assert_eq!(record["kind"], "refusal");
+    let detail = record["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(action) && detail.contains(reason),
+        "{detail}"
+    );
+    let state = dir.join("state.jsonl");
+    assert!(!state.exists() || std::fs::read(state).unwrap().is_empty());
+}
+
+#[test]
+fn cli_connect_expired_window_dispatches_zero_and_audits_refusal() {
+    let fixture = SshPinFixture::new(format!("genesis-expired-connect-{}", std::process::id()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut scope = Scope::default_lab();
+    scope.transport = genesis::scope::TransportConfig::Direct;
+    scope.connect_allowlist = vec![origin.clone()];
+    scope.window = Some(genesis::scope::Window {
+        start_unix: 1,
+        end_unix: 2,
+    });
+    scope.save(&fixture.home.join("scope.json")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_genesis"));
+    command
+        .arg("connect")
+        .arg(&fixture.home)
+        .arg(format!("{origin}/"));
+    let (status, _, stderr) = bounded_output(command, 15, "expired connect hung");
+    assert!(
+        !status.success() && stderr.contains("outside owner authorization window"),
+        "{stderr}"
+    );
+    assert_single_refusal(
+        &fixture.home,
+        "refused connect_bounded",
+        "outside owner authorization window",
+    );
+    assert_eq!(count_loopback_connections(&listener), 0);
+}
+
+// Identify only the CLI's own SSH child. Checking by PID after exit also
+// catches a reparented process or an unreaped zombie on Linux.
+fn local_ssh_pid(parent: u32) -> Option<u32> {
+    #[cfg(windows)]
+    let output = Command::new("powershell.exe").args(["-NoProfile", "-Command",
+        &format!("$ErrorActionPreference='Stop'; (Get-CimInstance Win32_Process -Filter \"ParentProcessId={parent} AND Name='ssh.exe'\").ProcessId")])
+        .output().unwrap();
+    #[cfg(not(windows))]
+    let output = Command::new("ps")
+        .args(["-e", "-o", "ppid=,pid=,comm="])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ENV_BLOCKER: cannot inspect SSH child"
+    );
+    let rows = String::from_utf8(output.stdout).unwrap();
+    #[cfg(windows)]
+    return rows.trim().parse().ok();
+    #[cfg(not(windows))]
+    rows.lines().find_map(|line| {
+        let mut row = line.split_whitespace();
+        let ppid = row.next()?.parse::<u32>().ok()?;
+        let pid = row.next()?.parse::<u32>().ok()?;
+        (ppid == parent && row.next()? == "ssh").then_some(pid)
+    })
+}
+
+fn assert_ssh_reaped(pid: u32) {
+    #[cfg(windows)]
+    {
+        let out = Command::new("powershell.exe").args(["-NoProfile", "-Command",
+            &format!("$ErrorActionPreference='Stop'; (Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").ProcessId")])
+            .output().unwrap();
+        assert!(
+            out.status.success() && out.stdout.is_empty(),
+            "local SSH process remains"
+        );
+    }
+    #[cfg(not(windows))]
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).try_exists().unwrap(),
+        "local SSH process remains"
+    );
+}
+
+struct DelayedRead(String);
+
+impl DelayedRead {
+    fn new() -> Self {
+        let path = format!("/tmp/genesis-f1b-{}", std::process::id());
+        docker_stdout(&["exec", "-u", "operator", "genesis-target", "mkfifo", &path]);
+        let fifo = Self(path);
+        // Opening the writer cannot complete until the real SSH cat opens the
+        // reader. Only the fixture writes the marker, never the scoped action.
+        docker_stdout(&[
+            "exec",
+            "-d",
+            "-u",
+            "operator",
+            "genesis-target",
+            "timeout",
+            "25",
+            "sh",
+            "-c",
+            r#"exec 3>"$1" && touch "$1.started" && sleep 16 && echo delayed >&3"#,
+            "writer",
+            &fifo.0,
+        ]);
+        fifo
+    }
+}
+
+impl Drop for DelayedRead {
+    fn drop(&mut self) {
+        let removed = Command::new("docker")
+            .args([
+                "exec",
+                "-u",
+                "operator",
+                "genesis-target",
+                "rm",
+                "-f",
+                &self.0,
+                &format!("{}.started", self.0),
+            ])
+            .status();
+        if !std::thread::panicking() {
+            assert!(removed.unwrap().success(), "lab fixture cleanup failed");
+        }
+    }
+}
+
+#[test]
+fn cli_exec_window_deadline_boundaries_cleanup_and_late_result() {
+    use genesis::scope::Window;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let fixture = SshPinFixture::new(format!("genesis-window-exec-{}", std::process::id()));
+    let dir = &fixture.home;
+    let mut scope = Scope::default_lab();
+    scope.window = Some(Window {
+        start_unix: 1,
+        end_unix: 2,
+    });
+    scope.save(&dir.join("scope.json")).unwrap();
+    compile_ssh_sentinel(&fixture);
+    let mut expired = Command::new(env!("CARGO_BIN_EXE_genesis"));
+    expired
+        .arg("exec")
+        .arg(dir)
+        .arg("id")
+        .env("HOME", dir)
+        .env("PATH", dir);
+    let (status, _, stderr) = bounded_output(expired, 10, "expired exec hung");
+    let outside = "outside owner authorization window";
+    assert!(!status.success() && stderr.contains(outside), "{stderr}");
+    assert_single_refusal(dir, "refused command id", outside);
+    assert!(!dir.join("spawned").exists());
+
+    if !dirty_lab_ready() {
+        assert!(!lab_required(), "ENV_BLOCKER: real SSH lab required");
+        return;
+    }
+    let run = dir.join("active");
+    std::fs::create_dir(&run).unwrap();
+    let fifo = DelayedRead::new();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_genesis"));
+    cmd.arg("exec")
+        .arg(&run)
+        .arg("cat")
+        .arg(&fifo.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Leave most of a second for CLI startup without straddling a payload boundary.
+    let fraction = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_millis();
+    if fraction > 150 {
+        std::thread::sleep(Duration::from_millis(u64::from(1050 - fraction)));
+    }
+    let now = genesis::scope::now_unix();
+    let cutoff = UNIX_EPOCH + Duration::from_secs(now + 5);
+    scope.window = Some(Window {
+        start_unix: now,
+        end_unix: now + 4,
+    });
+    scope.max_timeout_secs = 20;
+    scope.save(&run.join("scope.json")).unwrap();
+    let left = cutoff.duration_since(SystemTime::now()).unwrap();
+    let expected = format!(
+        "execution timed out after {}s",
+        left.as_millis().div_ceil(1000)
+    );
+    let start = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let mut pid = None;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > left + Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("CLI exceeded cleanup allowance");
+        }
+        if pid.is_none() {
+            pid = local_ssh_pid(child.id());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let elapsed = start.elapsed();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&expected),
+        "{stderr}"
+    );
+    assert!(
+        (left.saturating_sub(Duration::from_millis(500))..=left + Duration::from_secs(10))
+            .contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert_ssh_reaped(pid.expect("did not observe the local SSH child"));
+    docker_stdout(&[
+        "exec",
+        "genesis-target",
+        "test",
+        "-f",
+        &format!("{}.started", fifo.0),
+    ]);
+    assert_eq!(out.stdout, b"");
+    assert_single_refusal(&run, "refused command cat", &expected);
+}
+
+#[test]
+fn invalid_direct_ssh_fields_refuse_before_spawn_or_connect() {
+    const CHILD: &str = "GENESIS_F1A_FIELD_PROBE";
+    if let Some(home) = std::env::var_os(CHILD) {
+        check_direct_ssh_field_matrix(Path::new(&home));
+        return;
+    }
+
+    let fixture = SshPinFixture::new(format!("genesis-ssh-fields-{}", std::process::id()));
+    compile_ssh_sentinel(&fixture);
 
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
@@ -382,7 +629,7 @@ fn check_direct_ssh_field_matrix(home: &Path) {
     );
     scope.validate().unwrap();
     assert!(
-        Executor::from_transport(scope.transport.clone(), 1, 4096)
+        Executor::from_transport(scope.transport.clone(), 1, 4096, scope.window)
             .run("id", &[], true)
             .unwrap()
             .dry_run
@@ -534,7 +781,7 @@ fn check_relative_ssh_preflight(home: &Path, scope: &Scope, listener: &std::net:
         };
         *key_path = key.into();
         *known_hosts_path = pin.into();
-        let executor = Executor::from_transport(transport.clone(), 3, 4096);
+        let executor = Executor::from_transport(transport.clone(), 3, 4096, None);
         assert!(executor.run("id", &[], true).unwrap().dry_run);
         assert!(!marker.exists());
         assert_eq!(executor.run("id", &[], false).unwrap().exit_code, 0);
@@ -557,7 +804,7 @@ fn check_relative_ssh_preflight(home: &Path, scope: &Scope, listener: &std::net:
             unreachable!()
         };
         *known_hosts_path = pin.into();
-        let executor = Executor::from_transport(transport.clone(), 3, 4096);
+        let executor = Executor::from_transport(transport.clone(), 3, 4096, None);
         for dry_run in [true, false] {
             assert!(
                 matches!(executor.run("id", &[], dry_run), Err(ExecError::UnsupportedTransport(reason))
@@ -613,7 +860,7 @@ fn check_direct_ssh_field_refusal(scope: &Scope, field: &str, home: &Path) {
         error.to_string()
     );
 
-    let executor = Executor::from_transport(scope.transport.clone(), 1, 4096);
+    let executor = Executor::from_transport(scope.transport.clone(), 1, 4096, scope.window);
     let reason = error.to_string();
     for dry_run in [true, false] {
         assert!(matches!(executor.run("id", &[], dry_run),
@@ -1163,7 +1410,7 @@ fn check_ssh_pin_case((tunnel, trust, case_cwd): (bool, FixturePin, FixtureCwd))
             .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: tunnel builder rejected the fixture"));
         check_tunnel(command, should_succeed);
     } else {
-        let result = Executor::from_transport(transport, 10, 4096)
+        let result = Executor::from_transport(transport, 10, 4096, None)
             .run("id", &["-u".into()], false)
             .unwrap_or_else(|_| panic!("FIXTURE_UNREACHABLE: executor failed before child result"));
         if should_succeed {

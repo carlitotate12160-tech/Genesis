@@ -11,13 +11,13 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 use crate::exec::direct_tcpip_command;
 use crate::http::{EofKind, HttpError, HttpUrl};
-use crate::scope::{Scope, ScopeMode, TransportConfig};
+use crate::scope::{Scope, ScopeMode, TransportConfig, remaining_window, timeout_secs_ceil};
 
 use super::ConnectError;
 use super::guard::validate_resolved_addrs;
@@ -77,7 +77,13 @@ pub(super) fn http_get(
     url: &HttpUrl,
     request: &str,
 ) -> Result<HttpWireResponse, ConnectError> {
-    http_get_with(scope, url, request, &default_resolve, &default_dial)
+    http_get_with(
+        scope,
+        url,
+        request,
+        Arc::new(default_resolve),
+        &default_dial,
+    )
 }
 
 fn default_resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
@@ -88,28 +94,129 @@ fn default_dial(addr: SocketAddr, remaining: Duration) -> std::io::Result<TcpStr
     TcpStream::connect_timeout(&addr, remaining)
 }
 
-fn timeout_secs_ceil(duration: Duration) -> u64 {
-    let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    ms.div_ceil(1000)
+type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct HopBudget {
+    connect_deadline: Instant,
+    connect_timeout: Duration,
+    response_timeout: Duration,
+    window_cutoff: Option<Instant>,
+}
+
+impl HopBudget {
+    fn new(scope: &Scope, url: &HttpUrl) -> Self {
+        let configured = scope.connect_timeout();
+        let response_timeout = scope.response_timeout(&url.origin);
+        let start = Instant::now();
+        // An arbitrarily distant window need never outlive both stage budgets.
+        let window = remaining_window(scope.window, SystemTime::now());
+        let window_cutoff = window.map(|left| {
+            start
+                .checked_add(left.min(configured.saturating_add(response_timeout)))
+                .unwrap_or(start)
+        });
+        let connect_timeout = window_cutoff.map_or(configured, |end| configured.min(end - start));
+        Self {
+            connect_deadline: start + connect_timeout,
+            connect_timeout,
+            response_timeout,
+            window_cutoff,
+        }
+    }
+
+    fn response_at(self, flushed: Instant) -> Duration {
+        self.window_cutoff.map_or(self.response_timeout, |end| {
+            self.response_timeout
+                .min(end.saturating_duration_since(flushed))
+        })
+    }
+
+    fn connect_error(self) -> ConnectError {
+        ConnectError::ConnectTimeout(timeout_secs_ceil(self.connect_timeout))
+    }
+
+    // DNS has no flush timestamp. An exchange switches stages once, at flush.
+    // Check after receipt even if a result was already queued when we woke up.
+    fn receive<T>(
+        self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        flushed: &OnceLock<Instant>,
+    ) -> Result<T, ConnectError> {
+        loop {
+            let deadline = flushed
+                .get()
+                .map_or(self.connect_deadline, |&at| at + self.response_at(at));
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            let received = rx.recv_timeout(wait);
+            let now = Instant::now();
+            self.check(flushed.get().copied(), now)?;
+            match received {
+                Ok(result) => return Ok(result),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ConnectError::Io(std::io::Error::other(
+                        "worker exited without a result",
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    // A flush first observed at the deadline cannot start a new response phase.
+    fn check(self, flushed: Option<Instant>, now: Instant) -> Result<(), ConnectError> {
+        if self.window_cutoff.is_some() {
+            if let Some(at) = flushed.filter(|at| *at < self.connect_deadline) {
+                let budget = self.response_at(at);
+                if now.saturating_duration_since(at) >= budget {
+                    return Err(ConnectError::ResponseTimeout(timeout_secs_ceil(budget)));
+                }
+            } else if now >= self.connect_deadline {
+                return Err(self.connect_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_bounded(
+    url: &HttpUrl,
+    resolver: Resolver,
+    budget: HopBudget,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    let map_error = |e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port));
+    if budget.window_cutoff.is_none() {
+        return resolver(&url.host, url.port).map_err(map_error);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = url.host.clone();
+    let port = url.port;
+    budget.check(None, Instant::now())?;
+    // A blocked OS lookup may outlive this hop. Only the caller can dial.
+    thread::spawn(move || {
+        if Instant::now() < budget.connect_deadline {
+            let _ = tx.send(resolver(&host, port));
+        }
+    });
+    budget.receive(&rx, &OnceLock::new())?.map_err(map_error)
 }
 
 pub(super) fn http_get_with(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
-    resolver: &dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+    resolver: Resolver,
     dialer: &dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
 ) -> Result<HttpWireResponse, ConnectError> {
     let mode = scope
         .mode_enum()
         .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
-    let connect_timeout = scope.connect_timeout();
-    let response_timeout = scope.response_timeout(&url.origin);
-    let connect_deadline = Instant::now() + connect_timeout;
-
+    let budget = HopBudget::new(scope, url);
+    budget.check(None, Instant::now())?;
     if matches!(scope.transport, TransportConfig::Direct) {
-        let addrs = resolver(&url.host, url.port)
-            .map_err(|e| ConnectError::DirectConnect(format!("{}:{}: {e}", url.host, url.port)))?;
+        let addrs = resolve_bounded(url, resolver, budget)?;
         if mode == ScopeMode::Live {
             validate_resolved_addrs(&url.origin, &addrs)?;
         } else if addrs.is_empty() {
@@ -123,8 +230,8 @@ pub(super) fn http_get_with(
             &addrs,
             DialBudget {
                 mode,
-                deadline: connect_deadline,
-                timeout: connect_timeout,
+                deadline: budget.connect_deadline,
+                timeout: budget.connect_timeout,
             },
             dialer,
         )?;
@@ -144,9 +251,7 @@ pub(super) fn http_get_with(
                 io: Box::new(stream),
                 child: None,
                 sock_guard: Some(guard),
-                connect_deadline,
-                connect_timeout,
-                response_timeout,
+                budget,
             },
         )?;
         return Ok(HttpWireResponse {
@@ -160,16 +265,24 @@ pub(super) fn http_get_with(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let pipe = PipeStream {
-        reader: child
-            .stdout
-            .take()
-            .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdout pipe missing")))?,
-        writer: child
-            .stdin
-            .take()
-            .ok_or_else(|| ConnectError::Io(std::io::Error::other("ssh stdin pipe missing")))?,
+    budget.check(None, Instant::now())?;
+    let mut child = cmd.spawn().map_err(|err| {
+        budget
+            .check(None, Instant::now())
+            .err()
+            .unwrap_or(ConnectError::Io(err))
+    })?;
+    let pipe = match (child.stdout.take(), child.stdin.take()) {
+        (Some(reader), Some(writer)) => PipeStream { reader, writer },
+        (reader, _) => {
+            let missing = if reader.is_none() { "stdout" } else { "stdin" };
+            let checked = budget.check(None, Instant::now());
+            reap_child(&mut Some((child, None)));
+            checked?;
+            return Err(ConnectError::Io(std::io::Error::other(format!(
+                "ssh {missing} pipe missing"
+            ))));
+        }
     };
     let stderr = child.stderr.take();
     let (raw, eof) = exchange(
@@ -180,9 +293,7 @@ pub(super) fn http_get_with(
             io: Box::new(pipe),
             child: Some((child, stderr)),
             sock_guard: None,
-            connect_deadline,
-            connect_timeout,
-            response_timeout,
+            budget,
         },
     )?;
     Ok(HttpWireResponse {
@@ -268,8 +379,7 @@ struct ExchangeJob {
     raw_url: String,
     request: String,
     cap: usize,
-    connect_timeout: Duration,
-    response_timeout: Duration,
+    budget: HopBudget,
     request_flushed: Arc<AtomicBool>,
     flushed_at: Arc<OnceLock<Instant>>,
 }
@@ -325,6 +435,7 @@ impl ExchangeJob {
     /// indicates our own bounded wire cap (`raw.len() >= self.cap`) stopped
     /// reading (ADR-016).
     fn run(self) -> Result<(Vec<u8>, EofKind), ConnectError> {
+        self.budget.check(None, Instant::now())?;
         let use_tls = self.tls.is_some();
         let host = self.host.clone();
         let mut stream = match self.tls {
@@ -339,17 +450,19 @@ impl ExchangeJob {
         // errors on the first write/read; classify them as Tls while the
         // handshake is still in flight.
         let mut handshaken = false;
-        if let Err(e) = stream
-            .write_all(self.request.as_bytes())
-            .and_then(|()| stream.flush())
-        {
+        self.budget.check(None, Instant::now())?;
+        if let Err(e) = stream.write_all(self.request.as_bytes()).and_then(|()| {
+            if self.budget.window_cutoff.is_some() && Instant::now() >= self.budget.connect_deadline
+            {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            stream.flush()
+        }) {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) {
-                return Err(ConnectError::ConnectTimeout(timeout_secs_ceil(
-                    self.connect_timeout,
-                )));
+                return Err(self.budget.connect_error());
             }
             return Err(if use_tls {
                 ConnectError::Tls(host, e.to_string())
@@ -360,11 +473,21 @@ impl ExchangeJob {
         // Request write+flush completed (for rustls StreamOwned this also implies
         // the TLS handshake finished). Switch the active socket handle's read
         // timeout to the per-origin response budget before starting the read loop.
-        if self.response_timeout.is_zero() {
+        let response_timeout = if self.budget.window_cutoff.is_some() {
+            let at = Instant::now();
+            self.budget.check(None, at)?;
+            let _ = self.flushed_at.set(at);
+            self.budget.response_at(at)
+        } else {
+            self.budget.response_timeout
+        };
+        if response_timeout.is_zero() {
             return Err(ConnectError::ResponseTimeout(0));
         }
-        stream.set_response_read_timeout(self.response_timeout);
-        let _ = self.flushed_at.set(Instant::now());
+        stream.set_response_read_timeout(response_timeout);
+        if self.budget.window_cutoff.is_none() {
+            let _ = self.flushed_at.set(Instant::now());
+        }
         self.request_flushed.store(true, Ordering::Release);
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -393,7 +516,7 @@ impl ExchangeJob {
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
                     return Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
-                        self.response_timeout,
+                        response_timeout,
                     )));
                 }
                 Err(e) => {
@@ -424,10 +547,7 @@ struct ExchangeInput {
     /// Cloned handle of the Direct TCP stream; shut down on deadline so the
     /// worker's pending I/O ends promptly (`CodeRabbit` F5).
     sock_guard: Option<TcpStream>,
-    /// Deadline for TCP connect + TLS handshake + request flush.
-    connect_deadline: Instant,
-    connect_timeout: Duration,
-    response_timeout: Duration,
+    budget: HopBudget,
 }
 
 /// Reap an ssh child on every exit path (`CodeRabbit` F4): processes that already
@@ -531,22 +651,24 @@ fn exchange(
     request: &str,
     input: ExchangeInput,
 ) -> Result<(Vec<u8>, EofKind), ConnectError> {
-    let connect_deadline = input.connect_deadline;
-    let connect_timeout = input.connect_timeout;
-    let response_timeout = input.response_timeout;
+    let budget = input.budget;
     let cap = scope.max_output_bytes.saturating_mul(2).max(8192) + 1024;
     let mut child = input.child;
     let mut sock_guard = input.sock_guard;
     let stderr_buf = spawn_stderr_reader(&mut child);
+    let mut cleanup = || {
+        reap_child(&mut child);
+        if let Some(g) = sock_guard.take() {
+            let _ = g.shutdown(std::net::Shutdown::Both);
+        }
+    };
     let tls = if url.scheme == "https" {
         match tls_config(scope, &url.host) {
             Ok(t) => Some(t),
             Err(e) => {
-                reap_child(&mut child);
-                if let Some(g) = sock_guard.take() {
-                    let _ = g.shutdown(std::net::Shutdown::Both);
-                }
-                return Err(e);
+                let error = budget.check(None, Instant::now()).err().unwrap_or(e);
+                cleanup();
+                return Err(error);
             }
         }
     } else {
@@ -561,61 +683,65 @@ fn exchange(
         raw_url: url.raw.clone(),
         request: request.to_string(),
         cap,
-        connect_timeout,
-        response_timeout,
+        budget,
         request_flushed: Arc::clone(&request_flushed),
         flushed_at: Arc::clone(&flushed_at),
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    if let Err(error) = budget.check(None, Instant::now()) {
+        cleanup();
+        return Err(error);
+    }
     thread::spawn(move || {
         let _ = tx.send(job.run());
     });
-    let result = loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(res) => {
-                if res.is_ok()
-                    && let Some(&flushed) = flushed_at.get()
-                    && Instant::now() >= flushed + response_timeout
-                {
-                    break Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
-                        response_timeout,
+    let result = if budget.window_cutoff.is_some() {
+        budget.receive(&rx, &flushed_at).flatten()
+    } else {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(res) => {
+                    if res.is_ok()
+                        && let Some(&flushed) = flushed_at.get()
+                        && Instant::now() >= flushed + budget.response_timeout
+                    {
+                        break Err(ConnectError::ResponseTimeout(timeout_secs_ceil(
+                            budget.response_timeout,
+                        )));
+                    }
+                    break res;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(ConnectError::Io(std::io::Error::other(
+                        "exchange worker exited without a result",
                     )));
                 }
-                break res;
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(ConnectError::Io(std::io::Error::other(
-                    "exchange worker exited without a result",
-                )));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if request_flushed.load(Ordering::Acquire) {
-            if let Some(&flushed) = flushed_at.get()
-                && Instant::now() >= flushed + response_timeout
-            {
-                reap_child(&mut child);
-                if let Some(g) = sock_guard.take() {
-                    let _ = g.shutdown(std::net::Shutdown::Both);
+            if request_flushed.load(Ordering::Acquire) {
+                if let Some(&flushed) = flushed_at.get()
+                    && Instant::now() >= flushed + budget.response_timeout
+                {
+                    cleanup();
+                    return Err(with_stderr_diag(
+                        ConnectError::ResponseTimeout(timeout_secs_ceil(budget.response_timeout)),
+                        stderr_buf.as_ref(),
+                    ));
                 }
+            } else if Instant::now() >= budget.connect_deadline {
+                cleanup();
                 return Err(with_stderr_diag(
-                    ConnectError::ResponseTimeout(timeout_secs_ceil(response_timeout)),
+                    ConnectError::ConnectTimeout(timeout_secs_ceil(budget.connect_timeout)),
                     stderr_buf.as_ref(),
                 ));
             }
-        } else if Instant::now() >= connect_deadline {
-            reap_child(&mut child);
-            if let Some(g) = sock_guard.take() {
-                let _ = g.shutdown(std::net::Shutdown::Both);
-            }
-            return Err(with_stderr_diag(
-                ConnectError::ConnectTimeout(timeout_secs_ceil(connect_timeout)),
-                stderr_buf.as_ref(),
-            ));
         }
     };
-    // Every exit path reaps the ssh child (no zombies).
-    reap_child(&mut child);
+    if result.is_err() && budget.window_cutoff.is_some() {
+        cleanup();
+    } else {
+        reap_child(&mut child);
+    }
     match result {
         Ok(ok) => Ok(ok),
         Err(e) => Err(with_stderr_diag(e, stderr_buf.as_ref())),
@@ -872,7 +998,7 @@ Connection: close\r\n\r\nedge-web01 ok",
             &scope,
             &url,
             &req,
-            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            Arc::new(|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)])),
             &|_addr, rem| {
                 TcpStream::connect_timeout(
                     &SocketAddr::new("127.0.0.1".parse().unwrap(), port),
@@ -971,6 +1097,152 @@ Connection: close\r\n\r\nedge-web01 ok",
             "got {err:?}"
         );
         assert!(err.to_string().contains("incomplete chunked body"));
+    }
+
+    fn check_stalled_lookup(fail: bool) {
+        use std::sync::{Mutex, mpsc};
+        let mut scope = direct_scope(80);
+        let url = crate::http::parse_http_url("http://127.0.0.1:80/").unwrap();
+        let (release, unblock) = mpsc::channel();
+        let unblock = Mutex::new(unblock);
+        let (done, completed) = mpsc::channel();
+        let caller = thread::current().id();
+        let resolver = Arc::new(move |_: &str, port| {
+            assert_ne!(thread::current().id(), caller);
+            unblock
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(6))
+                .unwrap();
+            let result = if fail {
+                Err(std::io::Error::other("late DNS"))
+            } else {
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+            };
+            done.send(()).unwrap();
+            result
+        });
+        let dials = std::cell::Cell::new(0);
+        let now = crate::scope::now_unix();
+        scope.window = Some(crate::scope::Window {
+            start_unix: now,
+            end_unix: now + 1,
+        });
+        let start = Instant::now();
+        let result = http_get_with(&scope, &url, "", resolver, &|_, _| {
+            dials.set(dials.get() + 1);
+            Err(std::io::Error::other("unexpected dial"))
+        });
+        assert!(matches!(result, Err(ConnectError::ConnectTimeout(1 | 2))));
+        assert!((Duration::from_millis(950)..Duration::from_secs(4)).contains(&start.elapsed()));
+        assert!(completed.try_recv().is_err());
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(dials.get(), 0);
+    }
+
+    fn check_stalled_exchange(scheme: &str) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            if let Err(error) = socket.read_to_end(&mut bytes) {
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            }
+            bytes
+        });
+        let mut scope = direct_scope(addr.port());
+        let url = crate::http::parse_http_url(&format!("{scheme}://{addr}/")).unwrap();
+        let now = crate::scope::now_unix();
+        scope.window = Some(crate::scope::Window {
+            start_unix: now,
+            end_unix: now + 1,
+        });
+        let start = Instant::now();
+        let result = http_get_with(
+            &scope,
+            &url,
+            &crate::http::build_request(&url),
+            Arc::new(move |_, _| Ok(vec![addr])),
+            &|peer, left| {
+                assert_eq!(peer, addr);
+                assert!(!left.is_zero() && left <= Duration::from_secs(2));
+                default_dial(peer, left)
+            },
+        );
+        assert!((Duration::from_millis(950)..Duration::from_secs(4)).contains(&start.elapsed()));
+        let bytes = server.join().unwrap();
+        if scheme == "https" {
+            assert!(matches!(result, Err(ConnectError::ConnectTimeout(1 | 2))));
+            assert_eq!(bytes.first(), Some(&22)); // TLS handshake
+        } else {
+            assert!(matches!(result, Err(ConnectError::ResponseTimeout(1 | 2))));
+            assert!(bytes.starts_with(b"GET / HTTP/1.1"));
+        }
+    }
+
+    #[test]
+    fn connect_window_clamp_reaches_dns_dial_and_exchange() {
+        let mut scope = direct_scope(80);
+        scope.connect_timeout_ms = 0;
+        let url = crate::http::parse_http_url("http://127.0.0.1:80/").unwrap();
+        let caller = thread::current().id();
+        let result = http_get_with(
+            &scope,
+            &url,
+            "",
+            Arc::new(move |_, _| {
+                assert_eq!(thread::current().id(), caller);
+                Err(std::io::Error::other("synchronous DNS"))
+            }),
+            &|_, _| panic!("unexpected dial"),
+        );
+        assert!(
+            matches!(result, Err(ConnectError::DirectConnect(msg)) if msg.contains("synchronous DNS"))
+        );
+
+        // Force a queued Ok and Err at the exact cutoff for each worker phase.
+        let cutoff = Instant::now();
+        let budget = HopBudget {
+            connect_deadline: cutoff,
+            connect_timeout: Duration::from_millis(1001),
+            response_timeout: Duration::from_secs(10),
+            window_cutoff: Some(cutoff),
+        };
+        let at = cutoff.checked_sub(Duration::from_millis(200)).unwrap();
+        for result in [Ok("late"), Err("late error")] {
+            for flushed in [None, Some(at)] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(result).unwrap();
+                let stamp = OnceLock::new();
+                if let Some(t) = flushed {
+                    stamp.set(t).unwrap();
+                }
+                let error = budget.receive(&rx, &stamp).unwrap_err();
+                if flushed.is_some() {
+                    assert!(matches!(error, ConnectError::ResponseTimeout(1)));
+                } else {
+                    assert!(matches!(error, ConnectError::ConnectTimeout(2)));
+                }
+                assert!(
+                    budget
+                        .check(
+                            flushed,
+                            cutoff.checked_sub(Duration::from_nanos(1)).unwrap()
+                        )
+                        .is_ok()
+                );
+                assert!(budget.check(flushed, cutoff).is_err());
+            }
+        }
+        check_stalled_lookup(false);
+        check_stalled_lookup(true);
+        check_stalled_exchange("https");
+        check_stalled_exchange("http");
     }
 
     #[test]
@@ -1241,7 +1513,7 @@ Connection: close\r\n\r\nedge-web01 ok",
             &ok_scope,
             &ok_url,
             &ok_req,
-            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            Arc::new(|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)])),
             &|_addr, rem| {
                 TcpStream::connect_timeout(
                     &SocketAddr::new("127.0.0.1".parse().unwrap(), ok_port),
@@ -1272,7 +1544,7 @@ Connection: close\r\n\r\nedge-web01 ok",
                 &scope,
                 &url,
                 &req,
-                &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+                Arc::new(|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)])),
                 &|_addr, rem| {
                     TcpStream::connect_timeout(
                         &SocketAddr::new("127.0.0.1".parse().unwrap(), port),
@@ -1308,7 +1580,7 @@ Connection: close\r\n\r\nedge-web01 ok",
             &live_scope,
             &url,
             &req,
-            &|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+            Arc::new(|_h, p| Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)])),
             &|_addr, _rem| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,

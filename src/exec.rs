@@ -10,10 +10,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::proc;
-use crate::scope::{TransportConfig, validate_direct_ssh_fields};
+use crate::scope::{
+    TransportConfig, Window, remaining_window, timeout_secs_ceil, validate_direct_ssh_fields,
+};
 
 const SSH_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -77,11 +79,28 @@ pub enum ExecError {
     UnsupportedTransport(String),
 }
 
+#[derive(Clone, Copy)]
+struct ExecDeadline {
+    cutoff: Instant,
+    budget: Duration,
+}
+
+impl ExecDeadline {
+    fn accept<T>(self, result: Result<T, ExecError>, now: Instant) -> Result<T, ExecError> {
+        if now >= self.cutoff {
+            Err(ExecError::Timeout(timeout_secs_ceil(self.budget)))
+        } else {
+            result
+        }
+    }
+}
+
 /// Bounded executor bound to a single scope transport.
 pub struct Executor {
     transport: TransportConfig,
     timeout: Duration,
     max_output_bytes: usize,
+    window: Option<Window>,
 }
 
 impl Executor {
@@ -91,11 +110,13 @@ impl Executor {
         transport: TransportConfig,
         timeout_secs: u64,
         max_output_bytes: usize,
+        window: Option<Window>,
     ) -> Self {
         Self {
             transport,
             timeout: Duration::from_secs(timeout_secs),
             max_output_bytes,
+            window,
         }
     }
 
@@ -108,6 +129,7 @@ impl Executor {
             },
             timeout_secs,
             4096,
+            None,
         )
     }
 
@@ -122,6 +144,11 @@ impl Executor {
         args: &[String],
         dry_run: bool,
     ) -> Result<ExecOutcome, ExecError> {
+        let deadline = if dry_run || self.window.is_none() {
+            None
+        } else {
+            self.deadline_at(Instant::now(), SystemTime::now())?
+        };
         let display = if args.is_empty() {
             program.to_string()
         } else {
@@ -162,28 +189,82 @@ impl Executor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn()?;
+        self.run_child(&mut cmd, display, deadline)
+    }
+
+    fn deadline_at(
+        &self,
+        start: Instant,
+        now: SystemTime,
+    ) -> Result<Option<ExecDeadline>, ExecError> {
+        let Some(remaining) = remaining_window(self.window, now) else {
+            return Ok(None);
+        };
+        let budget = self.timeout.min(remaining);
+        let cutoff = start
+            .checked_add(budget)
+            .filter(|t| *t > start)
+            .ok_or(ExecError::Timeout(0))?;
+        Ok(Some(ExecDeadline { cutoff, budget }))
+    }
+
+    fn run_child(
+        &self,
+        cmd: &mut Command,
+        display: String,
+        deadline: Option<ExecDeadline>,
+    ) -> Result<ExecOutcome, ExecError> {
+        if deadline.is_some_and(|d| Instant::now() >= d.cutoff) {
+            return Err(ExecError::Timeout(0));
+        }
+        let mut child = cmd.spawn().map_err(|e| match deadline {
+            Some(d) if Instant::now() >= d.cutoff => {
+                ExecError::Timeout(timeout_secs_ceil(d.budget))
+            }
+            _ => ExecError::Io(e),
+        })?;
         let stdout_handle = spawn_pipe_reader(child.stdout.take());
         let stderr_handle = spawn_pipe_reader(child.stderr.take());
 
-        let deadline = Instant::now() + self.timeout;
+        let cutoff = deadline.map_or_else(|| Instant::now() + self.timeout, |d| d.cutoff);
         let status = loop {
-            if let Some(status) = child.try_wait()? {
+            let polled = child.try_wait().map_err(ExecError::Io);
+            let status = if let Some(d) = deadline {
+                match d.accept(polled, Instant::now()) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        // Reap only the local client. SSH cannot guarantee remote cancellation.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(error);
+                    }
+                }
+            } else {
+                polled?
+            };
+            if let Some(status) = status {
                 break status;
             }
-            if Instant::now() >= deadline {
+            let remaining = cutoff.saturating_duration_since(Instant::now());
+            let poll = Duration::from_millis(25);
+            if deadline.is_some() {
+                thread::sleep(poll.min(remaining));
+            } else if remaining.is_zero() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(ExecError::Timeout(self.timeout.as_secs()));
+            } else {
+                thread::sleep(poll);
             }
-            thread::sleep(Duration::from_millis(25));
         };
 
         let raw_stdout = stdout_handle.join().unwrap_or_default();
         let raw_stderr = stderr_handle.join().unwrap_or_default();
         let (stdout, out_trunc) = truncate_utf8(&raw_stdout, self.max_output_bytes);
         let (stderr, err_trunc) = truncate_utf8(&raw_stderr, self.max_output_bytes);
-        Ok(ExecOutcome {
+        let result = Ok(ExecOutcome {
             command: display,
             exit_code: status.code().unwrap_or(-1),
             stdout,
@@ -191,7 +272,11 @@ impl Executor {
             dry_run: false,
             timed_out: false,
             truncated: out_trunc || err_trunc,
-        })
+        });
+        match deadline {
+            Some(d) => d.accept(result, Instant::now()),
+            None => result,
+        }
     }
 
     fn build_command(
@@ -541,7 +626,7 @@ mod tests {
 
     fn assert_direct_ssh_builder_args(key: &str, pin: &str, cwd: Option<&Path>) {
         let transport = direct_ssh_fixture(key, pin);
-        let exec = Executor::from_transport(transport.clone(), 1, 4096);
+        let exec = Executor::from_transport(transport.clone(), 1, 4096, None);
         let remote = exec.build_command("id", &["-u".into()], cwd);
         let tunnel = direct_tcpip_command(&transport, "127.0.0.1", 22).unwrap();
         let pin_value = format!("UserKnownHostsFile={pin}");
@@ -597,7 +682,7 @@ mod tests {
                     .unwrap()
                     .replace(std::path::MAIN_SEPARATOR, "/"),
             );
-            let exec = Executor::from_transport(transport.clone(), 1, 4096);
+            let exec = Executor::from_transport(transport.clone(), 1, 4096, None);
             for dry_run in [false, true] {
                 let error = exec.run("id", &[], dry_run).unwrap_err();
                 assert!(matches!(error, ExecError::UnsupportedTransport(ref reason)
@@ -612,7 +697,8 @@ mod tests {
             .to_str()
             .unwrap()
             .replace(std::path::MAIN_SEPARATOR, "/");
-        let exec = Executor::from_transport(direct_ssh_fixture("keys/operator-key", &pin), 1, 4096);
+        let exec =
+            Executor::from_transport(direct_ssh_fixture("keys/operator-key", &pin), 1, 4096, None);
         let outcome = exec.run("id", &[], true).unwrap();
         assert!(outcome.dry_run);
         assert_eq!(outcome.exit_code, -1);
@@ -622,6 +708,115 @@ mod tests {
     }
 
     use super::*;
+
+    fn delayed_child(marker: &Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "exec::tests::exec_window_budget_recomputed_per_run_and_late_result_rejected",
+            "--nocapture",
+        ])
+        .env("GENESIS_F1B_EXEC_PROBE", marker)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        cmd
+    }
+
+    #[test]
+    fn exec_window_budget_recomputed_per_run_and_late_result_rejected() {
+        const PROBE: &str = "GENESIS_F1B_EXEC_PROBE";
+        if let Some(path) = std::env::var_os(PROBE) {
+            std::fs::write(path, "started").unwrap();
+            println!("unaccepted output");
+            thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        let marker = std::env::temp_dir().join(format!("f1b-exec-{}", std::process::id()));
+        let probe = || delayed_child(&marker);
+        let mut exec = Executor::new("unused", 3);
+        exec.window = Some(Window {
+            start_unix: 1,
+            end_unix: 10,
+        });
+        let end = std::time::UNIX_EPOCH + Duration::from_secs(11);
+        let start = Instant::now();
+        let early = exec
+            .deadline_at(start, end - Duration::from_secs(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(early.budget, Duration::from_secs(3));
+        let short = Duration::from_micros(350_123);
+        let late = exec.deadline_at(start, end - short).unwrap().unwrap();
+        assert_eq!(late.cutoff, start + short);
+        let before = late.cutoff.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(late.accept(Ok("output"), before).unwrap(), "output");
+        assert!(matches!(
+            late.accept::<()>(Err(std::io::Error::other("early").into()), before),
+            Err(ExecError::Io(_))
+        ));
+        for at in [late.cutoff, late.cutoff + short] {
+            assert!(matches!(
+                late.accept(Ok(Some(0)), at),
+                Err(ExecError::Timeout(1))
+            ));
+            assert!(matches!(
+                late.accept(Ok("output"), at),
+                Err(ExecError::Timeout(1))
+            ));
+            assert!(matches!(
+                late.accept::<()>(Err(std::io::Error::other("late").into()), at),
+                Err(ExecError::Timeout(1))
+            ));
+        }
+        assert!(matches!(
+            exec.run("id", &[], false),
+            Err(ExecError::Timeout(0))
+        ));
+        assert!(matches!(
+            exec.run_child(
+                &mut probe(),
+                String::new(),
+                Some(ExecDeadline {
+                    cutoff: start,
+                    budget: short
+                })
+            ),
+            Err(ExecError::Timeout(0))
+        ));
+        assert!(!marker.exists());
+        let started = Instant::now();
+        let deadline = exec.deadline_at(started, end - short).unwrap();
+        assert!(matches!(
+            exec.run_child(&mut probe(), String::new(), deadline),
+            Err(ExecError::Timeout(1))
+        ));
+        assert!((short..Duration::from_secs(3)).contains(&started.elapsed()));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started");
+        std::fs::remove_file(&marker).unwrap();
+
+        let mut legacy = Executor::new("unused", 3);
+        let mut success = Command::new(std::env::current_exe().unwrap());
+        success.arg("--list").stdout(Stdio::piped());
+        assert_eq!(
+            legacy
+                .run_child(&mut success, String::new(), None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert!(matches!(
+            legacy.run_child(&mut Command::new(&marker), String::new(), None),
+            Err(ExecError::Io(_))
+        ));
+        legacy.timeout = short;
+        let started = Instant::now();
+        assert!(matches!(
+            legacy.run_child(&mut probe(), String::new(), None),
+            Err(ExecError::Timeout(0))
+        ));
+        assert!(started.elapsed() >= short);
+        std::fs::remove_file(marker).unwrap();
+    }
 
     #[test]
     fn dry_run_never_spawns() {
@@ -635,7 +830,7 @@ mod tests {
 
     #[test]
     fn direct_transport_refuses_exec_deterministically() {
-        let ex = Executor::from_transport(TransportConfig::Direct, 1, 4096);
+        let ex = Executor::from_transport(TransportConfig::Direct, 1, 4096, None);
         // Even in dry-run mode the transport itself is refused: the outside
         // position has no foothold, so exec must never be silently "dry".
         let err = ex.run("id", &[], true).unwrap_err();
