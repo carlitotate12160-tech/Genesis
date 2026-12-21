@@ -13,6 +13,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+
 use crate::exec::direct_tcpip_command;
 use crate::http::{EofKind, HttpError, HttpUrl};
 use crate::scope::{Scope, ScopeMode, TransportConfig};
@@ -640,8 +642,7 @@ fn tls_config(
         && let Some(path) = &scope.tls_ca_path
     {
         let pem = std::fs::read(path).map_err(ConnectError::Io)?;
-        let mut reader = std::io::BufReader::new(&pem[..]);
-        for cert in rustls_pemfile::certs(&mut reader) {
+        for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert =
                 cert.map_err(|e| HttpError::InvalidUrl(format!("invalid CA cert in {path}: {e}")))?;
             roots
@@ -755,6 +756,48 @@ Connection: close\r\n\r\nedge-web01 ok",
         ));
         std::fs::write(&path, ca_pem).unwrap();
         path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn malformed_pem_preserves_invalid_ca_cert_error() {
+        let path = write_temp_ca(
+            "malformed-pem",
+            0,
+            "-----BEGIN CERTIFICATE-----\n%%%\n-----END CERTIFICATE-----\n",
+        );
+        let mut scope = Scope::default_lab();
+        scope.tls_ca_path = Some(path.clone());
+
+        let result = tls_config(&scope, "localhost");
+        std::fs::remove_file(&path).unwrap();
+
+        let err = result.expect_err("malformed PEM must fail during parsing");
+        assert!(
+            matches!(&err, ConnectError::Http(HttpError::InvalidUrl(message))
+                if message.starts_with(&format!("invalid CA cert in {path}: "))),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_certificate_der_preserves_unusable_ca_cert_error() {
+        let path = write_temp_ca(
+            "invalid-der",
+            0,
+            "-----BEGIN CERTIFICATE-----\nAAECAwQ=\n-----END CERTIFICATE-----\n",
+        );
+        let mut scope = Scope::default_lab();
+        scope.tls_ca_path = Some(path.clone());
+
+        let result = tls_config(&scope, "localhost");
+        std::fs::remove_file(&path).unwrap();
+
+        let err = result.expect_err("invalid DER must fail during root insertion");
+        assert!(
+            matches!(&err, ConnectError::Http(HttpError::InvalidUrl(message))
+                if message.starts_with(&format!("unusable CA cert in {path}: "))),
+            "got {err:?}"
+        );
     }
 
     #[test]
