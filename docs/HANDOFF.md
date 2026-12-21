@@ -8,11 +8,17 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. Current state (2026-12-21)
 
-- **main HEAD at Q0 start**: `f8104154c85037835620cf472576143c23fac2eb` (squash of PR #68).
-- **Last merged slice**: Consolidated local proof gate (PR #68).
-- **ADR status**: ADR-000 through ADR-023 are ACCEPTED. Q0 dependency remediation
-  ([ADR-025](adr/ADR-025-dependency-remediation.md)) is PROPOSED / NOT MERGED.
-- **Next**: Q0 dependency remediation. F1b follows Q0 and requires separate owner GO.
+- **Last merged slice**: Q0 dependency remediation ([PR #69](https://github.com/carlitotate12160-tech/Genesis/pull/69)),
+  squash `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a`.
+- **Q0 verification**: On candidate `bfa72bc9bac04dab120dfc40fee67e9c58e3b644`,
+  all 15 targeted transport tests and the consolidated local gate passed.
+  All three required CI jobs passed on the [PR head](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50743869698)
+  and the [main squash commit](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50747776190).
+  The PR lab log records all seven required transport tests passing by name.
+  The independent Work targeted rerun remains UNVERIFIED.
+- **ADR status**: ADR-000 through ADR-023 and
+  [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
+- **Next**: F1b window deadline clamp, pending separate owner GO.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -115,10 +121,9 @@ the success marker.
 6. **F1a - direct SSH host-key pinning and scope schema versioning**: DONE,
    merged in PR #64 as `c89ebbbf59ec4e47cf79d0793998ef2ed8b01eb3`. See
    [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md).
-7. **Q0 dependency remediation**: PROPOSED / NOT MERGED. BASE
-   `f8104154c85037835620cf472576143c23fac2eb`. See
+7. **Q0 dependency remediation**: DONE, merged in PR #69. See
    [ADR-025](adr/ADR-025-dependency-remediation.md).
-8. **F1b - window deadline clamp**: after Q0. Cover both `exec` and
+8. **F1b - window deadline clamp**: NEXT. Cover both `exec` and
    `connect_bounded` so no running action crosses `window.end_unix`. The strict
    host-grammar addendum requires a separate brief addendum and a separate
    commit.
