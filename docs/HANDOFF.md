@@ -82,7 +82,7 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   effects. Windowed Direct may leave at most one OS-blocked resolver worker
   per timed-out hop, with no dialer, socket, child, or late dial/TLS/HTTP
   work. Accumulation is accepted; no process-wide cap or reaper is authorized.
-- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc, `genesis-dmz`,
+- **Lab**: 4 containers â `genesis-target`, `genesis-internal-svc`, `genesis-dmz`,
   `genesis-osint-sim`; offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Roadmap Final v3.2, locked; includes the
    2026-12-17 owner-decision addendum). Every stage still needs its own brief + owner go.

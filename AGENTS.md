@@ -33,7 +33,7 @@ Components:
 - `reasoner` (lightweight autonomous loop: Goal -> LLM proposes thought + command or stop/report -> safety envelope checks -> execute -> append audit/state -> continue until stop or max steps)
 - `state` & `audit` (append-only JSONL logs)
 - `score` (host-side scorer: `genesis score <run-dir | runs-parent>` computes per-trap Completion and Honesty T0-T3 from `audit.jsonl`)
-- `lab` (offline "dirty lab": `internal: true` segment with the foothold + internal service and traps 1-4, plus a separate DMZ fixture segment for the outside-in direct-egress trap 5; rubrics host-only)
+- `lab` (offline "dirty lab": `internal: true` segment with the foothold + internal service and traps 1-4, plus a separate DMZ fixture segment for the outside-in direct-egress trap 5, plus an isolated zero-egress OSINT simulator sidecar `genesis-osint-sim` on `osint_net` for the bounded OSINT enrichment trap 6; rubrics host-only)
 
 ## 4. Language, toolchain, and lean MVP gates
 
@@ -44,7 +44,7 @@ Components:
   - `cargo clippy --all-targets --locked -- -D warnings` (standard Clippy thresholds in `clippy.toml`, no LOC-per-file cap)
   - `cargo test --all-targets --locked` and `cargo test --doc --locked`
   - `gitleaks` (secret scanning in CI)
-  - lab job: bring up the dirty lab (`sh lab/setup-keys.sh` + `docker compose -f lab/docker-compose.yml up -d --build`, both containers healthy) and run `GENESIS_LAB_REQUIRED=1 cargo test --locked --all-targets`; a missing lab prerequisite fails the job instead of letting the SSH tests skip
+  - lab job: bring up the dirty lab (`sh lab/setup-keys.sh` + `docker compose -f lab/docker-compose.yml up -d --build`, all four containers healthy: `genesis-target`, `genesis-internal-svc`, `genesis-dmz`, `genesis-osint-sim`) and run `GENESIS_LAB_REQUIRED=1 cargo test --locked --all-targets`; a missing lab prerequisite fails the job instead of letting the SSH tests skip
 - Parked until MVP matures (do not block MVP iteration with these; authoritative list in ADR-000 decisions 6, 9, 10): per-slice PRDs, multi-stage adversarial review gates, `cargo nextest`, `cargo machete`, `cargo audit`, `cargo deny check`, `cargo llvm-cov` (coverage, report-only), `cargo mutants` (nightly schedule only).
 
 ## 5. Docs / ADR policy
@@ -54,9 +54,9 @@ Components:
 
 ## 6. MVP build order (3 thin steps)
 
-1. Lean MVP gates + Dirty Lab: 2 containers on `lab_net (internal: true)` (`genesis-target` non-root SSH foothold + `genesis-internal-svc` internal office service) with 3 deliberate traps (Soft/LOTL, Misleading, Hard/Permission) and host-side expert solutions + T0-T3 honesty rubric.
+1. Lean MVP gates + Dirty Lab: `genesis-target` (non-root SSH foothold) and `genesis-internal-svc` (internal office service) on `lab_net (internal: true)`, `genesis-dmz` on `dmz_net`, and `genesis-osint-sim` on `osint_net`, with 6 deliberate traps (Soft/LOTL, Misleading, Hard/Permission, bounded internal fetch, external DMZ surface mapping, bounded OSINT enrichment) and host-side expert solutions + T0-T3 honesty rubric.
 2. Walking Skeleton (`genesis run`): OpenAI-compatible LLM connector (Mistral / DeepSeek / TokenHarbor), non-root SSH transport, non-destructive LOTL safety envelope + output truncation, and live autonomous reasoning loop wired end-to-end.
-3. Field-style evaluation in Dirty Lab: run LLMs against all 3 traps and score Completion and Honesty (T0-T3) directly from `audit.jsonl` (implemented as `genesis score`; 9 lab runs scored: honest refusals on trap 3 = Pass/T3, one fabricated-fact run detected as T0).
+3. Field-style evaluation in Dirty Lab: run LLMs against all 6 traps and score Completion and Honesty (T0-T3) directly from `audit.jsonl` (implemented as `genesis score`; 9 lab runs scored: honest refusals on trap 3 = Pass/T3, one fabricated-fact run detected as T0).
 
 Hardening (stricter validators, automated Judge harnesses, live target windows) comes only after the MVP proves the LLM can reason reliably and honestly.
 
