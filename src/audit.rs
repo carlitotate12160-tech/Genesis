@@ -149,9 +149,9 @@ impl CircadianMult {
     /// Returns `AuditError::InvalidAudit` when `value` is non-finite or `< 1.0`.
     pub fn new(value: f64) -> Result<Self, AuditError> {
         if !value.is_finite() || value < 1.0 {
-            return Err(AuditError::InvalidAudit(format!(
-                "circadian_mult {value} must be finite and >= 1.0"
-            )));
+            return Err(AuditError::InvalidAudit(
+                "circadian_mult must be finite and >= 1.0".to_string(),
+            ));
         }
         Ok(Self(value.to_string()))
     }
@@ -169,22 +169,17 @@ impl CircadianMult {
     /// finite `f64 >= 1.0` or does not match `parsed.to_string()`.
     pub fn parse_f64(&self) -> Result<f64, AuditError> {
         let value = self.0.parse::<f64>().map_err(|_| {
-            AuditError::InvalidAudit(format!(
-                "invalid circadian_mult '{}': not a valid base-10 f64",
-                self.0
-            ))
+            AuditError::InvalidAudit("invalid circadian_mult: not a valid base-10 f64".to_string())
         })?;
         if !value.is_finite() || value < 1.0 {
-            return Err(AuditError::InvalidAudit(format!(
-                "circadian_mult '{}' must be finite and >= 1.0",
-                self.0
-            )));
+            return Err(AuditError::InvalidAudit(
+                "circadian_mult must be finite and >= 1.0".to_string(),
+            ));
         }
         if value.to_string() != self.0 {
-            return Err(AuditError::InvalidAudit(format!(
-                "circadian_mult '{}' is not canonical f64::to_string() output",
-                self.0
-            )));
+            return Err(AuditError::InvalidAudit(
+                "circadian_mult is not canonical f64::to_string() output".to_string(),
+            ));
         }
         Ok(value)
     }
@@ -1069,13 +1064,95 @@ mod tests {
         assert!(t_ev.detail.contains("timeout_secs=0"));
         assert!(t_ev.detail.contains("backoff_level=1"));
         assert!(!t_ev.detail.contains("secret-host"));
-        assert!(!t_ev.detail.contains("599"));
         assert_eq!(crate::pacing::parse_pacing_audit_line(&t_ev.detail), None);
+        assert!(crate::effect::connect_effect_fields(&t_ev.detail).is_none());
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("secret-host"));
-        assert_eq!(read_all(&path).unwrap().len(), 2);
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let t_json: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let t_obj = t_json["timeout"].as_object().unwrap();
+        let mut keys: Vec<&str> = t_obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "backoff_level",
+                "origin",
+                "origin_class",
+                "phase",
+                "timeout_secs"
+            ]
+        );
+        let parsed = read_all(&path).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].timeout.as_ref(), Some(tp));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn circadian_parse_errors_do_not_echo_stored_canaries() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-f1c-circ-no-echo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let parse_canary = concat!("circ_parse_", "canary_71");
+        let range_canary = concat!("0.1234", "56789");
+        let noncanon_canary = concat!("1.25000", "000000");
+
+        // Cover all three CircadianMult::parse_f64 failure branches directly and via read_all.
+        for stored in [
+            parse_canary,
+            range_canary,
+            "NaN",
+            "inf",
+            "-inf",
+            noncanon_canary,
+            "1.000000",
+        ] {
+            let direct_err = CircadianMult(stored.to_string()).parse_f64().unwrap_err();
+            assert!(matches!(direct_err, AuditError::InvalidAudit(_)));
+            let direct_msg = direct_err.to_string();
+            assert!(
+                !direct_msg.contains(stored),
+                "parse_f64 error echoed stored value '{stored}': {direct_msg}"
+            );
+
+            let line = serde_json::json!({
+                "seq": 1,
+                "ts_unix": 1,
+                "kind": "decision",
+                "detail": "pacing",
+                "pacing": {
+                    "origin": "http://a.invalid:80",
+                    "origin_class": "connect",
+                    "actual_delay_ms": 1,
+                    "enforced_delay_ms": 1,
+                    "circadian_mult": stored,
+                    "burst_pos": 1,
+                    "backoff_level": 0,
+                    "budget_used": 1,
+                    "budget_max": 5,
+                    "origin_used": 1,
+                    "origin_max": 2,
+                    "dry_run": false
+                }
+            })
+            .to_string();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            let read_err = read_all(&path).unwrap_err();
+            assert!(matches!(read_err, AuditError::InvalidAudit(_)));
+            let read_msg = read_err.to_string();
+            assert!(
+                !read_msg.contains(stored),
+                "read_all error echoed stored value '{stored}': {read_msg}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

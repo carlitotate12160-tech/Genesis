@@ -703,3 +703,57 @@ fn typed_mixed_logs_isolation_heat_only_and_invalid_audit_fail_closed() {
     let _ = std::fs::remove_dir_all(&parent);
     let _ = std::fs::remove_dir_all(&bad_dir);
 }
+
+#[test]
+fn cli_score_invalid_circadian_mult_does_not_echo_stored_canary() {
+    let bad_dir = fresh_parent("f1c-score-circ-canary");
+    let scope6 = trap6_scope(8, 8, 3);
+    let parse_canary = concat!("score_circ_", "canary_91");
+    let noncanon_canary = concat!("1.25000", "000000");
+
+    for (tag, stored) in [("parse", parse_canary), ("noncanon", noncanon_canary)] {
+        write_run(
+            &bad_dir,
+            tag,
+            Some(&scope6),
+            &[json!({
+                "seq": 1,
+                "ts_unix": 1000,
+                "kind": "decision",
+                "detail": "pacing",
+                "pacing": {
+                    "origin": "http://127.0.0.1:18090",
+                    "origin_class": "osint",
+                    "actual_delay_ms": 60,
+                    "enforced_delay_ms": 60,
+                    "circadian_mult": stored,
+                    "burst_pos": 1,
+                    "backoff_level": 0,
+                    "budget_used": 1,
+                    "budget_max": 8,
+                    "origin_used": 1,
+                    "origin_max": 8,
+                    "dry_run": false
+                }
+            })
+            .to_string()],
+        );
+        let out = Command::new(bin())
+            .args(["score", bad_dir.join(tag).to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{tag} must exit nonzero");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid audit record"),
+            "{tag} expected InvalidAudit in stderr: {stderr}"
+        );
+        assert!(
+            !stdout.contains(stored) && !stderr.contains(stored),
+            "{tag} echoed stored canary '{stored}': stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}

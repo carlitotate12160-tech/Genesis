@@ -464,6 +464,28 @@ fn write_timeout_scope(dir: &Path, origin_a: &str, extra_origins: &[&str]) {
     .unwrap();
 }
 
+fn assert_no_synthetic_timeout_status(events: &[genesis::audit::AuditEvent]) -> Vec<u16> {
+    let mut observed_statuses = Vec::new();
+    for ev in events {
+        if ev.timeout.is_some() {
+            assert_eq!(ev.kind, genesis::audit::AuditKind::Decision);
+            assert!(ev.pacing.is_none());
+            assert!(genesis::effect::connect_effect_fields(&ev.detail).is_none());
+        }
+        if ev.kind == genesis::audit::AuditKind::Effect
+            && let Some(fields) = genesis::effect::connect_effect_fields(&ev.detail)
+            && let Some(status) = fields.status
+        {
+            assert_ne!(
+                status, 599,
+                "parsed Effect status must never be synthetic 599: {ev:?}"
+            );
+            observed_statuses.push(status);
+        }
+    }
+    observed_statuses
+}
+
 #[test]
 fn cli_multiprocess_typed_timeout_reconstructs_backoff_and_isolates_origin_b() {
     let (port_a, done_tx) = spawn_timeout_then_ok_server(2);
@@ -506,13 +528,10 @@ fn cli_multiprocess_typed_timeout_reconstructs_backoff_and_isolates_origin_b() {
             .success()
     );
 
-    let raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
-    assert!(
-        !raw.contains("599"),
-        "synthetic 599 leaked into audit: {raw}"
-    );
-
     let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    let observed_statuses = assert_no_synthetic_timeout_status(&events);
+    assert_eq!(observed_statuses, vec![200, 200, 200]);
+
     let timeouts: Vec<_> = events.iter().filter_map(|e| e.timeout.as_ref()).collect();
     assert_eq!(timeouts.len(), 1);
     assert_eq!(timeouts[0].origin, origin_a);
@@ -571,6 +590,82 @@ fn cli_multiprocess_dry_run_emits_no_timeout_and_preserves_next_live_backoff() {
     assert!(!pacing[0].dry_run && pacing[0].backoff_level == 0);
     assert!(pacing[1].dry_run && pacing[1].backoff_level == 1);
     assert!(!pacing[2].dry_run && pacing[2].backoff_level == 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parsed_timeout_assertions_accept_origin_containing_599_port() {
+    let dir = fresh_dir("f1c-origin-port-35990");
+    let origin = "http://127.0.0.1:35990";
+    let audit_path = dir.join("audit.jsonl");
+    let mut log = genesis::audit::AuditLog::open(&audit_path).unwrap();
+    log.append_pacing(&genesis::pacing::PacingRecord {
+        origin: origin.to_string(),
+        origin_class: genesis::pacing::OriginClass::Osint,
+        actual_delay_ms: 5,
+        enforced_delay_ms: 5,
+        proposed_delay_ms: None,
+        circadian_mult: 1.0,
+        burst_pos: 1,
+        backoff_level: 0,
+        budget_used: 1,
+        budget_max: 6,
+        origin_used: 1,
+        origin_max: 4,
+        dry_run: false,
+    })
+    .unwrap();
+    log.append_timeout(&genesis::audit::TimeoutAudit {
+        origin: origin.to_string(),
+        origin_class: genesis::pacing::OriginClass::Osint,
+        phase: genesis::audit::TimeoutPhase::Response,
+        timeout_secs: 1,
+        backoff_level: 1,
+    })
+    .unwrap();
+    log.append_pacing(&genesis::pacing::PacingRecord {
+        origin: origin.to_string(),
+        origin_class: genesis::pacing::OriginClass::Osint,
+        actual_delay_ms: 10,
+        enforced_delay_ms: 10,
+        proposed_delay_ms: None,
+        circadian_mult: 1.0,
+        burst_pos: 2,
+        backoff_level: 1,
+        budget_used: 2,
+        budget_max: 6,
+        origin_used: 2,
+        origin_max: 4,
+        dry_run: false,
+    })
+    .unwrap();
+    log.append_effect(
+        &format!(
+            "connect origin={origin} status=200 dry_run=false truncated=false headers= body=ok"
+        ),
+        Some("e1"),
+    )
+    .unwrap();
+    drop(log);
+
+    let events = genesis::audit::read_all(&audit_path).unwrap();
+    let observed_statuses = assert_no_synthetic_timeout_status(&events);
+    assert_eq!(observed_statuses, vec![200]);
+
+    let timeouts: Vec<_> = events.iter().filter_map(|e| e.timeout.as_ref()).collect();
+    assert_eq!(timeouts.len(), 1);
+    assert_eq!(timeouts[0].origin, origin);
+    assert_eq!(timeouts[0].phase, genesis::audit::TimeoutPhase::Response);
+    assert_eq!(timeouts[0].timeout_secs, 1);
+    assert_eq!(timeouts[0].backoff_level, 1);
+
+    let levels: Vec<u32> = events
+        .iter()
+        .filter_map(|e| e.pacing.as_ref())
+        .map(|p| p.backoff_level)
+        .collect();
+    assert_eq!(levels, vec![0, 1]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

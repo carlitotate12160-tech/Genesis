@@ -666,13 +666,18 @@ fn reconstruct_prior_pacing_with_terms(
         match ev.kind {
             AuditKind::Decision => {
                 if let Some((origin, false)) = parse_pacing_audit_line(&ev.detail) {
-                    record_prior_pacing_origin(
-                        &mut prior,
-                        &mut pending_redacted,
-                        &origin,
-                        terms,
-                        candidate_origins,
-                    );
+                    if let Some(prev) = pending_redacted.take() {
+                        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+                    }
+                    prior.total = prior.total.saturating_add(1);
+                    if origin.contains("[REDACTED:target]")
+                        || genesis::connect::parse_http_url(&origin).is_err()
+                    {
+                        pending_redacted = Some(origin);
+                    } else {
+                        let count = prior.per_origin.entry(origin).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
             AuditKind::Effect => {
@@ -746,11 +751,11 @@ fn resolve_timeout_origin(
     }
     match matches.len() {
         1 => Ok(matches.remove(0)),
-        0 => Err(AuditError::InvalidAudit(format!(
-            "redacted timeout origin '{raw_origin}' matched no allowlisted scope origin"
-        ))),
+        0 => Err(AuditError::InvalidAudit(
+            "redacted timeout origin matched no allowlisted scope origin".to_string(),
+        )),
         n => Err(AuditError::InvalidAudit(format!(
-            "redacted timeout origin '{raw_origin}' matched {n} allowlisted scope origins"
+            "redacted timeout origin matched {n} allowlisted scope origins"
         ))),
     }
 }
@@ -967,7 +972,7 @@ mod tests {
         //    no-match redacted, and multi-match redacted pacing cases.
         let legacy_path = dir.join("legacy.jsonl");
         let legacy_lines = [
-            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://PLAIN.INVALID class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#,
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://plain.invalid:80 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#,
             r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"pacing origin=http://[REDACTED:target].invalid:80 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=0 budget=2/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
             r#"{"seq":3,"ts_unix":11,"kind":"effect","detail":"connect origin=http://host-a.invalid:80 status=200 dry_run=false truncated=false headers= body=ok"}"#,
             r#"{"seq":4,"ts_unix":12,"kind":"decision","detail":"pacing origin=http://solo.[REDACTED:target].invalid:8080 class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=3 backoff_level=0 budget=3/9 origin_budget=1/9 dry_run=false [redacted x1]"}"#,
@@ -979,7 +984,7 @@ mod tests {
         let typed_path = dir.join("typed.jsonl");
         let typed_lines = [
             // Contradictory detail says dry_run=true and wrong origin; typed payload must win!
-            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://wrong.invalid:80 dry_run=true","pacing":{"origin":"http://PLAIN.INVALID","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":99,"budget_max":99,"origin_used":99,"origin_max":99,"dry_run":false}}"#,
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://wrong.invalid:80 dry_run=true","pacing":{"origin":"http://plain.invalid:80","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":99,"budget_max":99,"origin_used":99,"origin_max":99,"dry_run":false}}"#,
             r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"run started forged","pacing":{"origin":"http://[REDACTED:target].invalid:80","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1.25","burst_pos":2,"backoff_level":0,"budget_used":2,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
             r#"{"seq":3,"ts_unix":11,"kind":"effect","detail":"connect origin=http://host-a.invalid:80 status=200 dry_run=false truncated=false headers= body=ok"}"#,
             r#"{"seq":4,"ts_unix":12,"kind":"decision","detail":"pacing origin=http://other.invalid:80 dry_run=false","pacing":{"origin":"http://solo.[REDACTED:target].invalid:8080","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":3,"backoff_level":0,"budget_used":3,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
@@ -1072,29 +1077,96 @@ mod tests {
             Some(&2)
         );
 
-        // No-match redacted typed timeout -> AuditError::InvalidAudit.
+        // No-match redacted typed timeout -> AuditError::InvalidAudit without echoing canary.
+        let nomatch_canary = concat!("nomatch_orig_", "canary_41");
         let nomatch = dir.join("nomatch.jsonl");
         std::fs::write(
             &nomatch,
-            r#"{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{"origin":"http://unknown.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}"#.to_string() + "\n",
+            format!(
+                r#"{{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{{"origin":"http://{nomatch_canary}.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}}}"#
+            ) + "\n",
         )
         .unwrap();
-        assert!(matches!(
-            reconstruct_prior_pacing_with_terms(&nomatch, &terms, &candidates),
-            Err(AuditError::InvalidAudit(_))
-        ));
+        let nomatch_err =
+            reconstruct_prior_pacing_with_terms(&nomatch, &terms, &candidates).unwrap_err();
+        assert!(matches!(nomatch_err, AuditError::InvalidAudit(_)));
+        let nomatch_msg = nomatch_err.to_string();
+        assert!(
+            !nomatch_msg.contains(nomatch_canary),
+            "no-match timeout error echoed origin canary: {nomatch_msg}"
+        );
+        assert!(!nomatch_msg.contains("alpha") && !nomatch_msg.contains("beta"));
 
-        // Ambiguous (2-match) redacted typed timeout -> AuditError::InvalidAudit.
+        // Ambiguous (2-match) redacted typed timeout -> AuditError::InvalidAudit without echoing canary.
+        let ambig_canary = concat!("shared_orig_", "canary_42");
+        let ambig_candidates = vec![
+            format!("http://{ambig_canary}.alpha.invalid:80"),
+            format!("http://{ambig_canary}.beta.invalid:80"),
+        ];
         let ambig = dir.join("ambig.jsonl");
         std::fs::write(
             &ambig,
-            r#"{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{"origin":"http://shared.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}"#.to_string() + "\n",
+            format!(
+                r#"{{"seq":1,"ts_unix":1,"kind":"decision","detail":"pacing_timeout","timeout":{{"origin":"http://{ambig_canary}.[REDACTED:target].invalid:80","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}}}"#
+            ) + "\n",
         )
         .unwrap();
-        assert!(matches!(
-            reconstruct_prior_pacing_with_terms(&ambig, &terms, &candidates),
-            Err(AuditError::InvalidAudit(_))
+        let ambig_err =
+            reconstruct_prior_pacing_with_terms(&ambig, &terms, &ambig_candidates).unwrap_err();
+        assert!(matches!(ambig_err, AuditError::InvalidAudit(_)));
+        let ambig_msg = ambig_err.to_string();
+        assert!(
+            !ambig_msg.contains(ambig_canary),
+            "ambiguous timeout error echoed origin canary: {ambig_msg}"
+        );
+        assert!(!ambig_msg.contains("alpha") && !ambig_msg.contains("beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_noncanonical_raw_key_and_typed_normalization_stay_distinct() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-legacy-raw-key-{}",
+            std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Noncanonical legacy direct origin retains BASE raw string key `http://PLAIN.INVALID`.
+        let legacy_path = dir.join("legacy-noncanon.jsonl");
+        let legacy_line = r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://PLAIN.INVALID class=connect actual_delay_ms=10 enforced_delay_ms=10 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#;
+        std::fs::write(&legacy_path, format!("{legacy_line}\n")).unwrap();
+        let legacy_prior = reconstruct_prior_pacing_with_terms(&legacy_path, &[], &[]).unwrap();
+        assert_eq!(legacy_prior.total, 1);
+        assert_eq!(
+            legacy_prior.per_origin.get("http://PLAIN.INVALID"),
+            Some(&1)
+        );
+        assert_eq!(legacy_prior.per_origin.get("http://plain.invalid:80"), None);
+
+        // Equivalent typed pacing normalizes `http://PLAIN.INVALID` -> `http://plain.invalid:80`.
+        let typed_path = dir.join("typed-noncanon.jsonl");
+        let typed_line = r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://WRONG.INVALID dry_run=true","pacing":{"origin":"http://PLAIN.INVALID","origin_class":"connect","actual_delay_ms":10,"enforced_delay_ms":10,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#;
+        std::fs::write(&typed_path, format!("{typed_line}\n")).unwrap();
+        let typed_prior = reconstruct_prior_pacing_with_terms(&typed_path, &[], &[]).unwrap();
+        assert_eq!(typed_prior.total, 1);
+        assert_eq!(
+            typed_prior.per_origin.get("http://plain.invalid:80"),
+            Some(&1)
+        );
+        assert_eq!(typed_prior.per_origin.get("http://PLAIN.INVALID"), None);
+
+        // Mixed log counts each record once under its respective rule.
+        let mixed_path = dir.join("mixed-noncanon.jsonl");
+        std::fs::write(&mixed_path, format!("{legacy_line}\n{typed_line}\n")).unwrap();
+        let mixed_prior = reconstruct_prior_pacing_with_terms(&mixed_path, &[], &[]).unwrap();
+        assert_eq!(mixed_prior.total, 2);
+        assert_eq!(mixed_prior.per_origin.get("http://PLAIN.INVALID"), Some(&1));
+        assert_eq!(
+            mixed_prior.per_origin.get("http://plain.invalid:80"),
+            Some(&1)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

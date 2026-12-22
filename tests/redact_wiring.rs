@@ -750,6 +750,7 @@ fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_
     let port_ambig = listener_ambig.local_addr().unwrap().port();
     listener_ambig.set_nonblocking(true).unwrap();
 
+    let canary = concat!("ambig-tmo-", "canary-88");
     let dir_ambig = std::env::temp_dir().join(format!(
         "genesis-f1c-redacted-timeout-ambig-{}",
         std::process::id()
@@ -757,18 +758,18 @@ fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_
     let _ = std::fs::remove_dir_all(&dir_ambig);
     std::fs::create_dir_all(&dir_ambig).unwrap();
     let scope_ambig = format!(
-        r#"{{"mode":"lab","targets":["localhost","127.0.0.1"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://localhost:{port_ambig}","http://127.0.0.1:{port_ambig}"],"pacing":{{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":1,"max_delay_ms":10,"seed":1}},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}}"#
+        r#"{{"mode":"lab","targets":["alpha","beta"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://127.0.0.1:{port_ambig}","http://{canary}.alpha.invalid:{port_ambig}","http://{canary}.beta.invalid:{port_ambig}"],"pacing":{{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":1,"max_delay_ms":10,"seed":1}},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}}"#
     );
     std::fs::write(dir_ambig.join("scope.json"), &scope_ambig).unwrap();
 
     let mut log_p = AuditLog::open_with_terms(
         &dir_ambig.join("audit.jsonl"),
-        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &["alpha".to_string(), "beta".to_string()],
     )
     .unwrap();
     log_p
         .append_pacing(&PacingRecord {
-            origin: format!("http://localhost:{port_ambig}"),
+            origin: format!("http://{canary}.alpha.invalid:{port_ambig}"),
             origin_class: OriginClass::Connect,
             actual_delay_ms: 1,
             enforced_delay_ms: 1,
@@ -800,7 +801,7 @@ fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_
 
     log_p
         .append_timeout(&TimeoutAudit {
-            origin: format!("http://localhost:{port_ambig}"),
+            origin: format!("http://{canary}.alpha.invalid:{port_ambig}"),
             origin_class: OriginClass::Connect,
             phase: TimeoutPhase::Response,
             timeout_secs: 1,
@@ -818,10 +819,15 @@ fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_
         .output()
         .unwrap();
     assert!(!out_ambig.status.success());
+    let stdout = String::from_utf8_lossy(&out_ambig.stdout);
     let stderr = String::from_utf8_lossy(&out_ambig.stderr);
     assert!(
         stderr.contains("invalid audit record"),
         "expected InvalidAudit error, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains(canary) && !stderr.contains(canary),
+        "ambiguous timeout error echoed canary: stdout={stdout} stderr={stderr}"
     );
     assert_eq!(
         listener_ambig.accept().unwrap_err().kind(),
@@ -830,4 +836,65 @@ fn cli_connect_ambiguous_redacted_timeout_fails_closed_while_typed_pacing_keeps_
     );
 
     let _ = std::fs::remove_dir_all(&dir_ambig);
+}
+
+#[test]
+fn cli_connect_nomatch_redacted_timeout_fails_closed_without_echoing_canary() {
+    use genesis::audit::{TimeoutAudit, TimeoutPhase};
+    use genesis::pacing::OriginClass;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let canary = concat!("nomatch-tmo-", "canary-89");
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-f1c-redacted-timeout-nomatch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scope = format!(
+        r#"{{"mode":"lab","targets":["alpha"],"transport":{{"kind":"direct"}},"command_policy":"non_destructive","connect_allowlist":["http://127.0.0.1:{port}"],"pacing":{{"max_requests":5,"max_requests_per_origin":5,"min_delay_ms":1,"max_delay_ms":10,"seed":1}},"max_timeout_secs":5,"max_steps":5,"max_output_bytes":4096,"dry_run":false}}"#
+    );
+    std::fs::write(dir.join("scope.json"), &scope).unwrap();
+
+    let mut log =
+        AuditLog::open_with_terms(&dir.join("audit.jsonl"), &["alpha".to_string()]).unwrap();
+    log.append_timeout(&TimeoutAudit {
+        origin: format!("http://{canary}.alpha.invalid:80"),
+        origin_class: OriginClass::Connect,
+        phase: TimeoutPhase::Response,
+        timeout_secs: 1,
+        backoff_level: 1,
+    })
+    .unwrap();
+    drop(log);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "connect",
+            dir.to_str().unwrap(),
+            &format!("http://127.0.0.1:{port}/check"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid audit record"),
+        "expected InvalidAudit error, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains(canary) && !stderr.contains(canary),
+        "no-match timeout error echoed canary: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "must fail closed before any network connection"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
