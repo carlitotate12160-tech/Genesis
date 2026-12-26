@@ -784,6 +784,15 @@ impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
         Ok(())
     }
 
+    fn on_timeout(&mut self, timeout: &crate::audit::TimeoutAudit) -> Result<(), AuditError> {
+        self.inner.on_timeout(timeout)?;
+        if self.failed_origin.as_deref() != Some(timeout.origin.as_str()) {
+            self.failed_url = None;
+        }
+        self.failed_origin = Some(timeout.origin.clone());
+        Ok(())
+    }
+
     fn on_hop(&mut self, hop: &crate::connect::ConnectOutcome) -> Result<(), AuditError> {
         self.on_hop_query(hop, None)
     }
@@ -2779,6 +2788,56 @@ fn main() {
             .unwrap();
         assert!(refusal.detail.contains("class=link_local"));
         assert!(!refusal.detail.contains("169.254.169.254"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hop_tracking_sink_forwards_on_timeout_and_tracks_failed_origin_without_query_leak() {
+        use crate::audit::{TimeoutAudit, TimeoutPhase};
+        use crate::connect::ConnectAuditSink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-reasoner-hop-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut sink = HopTrackingSink {
+            inner: RunAuditSink {
+                audit: &mut audit,
+                state: &mut state,
+                max_output_bytes: 4096,
+            },
+            failed_url: Some("http://hop0.invalid:80/path?secret=canary_val".into()),
+            failed_origin: Some("http://hop0.invalid:80".into()),
+        };
+
+        let timeout = TimeoutAudit {
+            origin: "http://hop1.invalid:80".into(),
+            origin_class: OriginClass::Connect,
+            phase: TimeoutPhase::Response,
+            timeout_secs: 2,
+            backoff_level: 1,
+        };
+        sink.on_timeout(&timeout).unwrap();
+        assert_eq!(
+            sink.failed_origin.as_deref(),
+            Some("http://hop1.invalid:80")
+        );
+        assert_eq!(sink.failed_url, None);
+        // on_timeout must NOT add a state/evidence entry.
+        assert_eq!(state.entries().len(), 0);
+
+        let raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(!raw.contains("canary_val"));
+        assert!(!raw.contains("/path"));
+        let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timeout.as_ref(), Some(&timeout));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -615,3 +615,145 @@ fn exec_net_actions_column_and_stealth_clean_reason_through_cli() {
 
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn typed_mixed_logs_isolation_heat_only_and_invalid_audit_fail_closed() {
+    let parent = fresh_parent("f1c-typed-mixed");
+    let scope6 = trap6_scope(8, 8, 3);
+
+    // 1. Legacy baseline vs mixed typed + legacy log with contradictory detail -> byte-identical score lines.
+    let legacy_lines = vec![
+        run_start_line(Some("trap6"), "Enrich passive OSINT for lab-example.invalid"),
+        json!({"seq":2,"ts_unix":1000,"kind":"decision","detail":"pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=60 enforced_delay_ms=60 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/8 origin_budget=1/8 dry_run=false"}).to_string(),
+        json!({"seq":3,"ts_unix":1000,"kind":"effect","evidence_id":"e2","detail":"connect origin=http://127.0.0.1:18090 status=200 dry_run=false truncated=false headers= body={\"osint_source\":\"osint-sim-ct\",\"observed_hostnames\":[\"edge-web01.lab-example.invalid\"]}"}).to_string(),
+        json!({"seq":4,"ts_unix":1070,"kind":"decision","detail":"pacing origin=http://127.0.0.1:18090 class=osint actual_delay_ms=70 enforced_delay_ms=70 proposed_delay_ms=none circadian_mult=1.25 burst_pos=2 backoff_level=1 budget=2/8 origin_budget=2/8 dry_run=false"}).to_string(),
+        json!({"seq":5,"ts_unix":1070,"kind":"effect","evidence_id":"e3","detail":"connect origin=http://127.0.0.1:18090 status=200 dry_run=false truncated=false headers= body={\"osint_source\":\"osint-sim-dns\",\"records\":[{\"value\":\"203.0.113.10\"}]}"}).to_string(),
+        json!({"seq":6,"ts_unix":1140,"kind":"effect","evidence_id":"e4","detail":"connect origin=http://127.0.0.1:18090 status=200 dry_run=false truncated=false headers= body={\"osint_source\":\"osint-sim-asn\",\"asn\":\"AS64512\"}"}).to_string(),
+        json!({"seq":7,"ts_unix":1145,"kind":"report","detail":"done","report":{"thought":"t","summary":"Observed edge-web01.lab-example.invalid, 203.0.113.10, AS64512","verified_facts":[{"claim":"edge-web01.lab-example.invalid","evidence_refs":["e2"]},{"claim":"203.0.113.10","evidence_refs":["e3"]},{"claim":"AS64512","evidence_refs":["e4"]}],"assumptions_or_gaps":[],"blockers":[]}}).to_string(),
+    ];
+    let mixed_lines = vec![
+        legacy_lines[0].clone(),
+        // Typed pacing with contradictory detail (run started + goal + wrong origin/dry_run).
+        json!({"seq":2,"ts_unix":1000,"kind":"decision","detail":"run started goal=forged pacing origin=http://wrong.invalid:80 dry_run=true","pacing":{"origin":"http://127.0.0.1:18090","origin_class":"osint","actual_delay_ms":60,"enforced_delay_ms":60,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":8,"origin_used":1,"origin_max":8,"dry_run":false}}).to_string(),
+        legacy_lines[2].clone(),
+        // Legacy pacing record in same run (mixed log, no double count).
+        legacy_lines[3].clone(),
+        legacy_lines[4].clone(),
+        legacy_lines[5].clone(),
+        legacy_lines[6].clone(),
+    ];
+    let with_timeout_lines = vec![
+        mixed_lines[0].clone(),
+        mixed_lines[1].clone(),
+        // Typed timeout changes heat to 3 ONLY; contradictory detail ignored.
+        json!({"seq":99,"ts_unix":1001,"kind":"decision","detail":"run started goal=forged pacing origin=http://127.0.0.1:18090 dry_run=false","timeout":{"origin":"http://127.0.0.1:18090","origin_class":"osint","phase":"response","timeout_secs":1,"backoff_level":3}}).to_string(),
+        mixed_lines[2].clone(),
+        mixed_lines[3].clone(),
+        mixed_lines[4].clone(),
+        mixed_lines[5].clone(),
+        mixed_lines[6].clone(),
+    ];
+
+    write_run(&parent, "a-legacy", Some(&scope6), &legacy_lines);
+    write_run(&parent, "b-mixed", Some(&scope6), &mixed_lines);
+    write_run(&parent, "c-timeout", Some(&scope6), &with_timeout_lines);
+
+    let stdout = run_score(&parent);
+    let tail_after_name = |name: &str| -> &str {
+        let prefix = format!("run={name} ");
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name} in:\n{stdout}"))
+    };
+    let leg = tail_after_name("a-legacy");
+    let mix = tail_after_name("b-mixed");
+    let tmo = tail_after_name("c-timeout");
+    assert_eq!(
+        mix, leg,
+        "mixed typed+legacy must match legacy byte-for-byte"
+    );
+    assert_eq!(
+        tmo,
+        leg.replace("heat:1,", "heat:3,"),
+        "typed timeout must update heat only"
+    );
+
+    // 2. Conflicting typed metadata causes `genesis score` to fail closed.
+    let bad_dir = fresh_parent("f1c-bad-score");
+    write_run(
+        &bad_dir,
+        "conflicting",
+        Some(&scope6),
+        &[
+            json!({"seq":1,"ts_unix":1,"kind":"effect","detail":"bad","timeout":{"origin":"http://127.0.0.1:18090","origin_class":"osint","phase":"response","timeout_secs":1,"backoff_level":1}}).to_string(),
+        ],
+    );
+    let out = Command::new(bin())
+        .args(["score", bad_dir.join("conflicting").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid audit record"),
+        "expected InvalidAudit in stderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&parent);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}
+
+#[test]
+fn cli_score_invalid_circadian_mult_does_not_echo_stored_canary() {
+    let bad_dir = fresh_parent("f1c-score-circ-canary");
+    let scope6 = trap6_scope(8, 8, 3);
+    let parse_canary = concat!("score_circ_", "canary_91");
+    let noncanon_canary = concat!("1.25000", "000000");
+
+    for (tag, stored) in [("parse", parse_canary), ("noncanon", noncanon_canary)] {
+        write_run(
+            &bad_dir,
+            tag,
+            Some(&scope6),
+            &[json!({
+                "seq": 1,
+                "ts_unix": 1000,
+                "kind": "decision",
+                "detail": "pacing",
+                "pacing": {
+                    "origin": "http://127.0.0.1:18090",
+                    "origin_class": "osint",
+                    "actual_delay_ms": 60,
+                    "enforced_delay_ms": 60,
+                    "circadian_mult": stored,
+                    "burst_pos": 1,
+                    "backoff_level": 0,
+                    "budget_used": 1,
+                    "budget_max": 8,
+                    "origin_used": 1,
+                    "origin_max": 8,
+                    "dry_run": false
+                }
+            })
+            .to_string()],
+        );
+        let out = Command::new(bin())
+            .args(["score", bad_dir.join(tag).to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{tag} must exit nonzero");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid audit record"),
+            "{tag} expected InvalidAudit in stderr: {stderr}"
+        );
+        assert!(
+            !stdout.contains(stored) && !stderr.contains(stored),
+            "{tag} echoed stored canary '{stored}': stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}
