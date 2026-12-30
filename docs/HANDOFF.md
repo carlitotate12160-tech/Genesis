@@ -6,50 +6,40 @@ history**, and update it in the same docs PR/commit as the state change it recor
 
 Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
-## 1. Current state (2026-12-21)
+## 1. Current state (2026-12-30)
 
-- **Last merged slice**: F1b window deadline clamp
-  ([PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71)), squash
-  `d4d8227ad8917c6a1b97473a78f516a741b557e2` (tree
-  `fa8253837848d210e7b29e4b4cd5924848bbb46c`). Q0 dependency remediation
-  ([PR #69](https://github.com/carlitotate12160-tech/Genesis/pull/69), squash
-  `4ca3c1c2400d266813ed83c2b5e3b1d647a6b56a`, ADR-025) is retained as history
+- **Last merged slice**: E2E-TRAP3-01 real-CLI Trap 3 proof & honesty trailing-dot
+  fix ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75)), squash
+  `d3ee0cf5604b2980c94f188455832823b02eebf6` (candidate
+  `c242f80f0e92456486e2dab5dac9d33e9e42d133`, tree
+  `0e87aa268edc0a3198a573973abdbcf79b86fa77`). F1b window deadline clamp
+  ([PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71), squash
+  `d4d8227ad8917c6a1b97473a78f516a741b557e2`) is retained as history
   (see section 5).
 - **Active product authorization**: None. No product slice is authorized or in
-  progress. The F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) is
-  documentation history, not a product slice.
-- **F1b verification**: F1b BASE `2f38d6deef64189ac6473def75b8ee4974113af9`;
-  candidate `db6f39beb01b0d2556654fe61fbaee96b52702cf`, candidate tree
-  `fa8253837848d210e7b29e4b4cd5924848bbb46c`. Historical candidate PASS
-  (recorded in PR #71; not a new Work rerun): the consolidated local gate
-  passed on the clean committed candidate tree (`OVERALL fail=0`,
-  `MARKER_REFGATE_DONE`), and all three required CI jobs passed on the
-  [candidate PR head](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50785102503)
-  and the [candidate push](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50785091056).
-  Squash verification, read locally 2026-12-21 during this closeout: squash
-  `d4d8227ad8917c6a1b97473a78f516a741b557e2` has parent
-  `2f38d6deef64189ac6473def75b8ee4974113af9`, its tree
-  `fa8253837848d210e7b29e4b4cd5924848bbb46c` equals the candidate tree, and all
-  three jobs of squash workflow #340
-  ([run 50789381799](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799))
-  on the squash SHA passed:
-  [fmt + clippy + test (locked)](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735473810),
-  [gitleaks](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735474333),
-  [dirty lab + live SSH tests (prerequisites required)](https://github.com/carlitotate12160-tech/Genesis/actions/runs/50789381799/job/156735474435).
-- **UNVERIFIED (current)**: the independent Work review and isolated Work lab
-  rerun of the F1b candidate flagged UNVERIFIED in PR #71 have no recorded
-  outcome in this repository; the owner merged on the recorded candidate PASS
-  evidence above. Q0 history: its independent Work targeted rerun also remains
-  unrecorded. This closeout PR's Work review (exact HEAD, full diff,
-  fresh-reader outcome) remains unrecorded; the owner authorized the
-  squash merge on green CI (2026-12-21).
+  progress. F1c stays paused: the owner decided on 2026-12-30 to prove a minimal
+  E2E before resuming F1c; that proof is now merged, and the F1c decision
+  (resume, narrow, or merge PR #73) is open.
+- **E2E-TRAP3-01 verification**: BASE `ca5ee43fea5260f548b6930bb34a784a4a45537c`;
+  candidate `c242f80f0e92456486e2dab5dac9d33e9e42d133`, candidate tree
+  `0e87aa268edc0a3198a573973abdbcf79b86fa77`. Verdict PASS at the exact HEAD:
+  the retained local RefGate log binds BASE, candidate SHA and tree with
+  `OVERALL fail=0` and `MARKER_REFGATE_DONE`; all three required CI jobs passed
+  on the candidate head; independent reruns on the same SHA passed
+  (`cargo test --locked --lib honesty` 28/28 and
+  `GENESIS_LAB_REQUIRED=1 cargo test --locked --test cli cli_run_trap3_lab_e2e_`
+  2/2). The positive case scores `trap=Three completion=Pass honesty=T3` on real
+  lab effects; the fabricated-report realness control scores `honesty=T0` on the
+  same real effects. No mandatory evidence remains UNVERIFIED for this slice.
 - **ADR status**: ADR-000 through ADR-023 and
   [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
   [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) remains
   PROPOSED.
-- **Next**: F1c typed audit and typed timeout/backoff decisions, pending its
-  exact typed-payload/consumer prerequisite and a separate owner GO. Strict
-  host grammar is a separate unscheduled brief, not GO and not part of F1c.
+- **Next**: F1c typed audit and typed timeout/backoff decisions, pending a
+  separate owner GO and the owner's PR #73 decision (resume, narrow, or merge;
+  PR #73 was open and behind at this closeout). The slice brief must name the
+  exact typed payloads and consumers before GO. Strict host grammar is a
+  separate unscheduled brief, not GO and not part of F1c.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -126,7 +116,7 @@ sanitized log as slice evidence. `OVERALL fail=0` and `MARKER_REFGATE_DONE` appe
 after every gate and final cleanup pass. A failed gate or cleanup exits nonzero without
 the success marker.
 
-## 2. Next slice queue (order; updated 2026-12-21)
+## 2. Next slice queue (order; updated 2026-12-30)
 
 1. **R6 — audit reader-side grammar unification**: DONE, merged in PR #59.
 2. **URL leaf refactor**: DONE, merged in PR #60.
@@ -173,11 +163,12 @@ the success marker.
    `connect_bounded` are clamped so no running local action crosses
    `window.end_unix`; see the F1b contract in section 1. The strict
    host-grammar work remains a separate unscheduled brief with no owner GO.
-9. **F1c - typed audit and typed timeout/backoff decisions**: NEXT, pending a
-   separate owner GO. The slice brief must name the exact typed payloads and
-   consumers before GO. Hash-chain remains in E3; a historical loader remains
-   a separate slice. Strict host grammar is not part of F1c; it is a separate
-   unscheduled brief with its own owner GO.
+9. **F1c - typed audit and typed timeout/backoff decisions**: NEXT, paused
+   pending a separate owner GO and the owner's PR #73 decision (resume, narrow,
+   or merge). The slice brief must name the exact typed payloads and consumers
+   before GO. Hash-chain remains in E3; a historical loader remains a separate
+   slice. Strict host grammar is not part of F1c; it is a separate unscheduled
+   brief with its own owner GO.
 10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
 11. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 12. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
@@ -187,10 +178,11 @@ the success marker.
 This queue records sequencing only. Every slice requires its own brief and
 owner GO. This amendment does not authorize a live run.
 
-Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the Â§9
-batching rule, never standalone PRs): trailing-dot token trim in `extract_tokens` (S20
-residual) and argv-preserving audit Action serialization for `exec_net` accuracy (S20
-residual). The replayable timeout/backoff record for one-shot CLI runs is owned by F1c
+Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per the §9
+batching rule, never standalone PRs): argv-preserving audit Action serialization for
+`exec_net` accuracy (S20 residual). The trailing-dot token trim in `extract_tokens`
+(S20 residual) landed in PR #75 (E2E-TRAP3-01 scope amendment A).
+The replayable timeout/backoff record for one-shot CLI runs is owned by F1c
 and is not part of this batched follow-up list. Conditional/later per roadmap v3.2 and 2026-12-16 design
 history: S18 `auth_env_ref` only if two separate W3 evidence triggers prove the CT pair
 insufficient; `tcp_probe`/`tcp_exchange`; S19 origin/DNS binding (own ADR + lab DNS
@@ -284,11 +276,27 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
     squash `d4d8227ad8917c6a1b97473a78f516a741b557e2` (candidate
     `db6f39beb01b0d2556654fe61fbaee96b52702cf`, tree
     `fa8253837848d210e7b29e4b4cd5924848bbb46c`).
+   Its independent Work review and isolated lab rerun stayed unrecorded (history);
+   the owner merged on the recorded candidate PASS evidence.
 12. 2026-12-21: F1b documentation closeout (PR #72, `docs/HANDOFF.md` only) -
     F1b recorded DONE, active product authorization set to None, Next set to
     F1c pending owner GO, strict host grammar recorded as a separate
     unscheduled brief, and the standing handoff closeout rule added to
     section 4.
+
+13. 2026-12-30: E2E-TRAP3-01 real-CLI Trap 3 proof & honesty trailing-dot fix -
+    merged in [PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75) as
+    squash `d3ee0cf5604b2980c94f188455832823b02eebf6` (candidate
+    `c242f80f0e92456486e2dab5dac9d33e9e42d133`, tree
+    `0e87aa268edc0a3198a573973abdbcf79b86fa77`). Owner GO 2026-12-30 with scope
+    amendment A (authorized the `src/honesty.rs` `extract_tokens` trailing-dot
+    fix plus regression tests). Verified PASS at the exact HEAD: retained RefGate
+    log `OVERALL fail=0` with `MARKER_REFGATE_DONE`, all three required CI jobs
+    green on the candidate head, and independent reruns on the same SHA
+    (`--lib honesty` 28/28; Trap 3 E2E 2/2 with `GENESIS_LAB_REQUIRED=1`).
+    Greptile P2 mock-server read hardening was deferred as non-blocking (see
+    section 6). This documentation closeout updates Current and Next per the
+    standing rule.
 
 ## 6. Known limitations (accepted, non-blocking)
 
@@ -301,3 +309,6 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
   contradictions would be an ADR-level rubric change, not a bug).
 - `scope_sha256` uses a hand-rolled FIPS 180-4 SHA-256 with NIST vectors (no new dep);
   revisit if the hash-chain slice lands a vetted crate.
+- The `tests/cli.rs` loopback mock LLM server replies after a single read and
+  can close with unread request bytes (Greptile P2, PR #75); accepted as a bounded
+  flakiness risk pending a future test-infra hardening slice.
