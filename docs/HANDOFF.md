@@ -12,8 +12,10 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 - **Last completed slice**: F1c typed audit and typed timeout/backoff decisions
   ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73); ADR-026
   PROPOSED, owner acceptance pending, section 3).
-- **In progress**: None. The next slice, F2, awaits its own brief and owner GO.
-- **Active product authorization**: None.
+- **In progress**: S19-LAB-01 lab origin policy and audited DNS binding (this PR;
+  ADR-027 PROPOSED; lab-only, no live authorization).
+- **Active product authorization**: None (lab-only S19-LAB-01 execution at pinned
+  BASE; live mode remains unauthorized).
 - **Lab**: 4 containers (`genesis-target`, `genesis-internal-svc`, `genesis-dmz`,
   `genesis-osint-sim`); offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Final v3.2, locked).
