@@ -241,12 +241,21 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
   outcome, and remaining work. Next records the earliest incomplete queue item
   and its authorization state. A completed slice must never remain NEXT. An
   unauthorized slice must be marked pending owner GO, never in progress.
-- **Living status rule (owner direction, 2026-12-30)**: HANDOFF is a living
-  status document, not a merge-only ledger. Section 0 records what is being
-  worked on and its status, and is updated at every state transition (slice
-  start, GO, pause, blocker, merge). Status changes ride the relevant slice PR
-  when one exists; a standalone decision flip is one small docs change. The
-  handoff closeout rule above still applies at merge.
+- **Living status rule (owner direction, 2026-12-30, tightened same day)**:
+  HANDOFF is a living status document, not a merge-only ledger. Section 0
+  records what is being worked on and its status, updated at every state
+  transition. Every slice PR carries its own HANDOFF rider commit: the status
+  flip when the slice starts, and the full closeout (Current, Next, queue, and
+  history entries for that slice) before merge. The rider records the PR
+  number, candidate head SHA, and verified outcome; it does not wait for the
+  squash SHA, which stays discoverable via the PR. `docs/HANDOFF.md` is a
+  normal allowed path in every slice brief, limited to that slice's status and
+  closeout entries. CI verifies the rider in the same run and the squash merge
+  applies it atomically; no standalone post-merge closeout PR is created.
+  A standalone docs change remains only for an owner decision with no open
+  slice PR (pause, resume, GO), and consecutive decision flips are batched into
+  one change. The rider satisfies the handoff closeout rule above; slice purity
+  is not a reason to split a closeout into its own PR.
 - **One owner go per slice**, upfront, via the approved brief (allowed files, new
   deps, new scope fields). No per-step approvals inside a slice; genuine STOP codes
   only (brief Â§6).
