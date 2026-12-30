@@ -6,6 +6,20 @@ history**, and update it in the same docs PR/commit as the state change it recor
 
 Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
+## 0. Status (live; updated at every state transition)
+
+- **Now**: F1c typed audit and typed timeout/backoff decisions - RESUMED
+  (owner-delegated PM decision, 2026-12-30). PR #73 branch update to current
+  main is handed to the IDE; then full gates + CI, Work delta review, owner
+  merge. Status: in progress (IDE).
+- **Next after F1c**: F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding (own
+  brief + owner GO required).
+- **Pending owner decisions**: live pilot mode (announced vs blind) and E4
+  pre-registered thresholds remain open (section 3); no new blocker.
+- **Last merged**: E2E-TRAP3-01 ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75),
+  squash `d3ee0cf`) and its closeout
+  ([PR #76](https://github.com/carlitotate12160-tech/Genesis/pull/76), squash `0644765`).
+
 ## 1. Current state (2026-12-30)
 
 - **Last merged slice**: E2E-TRAP3-01 real-CLI Trap 3 proof & honesty trailing-dot
@@ -16,10 +30,11 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   ([PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71), squash
   `d4d8227ad8917c6a1b97473a78f516a741b557e2`) is retained as history
   (see section 5).
-- **Active product authorization**: None. No product slice is authorized or in
-  progress. F1c stays paused: the owner decided on 2026-12-30 to prove a minimal
-  E2E before resuming F1c; that proof is now merged, and the F1c decision
-  (resume, narrow, or merge PR #73) is open.
+- **Active product authorization**: F1c typed audit and typed timeout/backoff
+  decisions, RESUMED by owner-delegated PM decision on 2026-12-30 after the
+  E2E-first precondition was met and merged. Execution path: update PR #73 to
+  current main, full gates + CI, Work delta review, owner merge. No other
+  product slice is authorized or in progress.
 - **E2E-TRAP3-01 verification**: BASE `ca5ee43fea5260f548b6930bb34a784a4a45537c`;
   candidate `c242f80f0e92456486e2dab5dac9d33e9e42d133`, candidate tree
   `0e87aa268edc0a3198a573973abdbcf79b86fa77`. Verdict PASS at the exact HEAD:
@@ -35,11 +50,9 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
   [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) remains
   PROPOSED.
-- **Next**: F1c typed audit and typed timeout/backoff decisions, pending a
-  separate owner GO and the owner's PR #73 decision (resume, narrow, or merge;
-  PR #73 was open and behind at this closeout). The slice brief must name the
-  exact typed payloads and consumers before GO. Strict host grammar is a
-  separate unscheduled brief, not GO and not part of F1c.
+- **Next**: F1c is resumed (section 0). After F1c, F2 - W3 OSINT Lab -> live +
+  S19 Origin/DNS Binding, pending its own brief and owner GO. Strict host
+  grammar is a separate unscheduled brief, not GO and not part of F1c.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -163,12 +176,12 @@ the success marker.
    `connect_bounded` are clamped so no running local action crosses
    `window.end_unix`; see the F1b contract in section 1. The strict
    host-grammar work remains a separate unscheduled brief with no owner GO.
-9. **F1c - typed audit and typed timeout/backoff decisions**: NEXT, paused
-   pending a separate owner GO and the owner's PR #73 decision (resume, narrow,
-   or merge). The slice brief must name the exact typed payloads and consumers
-   before GO. Hash-chain remains in E3; a historical loader remains a separate
-   slice. Strict host grammar is not part of F1c; it is a separate unscheduled
-   brief with its own owner GO.
+9. **F1c - typed audit and typed timeout/backoff decisions**: IN PROGRESS,
+   resumed 2026-12-30 (owner-delegated PM decision). PR #73 branch update to
+   current main, then full gates + CI, Work delta review, owner merge. The
+   slice brief names the typed payloads and consumers. Hash-chain remains in
+   E3; a historical loader remains a separate slice. Strict host grammar is not
+   part of F1c; it is a separate unscheduled brief with its own owner GO.
 10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
 11. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 12. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
@@ -216,6 +229,12 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
   outcome, and remaining work. Next records the earliest incomplete queue item
   and its authorization state. A completed slice must never remain NEXT. An
   unauthorized slice must be marked pending owner GO, never in progress.
+- **Living status rule (owner direction, 2026-12-30)**: HANDOFF is a living
+  status document, not a merge-only ledger. Section 0 records what is being
+  worked on and its status, and is updated at every state transition (slice
+  start, GO, pause, blocker, merge). Status changes ride the relevant slice PR
+  when one exists; a standalone decision flip is one small docs change. The
+  handoff closeout rule above still applies at merge.
 - **One owner go per slice**, upfront, via the approved brief (allowed files, new
   deps, new scope fields). No per-step approvals inside a slice; genuine STOP codes
   only (brief Â§6).
