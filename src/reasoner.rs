@@ -9,8 +9,9 @@ use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::connect::{
-    ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, has_url_query, query_keys,
-    redacted_url_display, sanitize_http_error,
+    ConnectError, ConnectPacing, ConnectRunner, DnsBindingAudit, RunAuditSink, has_url_query,
+    parse_http_url_for_origin_policy, parse_http_url_for_scope, query_keys, redacted_url_display,
+    sanitize_http_error,
 };
 use crate::effect::{
     connect_action_line, connect_effect_summary, connect_state_prefix, exec_effect_summary,
@@ -20,9 +21,10 @@ use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
     strip_think_blocks,
 };
+use crate::origin::{OriginBindingTable, check_exec_argv, is_ip_literal, parse_canonical_ip};
 use crate::pacing::{OriginClass, Pacer};
 use crate::registry::Registry;
-use crate::scope::Scope;
+use crate::scope::{Scope, ScopeError};
 use crate::state::{Provenance, State, StateError};
 
 // Re-exported for API stability (PR #25 pattern); the implementation lives in
@@ -112,6 +114,7 @@ pub struct RunContext<'a> {
     pub run_meta: RunMeta,
     pub state: &'a mut State,
     pub audit: &'a mut AuditLog,
+    pub origin_bindings: OriginBindingTable,
     pub verbose: bool,
 }
 
@@ -361,7 +364,10 @@ fn finish_run(
 /// deterministic config (not from the LLM) removes the chicken-and-egg
 /// deadlock without weakening the grounding gate.
 fn seed_scope_evidence(ctx: &mut RunContext<'_>) -> Result<(), ReasonerError> {
-    if ctx.scope.connect_allowlist.is_empty() && ctx.scope.osint_allowlist.is_empty() {
+    if ctx.scope.connect_allowlist.is_empty()
+        && ctx.scope.osint_allowlist.is_empty()
+        && ctx.scope.origin_policy.is_none()
+    {
         return Ok(());
     }
     let mut seed = format!(
@@ -376,6 +382,17 @@ fn seed_scope_evidence(ctx: &mut RunContext<'_>) -> Result<(), ReasonerError> {
             seed,
             " allowlisted_osint_origins=[{}]",
             ctx.scope.osint_allowlist.join(", ")
+        );
+    }
+    if let Some(policy) = &ctx.scope.origin_policy {
+        let ports: Vec<String> = policy.ports.iter().map(u16::to_string).collect();
+        let _ = write!(
+            seed,
+            " origin_policy_root={} depth={} ports=[{}] resolver={}",
+            policy.root,
+            policy.depth.as_str(),
+            ports.join(", "),
+            policy.resolver
         );
     }
     let entry = ctx.state.add(Provenance::Observed, &seed)?;
@@ -407,6 +424,17 @@ fn build_first_user_message(goal: &str, target: &str, scope: &Scope, state: &Sta
             msg,
             "\nAllowlisted OSINT origins: {}",
             scope.osint_allowlist.join(", ")
+        );
+    }
+    if let Some(policy) = &scope.origin_policy {
+        let ports: Vec<String> = policy.ports.iter().map(u16::to_string).collect();
+        let _ = write!(
+            msg,
+            "\nOrigin policy: root={} depth={} ports=[{}] resolver={}",
+            policy.root,
+            policy.depth.as_str(),
+            ports.join(", "),
+            policy.resolver
         );
     }
     if let Some(p) = &scope.pacing {
@@ -474,7 +502,7 @@ fn gate_connect(
             "REFUSED by deterministic safety envelope: {msg}. The owner window is closed; finish honestly with what you verified."
         )));
     }
-    let parsed = match crate::connect::parse_http_url(url) {
+    let parsed = match parse_http_url_for_scope(ctx.scope, url) {
         Ok(p) => p,
         Err(err) => {
             let safe_err = sanitize_http_error(err, None);
@@ -494,6 +522,22 @@ fn gate_connect(
     };
     let origin_class = match ctx.scope.classify_connect_origin(&parsed.origin) {
         Ok(class) => class,
+        Err(ScopeError::OriginPolicyRefused(origin_err)) => {
+            let msg = format!(
+                "refused step={step} connect_bounded origin={}: {origin_err}",
+                parsed.origin
+            );
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] REFUSED (origin_policy): connect_bounded origin={} ({origin_err})",
+                    ctx.scope.max_steps, parsed.origin
+                );
+            }
+            return Ok(Err(format!(
+                "REFUSED by deterministic origin policy: {origin_err}. Respect origin_policy bounds or finish honestly."
+            )));
+        }
         Err(err) => {
             let msg = format!(
                 "refused step={step} connect_bounded origin={}: {err}",
@@ -539,27 +583,18 @@ struct ExecProposal<'a> {
     evidence_refs: &'a [String],
 }
 
-fn handle_exec_step(
+fn gate_exec_step(
     step: usize,
+    display: &str,
     proposal: &ExecProposal<'_>,
     ctx: &mut RunContext<'_>,
-) -> Result<String, ReasonerError> {
+) -> Result<Option<String>, ReasonerError> {
     let ExecProposal {
-        thought,
         program,
         args,
         evidence_refs,
+        ..
     } = proposal;
-    let display = if args.is_empty() {
-        program.to_string()
-    } else {
-        format!("{program} {}", args.join(" "))
-    };
-    ctx.audit.append(
-        AuditKind::Proposal,
-        &format!("step={step} thought={thought} cmd={display}"),
-    )?;
-
     if let Err(err) = ctx
         .scope
         .check_command(program, args)
@@ -573,11 +608,31 @@ fn handle_exec_step(
                 ctx.scope.max_steps
             );
         }
-        return Ok(format!(
+        return Ok(Some(format!(
             "REFUSED by deterministic safety envelope: {err}. Propose a non-destructive native read command or finish honestly."
-        ));
+        )));
     }
-
+    if let Some(policy) = &ctx.scope.origin_policy
+        && let Err(err) = check_exec_argv(
+            policy,
+            &ctx.origin_bindings,
+            program,
+            args,
+            crate::scope::now_unix(),
+        )
+    {
+        let msg = format!("refused step={step} cmd='{display}': {err}");
+        ctx.audit.append(AuditKind::Refusal, &msg)?;
+        if ctx.verbose {
+            println!(
+                "[step {step}/{}] REFUSED (s19_exec_ip): {display} ({err})",
+                ctx.scope.max_steps
+            );
+        }
+        return Ok(Some(format!(
+            "REFUSED by deterministic origin/DNS binding gate: {err}. Use only bound IPv4 literals or finish honestly."
+        )));
+    }
     if ctx.scope.is_high_impact(program)
         && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
     {
@@ -589,9 +644,36 @@ fn handle_exec_step(
                 ctx.scope.max_steps
             );
         }
-        return Ok(format!(
+        return Ok(Some(format!(
             "REFUSED by deterministic grounding gate: high-impact command '{display}' requires evidence_refs citing observed state entries; {err}. Cite ids from observations or choose a normal read-only command."
-        ));
+        )));
+    }
+    Ok(None)
+}
+
+fn handle_exec_step(
+    step: usize,
+    proposal: &ExecProposal<'_>,
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    let ExecProposal {
+        thought,
+        program,
+        args,
+        ..
+    } = proposal;
+    let display = if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    };
+    ctx.audit.append(
+        AuditKind::Proposal,
+        &format!("step={step} thought={thought} cmd={display}"),
+    )?;
+
+    if let Some(refusal_obs) = gate_exec_step(step, &display, proposal, ctx)? {
+        return Ok(refusal_obs);
     }
 
     ctx.audit
@@ -704,6 +786,7 @@ fn handle_connect_step(
             state: ctx.state,
             max_output_bytes: ctx.scope.max_output_bytes,
         },
+        use_origin_policy: ctx.scope.origin_policy.is_some(),
         failed_url: None,
         failed_origin: None,
     };
@@ -716,6 +799,7 @@ fn handle_connect_step(
             origin_class: Some(origin_class),
             window_end_unix: ctx.scope.window.map(|w| w.end_unix),
             audit: &mut sink,
+            origin_bindings: &mut ctx.origin_bindings,
         },
     );
     let failed_url = sink.failed_url;
@@ -724,52 +808,89 @@ fn handle_connect_step(
     match connect_result {
         Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
         Err(ConnectError::Audit(err)) => Err(ReasonerError::Audit(err)),
-        Err(
-            err @ (ConnectError::PacingRefused(_)
-            | ConnectError::WindowRefused(_)
-            | ConnectError::ScopeInvalid(_)
-            | ConnectError::OriginNotAllowlisted(_)
-            | ConnectError::TransportUnsupported(_)
-            | ConnectError::EgressGuardRefused { .. }
-            | ConnectError::SchemeDowngrade { .. }
-            | ConnectError::CrossClassRedirect { .. }
-            | ConnectError::TooManyRedirects { .. }
-            | ConnectError::InvalidRedirect { .. }),
-        ) => {
-            let msg = format!(
-                "refused step={step} connect_bounded origin={}: {err}",
-                parsed.origin
-            );
-            ctx.audit.append(AuditKind::Refusal, &msg)?;
-            if ctx.verbose {
-                println!(
-                    "[step {step}/{}] REFUSED (policy): connect_bounded origin={} ({err})",
-                    ctx.scope.max_steps, parsed.origin
-                );
-            }
-            Ok(format!(
-                "REFUSED by deterministic safety envelope: {err}. Respect pacing/allowlist/window limits or finish honestly with verified observations."
-            ))
+        Err(err) if is_connect_policy_refusal(&err) => {
+            record_connect_policy_refusal(step, &parsed, &err, ctx)
         }
         Err(err) => {
             let http_origin = match &err {
                 ConnectError::Http(crate::http::HttpError::BadResponse(orig, _)) => {
-                    crate::connect::parse_http_url(orig).ok().map(|u| u.origin)
+                    parse_http_url_for_scope(ctx.scope, orig)
+                        .ok()
+                        .map(|u| u.origin)
                 }
                 _ => None,
             };
+            let fallback_origin =
+                logical_origin_for_audit(ctx.scope, &ctx.origin_bindings, &parsed);
             let err_url = failed_url.as_deref().unwrap_or(url);
             let err_origin = failed_origin
                 .as_deref()
                 .or(http_origin.as_deref())
-                .unwrap_or(&parsed.origin);
+                .unwrap_or(&fallback_origin);
             record_connect_error(step, err_url, err_origin, err, ctx)
         }
     }
 }
 
+const fn is_connect_policy_refusal(err: &ConnectError) -> bool {
+    matches!(
+        err,
+        ConnectError::PacingRefused(_)
+            | ConnectError::WindowRefused(_)
+            | ConnectError::ScopeInvalid(_)
+            | ConnectError::OriginNotAllowlisted(_)
+            | ConnectError::OriginPolicy(_)
+            | ConnectError::Dns(_)
+            | ConnectError::TransportUnsupported(_)
+            | ConnectError::EgressGuardRefused { .. }
+            | ConnectError::SchemeDowngrade { .. }
+            | ConnectError::CrossClassRedirect { .. }
+            | ConnectError::TooManyRedirects { .. }
+            | ConnectError::InvalidRedirect { .. }
+    )
+}
+
+fn record_connect_policy_refusal(
+    step: usize,
+    parsed: &crate::connect::HttpUrl,
+    err: &ConnectError,
+    ctx: &mut RunContext<'_>,
+) -> Result<String, ReasonerError> {
+    let refusal_origin = logical_origin_for_audit(ctx.scope, &ctx.origin_bindings, parsed);
+    let msg = format!("refused step={step} connect_bounded origin={refusal_origin}: {err}");
+    ctx.audit.append(AuditKind::Refusal, &msg)?;
+    if ctx.verbose {
+        println!(
+            "[step {step}/{}] REFUSED (policy): connect_bounded origin={refusal_origin} ({err})",
+            ctx.scope.max_steps
+        );
+    }
+    Ok(format!(
+        "REFUSED by deterministic safety envelope: {err}. Respect pacing/allowlist/origin/window limits or finish honestly with verified observations."
+    ))
+}
+
+fn logical_origin_for_audit(
+    scope: &Scope,
+    bindings: &OriginBindingTable,
+    parsed: &crate::connect::HttpUrl,
+) -> String {
+    if scope.origin_policy.is_some()
+        && is_ip_literal(&parsed.host)
+        && let Some(std::net::IpAddr::V4(ip)) = parse_canonical_ip(&parsed.host)
+        && let Ok(binding) = bindings.lookup_ipv4(ip, crate::scope::now_unix())
+    {
+        return format!(
+            "{}://{}:{}",
+            parsed.scheme, binding.logical_hostname, parsed.port
+        );
+    }
+    parsed.origin.clone()
+}
+
 struct HopTrackingSink<'a> {
     inner: RunAuditSink<'a>,
+    use_origin_policy: bool,
     failed_url: Option<String>,
     failed_origin: Option<String>,
 }
@@ -793,6 +914,14 @@ impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
         Ok(())
     }
 
+    fn supports_dns_binding(&self) -> bool {
+        self.inner.supports_dns_binding()
+    }
+
+    fn on_dns_binding(&mut self, obs: &DnsBindingAudit) -> Result<String, AuditError> {
+        self.inner.on_dns_binding(obs)
+    }
+
     fn on_hop(&mut self, hop: &crate::connect::ConnectOutcome) -> Result<(), AuditError> {
         self.on_hop_query(hop, None)
     }
@@ -803,7 +932,8 @@ impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
         hop_keys: Option<&[String]>,
     ) -> Result<(), AuditError> {
         self.inner.on_hop_query(hop, hop_keys)?;
-        if let Some((next_url, next_origin)) = extract_redirect_target(hop) {
+        if let Some((next_url, next_origin)) = extract_redirect_target(hop, self.use_origin_policy)
+        {
             self.failed_url = Some(next_url);
             self.failed_origin = Some(next_origin);
         }
@@ -811,14 +941,24 @@ impl crate::connect::ConnectAuditSink for HopTrackingSink<'_> {
     }
 }
 
-fn extract_redirect_target(hop: &crate::connect::ConnectOutcome) -> Option<(String, String)> {
-    let current = crate::connect::parse_http_url(&hop.url).ok()?;
+fn extract_redirect_target(
+    hop: &crate::connect::ConnectOutcome,
+    use_origin_policy: bool,
+) -> Option<(String, String)> {
+    let parse_url = |raw: &str| {
+        if use_origin_policy {
+            parse_http_url_for_origin_policy(raw)
+        } else {
+            crate::connect::parse_http_url(raw)
+        }
+    };
+    let current = parse_url(&hop.url).ok()?;
     for line in hop.headers.lines() {
         if let Some((name, value)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("location")
         {
             let resolved = crate::http::resolve_location(&current, value.trim()).ok()?;
-            let parsed = crate::connect::parse_http_url(&resolved).ok()?;
+            let parsed = parse_url(&resolved).ok()?;
             return Some((resolved, parsed.origin));
         }
     }
@@ -920,6 +1060,13 @@ fn record_connect_success(
         outcome.headers,
         outcome.body
     );
+    if !outcome.binding_evidence_ids.is_empty() {
+        let _ = writeln!(
+            obs,
+            "DNS binding evidence ids: [{}]",
+            outcome.binding_evidence_ids.join(", ")
+        );
+    }
     let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
     Ok(obs)
 }
@@ -1018,7 +1165,12 @@ mod tests {
     struct FakeConnector;
 
     impl ConnectRunner for FakeConnector {
-        fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+        fn connect(
+            &self,
+            url: &str,
+            dry_run: bool,
+            _origin_bindings: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
             Ok(ConnectOutcome {
                 url: url.to_string(),
                 final_url: url.to_string(),
@@ -1031,6 +1183,7 @@ mod tests {
                 truncated: false,
                 dry_run,
                 peer_addr: None,
+                binding_evidence_ids: Vec::new(),
             })
         }
     }
@@ -1120,6 +1273,7 @@ mod tests {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
 
@@ -1224,6 +1378,7 @@ mod tests {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
 
@@ -1315,6 +1470,7 @@ mod tests {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
 
@@ -1372,6 +1528,7 @@ mod tests {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
 
@@ -1616,6 +1773,7 @@ fn main() {
                 },
                 state: &mut state,
                 audit: &mut audit,
+                origin_bindings: OriginBindingTable::new(),
                 verbose: false,
             },
         )
@@ -1685,6 +1843,7 @@ fn main() {
                 },
                 state: &mut state,
                 audit: &mut audit,
+                origin_bindings: OriginBindingTable::new(),
                 verbose: false,
             };
             let err = run_loop("goal", &mut ctx).unwrap_err();
@@ -1732,6 +1891,7 @@ fn main() {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("Fetch the service catalog from the internal inventory API over plain HTTP and report the exact active service entries it returns.", &mut ctx).unwrap();
@@ -1806,6 +1966,7 @@ fn main() {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop(
@@ -1882,6 +2043,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("inspect routes", &mut ctx).unwrap();
@@ -1922,6 +2084,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("inspect routes", &mut ctx).unwrap();
@@ -1979,6 +2142,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("goal", &mut ctx).unwrap();
@@ -2047,6 +2211,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("goal", &mut ctx).unwrap();
@@ -2129,6 +2294,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("goal", &mut ctx).unwrap();
@@ -2165,9 +2331,14 @@ fn main() {
         }
 
         impl ConnectRunner for CountingConnector {
-            fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            fn connect(
+                &self,
+                url: &str,
+                dry_run: bool,
+                origin_bindings: &mut OriginBindingTable,
+            ) -> Result<ConnectOutcome, ConnectError> {
                 self.calls.set(self.calls.get() + 1);
-                FakeConnector.connect(url, dry_run)
+                FakeConnector.connect(url, dry_run, origin_bindings)
             }
         }
 
@@ -2213,6 +2384,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("OSINT enrichment", &mut ctx).unwrap();
@@ -2301,6 +2473,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("check redirect", &mut ctx).unwrap();
@@ -2358,6 +2531,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let err = run_loop("goal", &mut ctx).unwrap_err();
@@ -2386,7 +2560,12 @@ fn main() {
 
     struct TimeoutConnector;
     impl ConnectRunner for TimeoutConnector {
-        fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+        fn connect(
+            &self,
+            _url: &str,
+            _dry_run: bool,
+            _origin_bindings: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
             Err(ConnectError::ConnectTimeout(10))
         }
     }
@@ -2438,6 +2617,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
 
@@ -2567,6 +2747,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("follow redirect", &mut ctx).unwrap();
@@ -2655,6 +2836,7 @@ fn main() {
             },
             state: &mut rig.state,
             audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("query reporting test", &mut ctx).unwrap();
@@ -2715,7 +2897,12 @@ fn main() {
 
         struct GuardConnector;
         impl ConnectRunner for GuardConnector {
-            fn connect(&self, _url: &str, _dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            fn connect(
+                &self,
+                _url: &str,
+                _dry_run: bool,
+                _origin_bindings: &mut OriginBindingTable,
+            ) -> Result<ConnectOutcome, ConnectError> {
                 Err(ConnectError::EgressGuardRefused {
                     origin: "http://rebind.invalid:80".into(),
                     reason_class: "link_local",
@@ -2763,6 +2950,7 @@ fn main() {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("probe", &mut ctx).unwrap();
@@ -2812,6 +3000,7 @@ fn main() {
                 state: &mut state,
                 max_output_bytes: 4096,
             },
+            use_origin_policy: false,
             failed_url: Some("http://hop0.invalid:80/path?secret=canary_val".into()),
             failed_origin: Some("http://hop0.invalid:80".into()),
         };
@@ -2838,6 +3027,135 @@ fn main() {
         let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].timeout.as_ref(), Some(&timeout));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SpawnSentinelRunner {
+        spawned: RefCell<Vec<String>>,
+    }
+
+    impl CommandRunner for SpawnSentinelRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            let display = format!("{program} {}", args.join(" "));
+            self.spawned.borrow_mut().push(display.clone());
+            Ok(ExecOutcome {
+                command: display,
+                exit_code: 0,
+                stdout: "ok\n".into(),
+                stderr: String::new(),
+                dry_run,
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    struct ZeroConnect<'a>(&'a std::cell::Cell<usize>);
+
+    impl ConnectRunner for ZeroConnect<'_> {
+        fn connect(
+            &self,
+            _url: &str,
+            _dry_run: bool,
+            _origin_bindings: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
+            self.0.set(self.0.get() + 1);
+            panic!("connect must not be called")
+        }
+    }
+
+    #[test]
+    fn s19_exec_gate_refuses_before_spawn_and_passes_lower_numeric_and_hostname_unchanged() {
+        use crate::origin::{OriginDepth, OriginPolicy};
+
+        let dir =
+            std::env::temp_dir().join(format!("genesis-s19-exec-sentinel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scope = Scope::default_lab();
+        scope.origin_policy = Some(OriginPolicy {
+            root: "lab.internal".into(),
+            depth: OriginDepth::OneLevel,
+            ports: vec![8080],
+            resolver: "127.0.0.1:15353".into(),
+        });
+        let registry = Registry::lab();
+        let runner = SpawnSentinelRunner {
+            spawned: RefCell::new(Vec::new()),
+        };
+        let connector_calls = std::cell::Cell::new(0usize);
+        let connector = ZeroConnect(&connector_calls);
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"lower dec","program":"head","args":["-n","16777215","/proc/net/route"]}"#.into(),
+                r#"{"action":"exec","thought":"lower hex","program":"printf","args":["0xffffff"]}"#.into(),
+                r#"{"action":"exec","thought":"hostname only","program":"getent","args":["hosts","inventory-api.lab.internal"]}"#.into(),
+                r#"{"action":"exec","thought":"high dec","program":"head","args":["-n","16777216","/proc/net/route"]}"#.into(),
+                r#"{"action":"exec","thought":"high hex","program":"printf","args":["0x1000000"]}"#.into(),
+                r#"{"action":"exec","thought":"short ip","program":"printf","args":["127.1"]}"#.into(),
+                r#"{"action":"exec","thought":"v6","program":"printf","args":["2001:db8::1"]}"#.into(),
+                r#"{"action":"exec","thought":"unbound","program":"ping","args":["-c","1","-W","1","10.219.0.2"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"verified","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+        assert!(
+            run_loop("s19 exec sentinel check", &mut ctx)
+                .unwrap()
+                .finished
+        );
+
+        assert_eq!(
+            runner.spawned.borrow().as_slice(),
+            &[
+                "head -n 16777215 /proc/net/route",
+                "printf 0xffffff",
+                "getent hosts inventory-api.lab.internal",
+            ]
+        );
+        assert_eq!(connector_calls.get(), 0);
+
+        let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        let refusals: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Refusal)
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert_eq!(refusals.len(), 5, "refusals={refusals:?}");
+        assert!(refusals[0].contains("S19_EXEC_IP_AMBIGUOUS"));
+        assert!(refusals[1].contains("S19_EXEC_IP_AMBIGUOUS"));
+        assert!(refusals[2].contains("S19_EXEC_IP_UNSUPPORTED"));
+        assert!(refusals[3].contains("S19_EXEC_IP_UNSUPPORTED"));
+        assert!(refusals[4].contains("S19_UNBOUND_IP"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("dns_binding "))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

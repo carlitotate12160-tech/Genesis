@@ -8,8 +8,9 @@
 //! via `scope.tls_ca_path`). The request is rebuilt only from a validated URL,
 //! so no request-line/header injection is possible.
 
+use std::net::IpAddr;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::audit::{AuditError, AuditKind, AuditLog, TimeoutAudit, TimeoutPhase};
 use crate::effect::{
@@ -18,17 +19,35 @@ use crate::effect::{
 use crate::http::{
     HttpError, build_request, is_redirect, parse_response_for_connect, resolve_location,
 };
+use crate::origin::{
+    OriginBinding, OriginBindingTable, OriginError, OriginPolicy, is_ip_literal, parse_canonical_ip,
+};
 use crate::pacing::{OffHoursPolicy, OriginClass, Pacer, PacingError, PacingRecord, PacingRequest};
-use crate::scope::Scope;
+use crate::scope::{Scope, ScopeError, remaining_window};
 use crate::state::{Provenance, State};
 
+pub mod dns;
 mod guard;
 mod transport;
 
 // Request building and response parsing live in `src/http.rs`. URL parsing
 // lives in `src/url.rs` and reaches the public `genesis::connect::*` API
-// through the HTTP module re-exports.
+// through the HTTP module re-exports and S19 policy-aware parser re-export.
 pub use crate::http::{HttpUrl, MAX_REDIRECTS, parse_http_url};
+pub use crate::url::parse_http_url_for_origin_policy;
+
+/// Select the policy-aware URL parser when `scope.origin_policy` is present,
+/// preserving exact legacy `parse_http_url` behavior when `None`.
+///
+/// # Errors
+/// Returns `HttpError::InvalidUrl`.
+pub fn parse_http_url_for_scope(scope: &Scope, raw: &str) -> Result<HttpUrl, HttpError> {
+    if scope.origin_policy.is_some() {
+        parse_http_url_for_origin_policy(raw)
+    } else {
+        parse_http_url(raw)
+    }
+}
 
 /// Errors for the bounded connect primitive.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +91,10 @@ pub enum ConnectError {
     TransportUnsupported(String),
     #[error("direct tcp connect failed: {0}")]
     DirectConnect(String),
+    #[error("origin policy refused connect (S19): {0}")]
+    OriginPolicy(#[from] OriginError),
+    #[error("DNS resolution refused/failed (S19): {0}")]
+    Dns(#[from] dns::DnsError),
     /// Wire-level URL/response parse errors (see `src/http.rs`).
     #[error(transparent)]
     Http(#[from] HttpError),
@@ -94,6 +117,8 @@ pub struct ConnectOutcome {
     /// `peer_addr=redacted class=global guard=pass` on Direct live, `None` for
     /// dry-run or remote tunnel transports).
     pub peer_addr: Option<String>,
+    /// Audited DNS binding evidence ids backing S19 hostname/bound-IP hops.
+    pub binding_evidence_ids: Vec<String>,
 }
 
 /// Strip `?query` and `#fragment` from a URL or path before logging so
@@ -211,7 +236,23 @@ fn strip_query_tokens(msg: &str) -> String {
         .join(" ")
 }
 
+/// Canonical DNS record observation appended as an Effect + State Observed
+/// entry before mutating `OriginBindingTable` or dialing (S19 / ADR-027).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsBindingAudit {
+    pub logical_hostname: String,
+    pub owner: String,
+    pub record_type: dns::DnsRecordType,
+    pub value: String,
+    pub resolver: std::net::SocketAddrV4,
+    pub ttl: u32,
+    pub observed_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub scope_sha256: String,
+}
+
 /// Fallible audit sink invoked synchronously before wire dispatch (F4),
+/// before S19 DNS binding mutation/dial (ADR-027),
 /// after a live paced timeout before committing backoff (ADR-026), and after
 /// each completed intermediate redirect hop (F7).
 pub trait ConnectAuditSink {
@@ -231,6 +272,24 @@ pub trait ConnectAuditSink {
     /// Returning `AuditError` prevents the in-memory backoff transition and
     /// propagates `ConnectError::Audit`.
     fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError>;
+
+    /// True when this sink durably persists S19 DNS observations. Checked
+    /// before resolver I/O so `NoopAuditSink` refuses without sending packets.
+    fn supports_dns_binding(&self) -> bool {
+        false
+    }
+
+    /// Persist one canonical `dns_binding` Effect + State Observed entry BEFORE
+    /// binding insertion or target dial (S19 / ADR-027), returning the persisted
+    /// `evidence_id`.
+    ///
+    /// # Errors
+    /// Fails closed by default so unaudited sinks cannot create S19 bindings.
+    fn on_dns_binding(&mut self, _obs: &DnsBindingAudit) -> Result<String, AuditError> {
+        Err(AuditError::InvalidAudit(
+            "S19_AUDIT_REQUIRED: non-dry-run S19 DNS resolution requires a real audit sink".into(),
+        ))
+    }
 
     /// Persist `Action` + `Effect` for an intermediate redirect hop that
     /// actually completed on the wire before the next hop is validated or
@@ -271,7 +330,7 @@ impl ConnectAuditSink for NoopAuditSink {
 }
 
 /// Shared audit sink used by both the CLI (`src/main.rs`) and the reasoner
-/// loop (`src/reasoner.rs`) so F4, F7, and ADR-026 audit semantics never diverge.
+/// loop (`src/reasoner.rs`) so F4, F7, ADR-026, and S19 audit semantics never diverge.
 pub struct RunAuditSink<'a> {
     pub audit: &'a mut AuditLog,
     pub state: &'a mut State,
@@ -285,6 +344,31 @@ impl ConnectAuditSink for RunAuditSink<'_> {
 
     fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError> {
         self.audit.append_timeout(timeout).map(|_| ())
+    }
+
+    fn supports_dns_binding(&self) -> bool {
+        true
+    }
+
+    fn on_dns_binding(&mut self, obs: &DnsBindingAudit) -> Result<String, AuditError> {
+        let effect = format!(
+            "dns_binding logical_name={} owner={} type={} value={} resolver={} ttl={} observed_at={} expires_at={} scope_sha256={}",
+            obs.logical_hostname,
+            obs.owner,
+            obs.record_type.as_str(),
+            obs.value,
+            obs.resolver,
+            obs.ttl,
+            obs.observed_at_unix,
+            obs.expires_at_unix,
+            obs.scope_sha256,
+        );
+        let entry = self
+            .state
+            .add(Provenance::Observed, &effect)
+            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
+        self.audit.append_effect(&effect, Some(&entry.id))?;
+        Ok(entry.id)
     }
 
     fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
@@ -315,32 +399,40 @@ impl ConnectAuditSink for RunAuditSink<'_> {
     }
 }
 
-/// Optional pacing and audit context for one `connect_bounded` call (ADR-014, F4, F7).
+/// Optional pacing, audit, and process-local S19 binding context for one
+/// `connect_bounded` call (ADR-014, F4, F7, ADR-027).
 pub struct ConnectPacing<'a> {
     pub pacer: Option<&'a mut Pacer>,
     pub proposed_delay_ms: Option<u64>,
     pub origin_class: Option<OriginClass>,
     pub window_end_unix: Option<u64>,
     pub audit: &'a mut dyn ConnectAuditSink,
+    pub origin_bindings: &'a mut OriginBindingTable,
 }
 
 /// Connect runner abstraction: the real impl goes over the scope transport, fakes in tests.
 pub trait ConnectRunner {
-    /// Perform one bounded GET of `url`.
+    /// Perform one bounded GET of `url`, threading the process-local S19 binding table.
     ///
     /// # Errors
     /// Returns `ConnectError` on invalid URL, refused origin, transport, or timeout.
-    fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError>;
+    fn connect(
+        &self,
+        url: &str,
+        dry_run: bool,
+        origin_bindings: &mut OriginBindingTable,
+    ) -> Result<ConnectOutcome, ConnectError>;
 
     /// Perform one bounded GET with deterministic pacing and fallible audit
-    /// callbacks (ADR-014, F4, ADR-026).
+    /// callbacks (ADR-014, F4, ADR-026, ADR-027).
     ///
     /// Default implementation enforces hop-0 pacing against `pacing.pacer` when
     /// provided, propagates `pacing.audit.on_pacing` errors BEFORE invoking
     /// [`ConnectRunner::connect`], persists a typed timeout decision via
     /// `pacing.audit.on_timeout` before committing timeout backoff on live
-    /// paced timeouts, and delegates transport I/O to `connect`. Dry-run paths
-    /// emit no timeout event and apply no timeout backoff transition.
+    /// paced timeouts, and delegates transport I/O to `connect` while threading
+    /// `pacing.origin_bindings`. Dry-run paths emit no timeout event and apply
+    /// no timeout backoff transition.
     ///
     /// # Errors
     /// Returns `ConnectError` on audit failure, pacing refusal, invalid URL,
@@ -357,11 +449,14 @@ pub trait ConnectRunner {
             origin_class,
             window_end_unix,
             audit,
+            origin_bindings,
         } = pacing;
         let resolved_class = origin_class.unwrap_or(OriginClass::Connect);
         let mut paced_origin: Option<String> = None;
         if let Some(p) = pacer.as_deref_mut() {
-            let parsed = parse_http_url(url).map_err(|e| sanitize_http_error(e, None))?;
+            let parsed = parse_http_url(url)
+                .or_else(|_| parse_http_url_for_origin_policy(url))
+                .map_err(|e| sanitize_http_error(e, None))?;
             let rec = p.plan_request(&PacingRequest {
                 origin: &parsed.origin,
                 origin_class: resolved_class,
@@ -385,7 +480,7 @@ pub trait ConnectRunner {
             }
             paced_origin = Some(parsed.origin);
         }
-        match self.connect(url, dry_run) {
+        match self.connect(url, dry_run, origin_bindings) {
             Ok(outcome) => {
                 if !dry_run && let Some(p) = pacer {
                     p.record_response_status(&outcome.origin, outcome.status);
@@ -418,8 +513,14 @@ pub struct ScopeConnector<'a> {
 }
 
 impl ConnectRunner for ScopeConnector<'_> {
-    fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
-        connect_bounded(self.scope, url, dry_run)
+    fn connect(
+        &self,
+        url: &str,
+        dry_run: bool,
+        origin_bindings: &mut OriginBindingTable,
+    ) -> Result<ConnectOutcome, ConnectError> {
+        let mut noop = NoopAuditSink;
+        connect_bounded_with_bindings(self.scope, url, dry_run, origin_bindings, &mut noop)
     }
 
     fn connect_with_pacer(
@@ -434,11 +535,9 @@ impl ConnectRunner for ScopeConnector<'_> {
 
 /// Perform one bounded GET of `raw_url` from the scoped target's network position.
 ///
-/// The origin must be in `scope.connect_allowlist` or `scope.osint_allowlist`;
-/// redirects are followed at most `MAX_REDIRECTS` hops, every redirect origin
-/// must itself be allowlisted in the same class, and `https->http` downgrades
-/// are refused. `dry_run` returns the request that would be sent without
-/// spawning anything.
+/// Preserved legacy wrapper: identical behavior when `scope.origin_policy` is
+/// `None`; when `origin_policy` is `Some`, non-dry-run actions fail closed
+/// before resolver I/O or dial via `NoopAuditSink` and an empty binding table.
 ///
 /// # Errors
 /// Returns `ConnectError` on invalid URL, refused origin/scheme/pacing,
@@ -449,6 +548,23 @@ pub fn connect_bounded(
     dry_run: bool,
 ) -> Result<ConnectOutcome, ConnectError> {
     let mut noop = NoopAuditSink;
+    let mut empty_bindings = OriginBindingTable::new();
+    connect_bounded_with_bindings(scope, raw_url, dry_run, &mut empty_bindings, &mut noop)
+}
+
+/// Table-taking variant of [`connect_bounded`] for callers supplying an
+/// explicit process-local `OriginBindingTable` and `ConnectAuditSink`.
+///
+/// # Errors
+/// Returns `ConnectError` on scope/audit/window/origin/DNS/binding/pacing/
+/// transport/HTTP errors.
+pub fn connect_bounded_with_bindings(
+    scope: &Scope,
+    raw_url: &str,
+    dry_run: bool,
+    origin_bindings: &mut OriginBindingTable,
+    audit: &mut dyn ConnectAuditSink,
+) -> Result<ConnectOutcome, ConnectError> {
     connect_bounded_paced(
         scope,
         raw_url,
@@ -458,20 +574,23 @@ pub fn connect_bounded(
             proposed_delay_ms: None,
             origin_class: None,
             window_end_unix: scope.window.map(|w| w.end_unix),
-            audit: &mut noop,
+            audit,
+            origin_bindings,
         },
     )
 }
 
-/// Paced variant of [`connect_bounded`] used by the CLI and reasoner loop (ADR-014).
+/// Paced variant of [`connect_bounded`] used by the CLI and reasoner loop (ADR-014, ADR-027).
 ///
 /// Enforces authoritative `scope.pacing` config (F3), fallible pre-dispatch
-/// pacing audit (F4), per-hop authorization window re-checks (F5), and
+/// pacing audit (F4), per-hop authorization window re-checks (F5),
+/// S19 origin/DNS binding when `origin_policy` is present (ADR-027), and
 /// intermediate redirect hop auditing (F7).
 ///
 /// # Errors
-/// Returns `ConnectError` on scope/audit/window/allowlist/pacing/downgrade
-/// refusal, invalid URL, unsupported transport, timeout, or malformed response.
+/// Returns `ConnectError` on scope/audit/window/allowlist/origin/DNS/binding/
+/// pacing/downgrade refusal, invalid URL, unsupported transport, timeout, or
+/// malformed response.
 pub fn connect_bounded_paced(
     scope: &Scope,
     raw_url: &str,
@@ -484,17 +603,201 @@ pub fn connect_bounded_paced(
         dry_run,
         pacing,
         ConnectHooks {
-            fetcher: &transport::http_get,
+            fetcher: &transport::http_get_pinned,
+            resolver: &dns::resolve_ipv4,
             now: &crate::scope::now_unix,
         },
     )
 }
 
+type FetcherFn<'a> = &'a dyn Fn(
+    &Scope,
+    &HttpUrl,
+    &str,
+    Option<&transport::PinnedTarget>,
+) -> Result<transport::HttpWireResponse, ConnectError>;
+
+type ResolverFn<'a> =
+    &'a dyn Fn(&str, &OriginPolicy, Duration) -> Result<dns::DnsResolution, dns::DnsError>;
+
 #[derive(Clone, Copy)]
 struct ConnectHooks<'a> {
-    fetcher:
-        &'a dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
+    fetcher: FetcherFn<'a>,
+    resolver: ResolverFn<'a>,
     now: &'a dyn Fn() -> u64,
+}
+
+enum PreparedHopKind {
+    Legacy,
+    S19Hostname,
+    S19BoundIp {
+        ip: std::net::Ipv4Addr,
+        evidence_ids: Vec<String>,
+    },
+}
+
+struct PreparedHop {
+    logical_url: HttpUrl,
+    kind: PreparedHopKind,
+}
+
+fn prepare_hop_pre_pacing(
+    scope: &Scope,
+    parsed: &HttpUrl,
+    dry_run: bool,
+    pacing: &ConnectPacing<'_>,
+    now_unix: u64,
+) -> Result<PreparedHop, ConnectError> {
+    let Some(policy) = &scope.origin_policy else {
+        return Ok(PreparedHop {
+            logical_url: parsed.clone(),
+            kind: PreparedHopKind::Legacy,
+        });
+    };
+    if !policy.allows_port(parsed.port) {
+        return Err(ConnectError::OriginPolicy(OriginError::PortNotAllowed {
+            port: parsed.port,
+        }));
+    }
+    if is_ip_literal(&parsed.host) {
+        let Some(IpAddr::V4(ip)) = parse_canonical_ip(&parsed.host) else {
+            return Err(ConnectError::OriginPolicy(OriginError::InvalidHostname(
+                "IPv6 literals are not supported".into(),
+            )));
+        };
+        let binding = pacing.origin_bindings.lookup_ipv4(ip, now_unix)?;
+        let logical_hostname = policy.matches_hostname(&binding.logical_hostname)?;
+        let logical_url = HttpUrl {
+            origin: format!("{}://{}:{}", parsed.scheme, logical_hostname, parsed.port),
+            authority: format!("{logical_hostname}:{}", parsed.port),
+            scheme: parsed.scheme.clone(),
+            host: logical_hostname,
+            port: parsed.port,
+            path: parsed.path.clone(),
+            raw: parsed.raw.clone(),
+        };
+        return Ok(PreparedHop {
+            logical_url,
+            kind: PreparedHopKind::S19BoundIp {
+                ip,
+                evidence_ids: binding.evidence_ids.clone(),
+            },
+        });
+    }
+    let logical_hostname = policy.matches_hostname(&parsed.host)?;
+    if !dry_run && !pacing.audit.supports_dns_binding() {
+        return Err(ConnectError::Audit(AuditError::InvalidAudit(
+            "S19_AUDIT_REQUIRED: non-dry-run S19 DNS resolution requires a real audit sink".into(),
+        )));
+    }
+    let logical_url = HttpUrl {
+        origin: format!("{}://{}:{}", parsed.scheme, logical_hostname, parsed.port),
+        authority: format!("{logical_hostname}:{}", parsed.port),
+        scheme: parsed.scheme.clone(),
+        host: logical_hostname,
+        port: parsed.port,
+        path: parsed.path.clone(),
+        raw: parsed.raw.clone(),
+    };
+    Ok(PreparedHop {
+        logical_url,
+        kind: PreparedHopKind::S19Hostname,
+    })
+}
+
+fn finalize_hop_before_dial(
+    scope: &Scope,
+    prepared: &PreparedHop,
+    origin_bindings: &mut OriginBindingTable,
+    audit: &mut dyn ConnectAuditSink,
+    hooks: ConnectHooks<'_>,
+) -> Result<(Option<transport::PinnedTarget>, Vec<String>), ConnectError> {
+    let Some(policy) = &scope.origin_policy else {
+        return Ok((None, Vec::new()));
+    };
+    match &prepared.kind {
+        PreparedHopKind::Legacy => Ok((None, Vec::new())),
+        PreparedHopKind::S19BoundIp { ip, .. } => {
+            // Re-verify active unique binding right before dial in case pacing
+            // slept across expiry. Zero DNS queries are performed.
+            let binding = origin_bindings.lookup_ipv4(*ip, (hooks.now)())?;
+            let logical_hostname = policy.matches_hostname(&binding.logical_hostname)?;
+            Ok((
+                Some(transport::PinnedTarget {
+                    ip: *ip,
+                    logical_hostname,
+                }),
+                binding.evidence_ids.clone(),
+            ))
+        }
+        PreparedHopKind::S19Hostname => {
+            if !audit.supports_dns_binding() {
+                return Err(ConnectError::Audit(AuditError::InvalidAudit(
+                    "S19_AUDIT_REQUIRED: non-dry-run S19 DNS resolution requires a real audit sink"
+                        .into(),
+                )));
+            }
+            let base_timeout = scope.connect_timeout();
+            let dns_timeout = remaining_window(scope.window, SystemTime::now())
+                .map_or(base_timeout, |rem| base_timeout.min(rem));
+            if dns_timeout.is_zero() {
+                return Err(ConnectError::WindowRefused(
+                    "owner authorization window expired before DNS resolution".into(),
+                ));
+            }
+            let resolution = (hooks.resolver)(&prepared.logical_url.host, policy, dns_timeout)?;
+            let observed_at = (hooks.now)();
+            scope
+                .check_window(observed_at)
+                .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
+            let Some(expires_at) = OriginBinding::compute_expiry(
+                observed_at,
+                resolution.effective_ttl,
+                scope.window.map(|w| w.end_unix),
+            ) else {
+                return Err(ConnectError::Dns(dns::DnsError::ZeroTtl {
+                    name: prepared.logical_url.host.clone(),
+                }));
+            };
+            let scope_sha256 = scope
+                .sha256()
+                .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
+
+            // Audit-before-binding & audit-before-dial: every contributing DNS
+            // record must be durably persisted and return an evidence id BEFORE
+            // mutating the binding table or opening any socket.
+            let mut evidence_ids = Vec::with_capacity(resolution.records.len());
+            for rec in &resolution.records {
+                let eid = audit.on_dns_binding(&DnsBindingAudit {
+                    logical_hostname: prepared.logical_url.host.clone(),
+                    owner: rec.owner.clone(),
+                    record_type: rec.record_type,
+                    value: rec.value.clone(),
+                    resolver: resolution.resolver,
+                    ttl: rec.ttl,
+                    observed_at_unix: observed_at,
+                    expires_at_unix: expires_at,
+                    scope_sha256: scope_sha256.clone(),
+                })?;
+                evidence_ids.push(eid);
+            }
+            origin_bindings.insert(OriginBinding {
+                logical_hostname: prepared.logical_url.host.clone(),
+                ip: resolution.resolved_ip,
+                evidence_ids: evidence_ids.clone(),
+                resolver: resolution.resolver,
+                observed_at_unix: observed_at,
+                expires_at_unix: expires_at,
+            })?;
+            Ok((
+                Some(transport::PinnedTarget {
+                    ip: resolution.resolved_ip,
+                    logical_hostname: prepared.logical_url.host.clone(),
+                }),
+                evidence_ids,
+            ))
+        }
+    }
 }
 
 fn connect_bounded_paced_with(
@@ -504,32 +807,35 @@ fn connect_bounded_paced_with(
     mut pacing: ConnectPacing<'_>,
     hooks: ConnectHooks<'_>,
 ) -> Result<ConnectOutcome, ConnectError> {
-    // F9: reject malformed allowlists or pacing config even for library callers.
+    // F9: reject malformed allowlists, origin_policy, or pacing config even for library callers.
     scope
         .validate()
         .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
     // Defense in depth (ADR-011): check owner window before any URL/origin work.
+    let start_now = (hooks.now)();
     scope
-        .check_window((hooks.now)())
+        .check_window(start_now)
         .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
-    let first = parse_http_url(raw_url).map_err(|e| sanitize_http_error(e, None))?;
-    let first_class = check_origin(scope, &first.origin)?;
+    let first_parsed =
+        parse_http_url_for_scope(scope, raw_url).map_err(|e| sanitize_http_error(e, None))?;
+    let first_class = check_origin(scope, &first_parsed.origin)?;
     if first_class == OriginClass::Osint && scope.pacing.is_none() {
         return Err(ConnectError::PacingRefused(
             PacingError::PacingRequiredForOsint,
         ));
     }
+    let first_prepared = prepare_hop_pre_pacing(scope, &first_parsed, dry_run, &pacing, start_now)?;
 
     // F3: `scope.pacing` is always authoritative; a caller-supplied pacer can
     // never weaken scope bounds (rebuild from scope config + caller counts).
     let mut local_pacer = reconcile_scope_pacer(scope, pacing.pacer.as_deref_mut())?;
-    let mut active_pacer: Option<&mut Pacer> = pacing.pacer.or(local_pacer.as_mut());
+    let mut active_pacer: Option<&mut Pacer> = pacing.pacer.take().or(local_pacer.as_mut());
 
     apply_pacing_step(
         scope,
         active_pacer.as_deref_mut(),
         &PacingStepInput {
-            origin: &first.origin,
+            origin: &first_prepared.logical_url.origin,
             origin_class: first_class,
             proposed_delay_ms: pacing.proposed_delay_ms,
             dry_run,
@@ -538,71 +844,132 @@ fn connect_bounded_paced_with(
     )?;
 
     if dry_run {
-        return Ok(build_dry_run_outcome(&first));
+        let dry_evidence = match &first_prepared.kind {
+            PreparedHopKind::S19BoundIp { evidence_ids, .. } => evidence_ids.clone(),
+            PreparedHopKind::Legacy | PreparedHopKind::S19Hostname => Vec::new(),
+        };
+        return Ok(build_dry_run_outcome(
+            &first_prepared.logical_url,
+            dry_evidence,
+        ));
     }
 
-    let mut current = first.clone();
+    run_live_redirect_loop(
+        scope,
+        first_prepared,
+        first_class,
+        LiveRedirectCtx {
+            active_pacer,
+            pacing,
+            hooks,
+        },
+    )
+}
+
+struct LiveRedirectCtx<'a, 'b> {
+    active_pacer: Option<&'a mut Pacer>,
+    pacing: ConnectPacing<'b>,
+    hooks: ConnectHooks<'a>,
+}
+
+fn run_live_redirect_loop(
+    scope: &Scope,
+    first_prepared: PreparedHop,
+    first_class: OriginClass,
+    mut ctx: LiveRedirectCtx<'_, '_>,
+) -> Result<ConnectOutcome, ConnectError> {
+    let first_raw = first_prepared.logical_url.raw.clone();
+    let mut current = first_prepared;
     let mut hops: Vec<String> = Vec::new();
+    let mut all_binding_evidence_ids: Vec<String> = Vec::new();
     let (parsed, final_peer_addr) = loop {
         // F5: re-check owner authorization window immediately before EVERY
         // wire dispatch (hop 0 and every redirect hop), regardless of pacer/delay.
         scope
-            .check_window((hooks.now)())
+            .check_window((ctx.hooks.now)())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
-        let (wire, parsed, redirect_location) =
-            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), hooks.fetcher)
-                .map_err(|err| {
-                    record_paced_timeout(
-                        active_pacer.as_deref_mut(),
-                        TimeoutContext {
-                            origin: &current.origin,
-                            origin_class: first_class,
-                            dry_run,
-                        },
-                        err,
-                        pacing.audit,
-                    )
-                })?;
+        let (pinned, hop_evidence_ids) = finalize_hop_before_dial(
+            scope,
+            &current,
+            ctx.pacing.origin_bindings,
+            ctx.pacing.audit,
+            ctx.hooks,
+        )?;
+        for id in &hop_evidence_ids {
+            if !all_binding_evidence_ids.contains(id) {
+                all_binding_evidence_ids.push(id.clone());
+            }
+        }
+        let (wire, parsed, redirect_location) = dispatch_and_parse_hop(
+            scope,
+            &current.logical_url,
+            pinned.as_ref(),
+            ctx.active_pacer.as_deref_mut(),
+            ctx.hooks.fetcher,
+        )
+        .map_err(|err| {
+            record_paced_timeout(
+                ctx.active_pacer.as_deref_mut(),
+                TimeoutContext {
+                    origin: &current.logical_url.origin,
+                    origin_class: first_class,
+                    dry_run: false,
+                },
+                err,
+                ctx.pacing.audit,
+            )
+        })?;
         // Nit 1: a non-redirect or headerless 3xx terminates here regardless of hop count.
         let Some(location) = redirect_location.filter(|_| is_redirect(parsed.0)) else {
             break (parsed, wire.peer_addr);
         };
         // F7: record this completed wire GET before validating/refusing the
         // next hop so redirect refusals never erase a GET that already ran.
-        let hop_outcome = build_hop_outcome(&current, &hops, &parsed, wire.peer_addr.as_deref());
-        let hop_keys = has_url_query(&current.raw).then(|| query_keys(&current.raw));
-        pacing
+        let hop_outcome = build_hop_outcome(
+            &current.logical_url,
+            &hops,
+            &parsed,
+            wire.peer_addr.as_deref(),
+            hop_evidence_ids,
+        );
+        let hop_keys =
+            has_url_query(&current.logical_url.raw).then(|| query_keys(&current.logical_url.raw));
+        ctx.pacing
             .audit
             .on_hop_query(&hop_outcome, hop_keys.as_deref())?;
         if hops.len() >= MAX_REDIRECTS {
             return Err(ConnectError::TooManyRedirects {
                 max: MAX_REDIRECTS,
-                origin: current.origin,
+                origin: current.logical_url.origin,
             });
         }
-        let next = validate_redirect_hop(scope, &current, first_class, &location)?;
-        // P2-1: re-check owner window before debiting pacing budget for the redirect hop.
+        let next_parsed =
+            validate_redirect_hop(scope, &current.logical_url, first_class, &location)?;
+        // P2-1: re-check owner window before preparing and debiting pacing budget for the redirect hop.
+        let hop_now = (ctx.hooks.now)();
         scope
-            .check_window((hooks.now)())
+            .check_window(hop_now)
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
+        let next_prepared =
+            prepare_hop_pre_pacing(scope, &next_parsed, false, &ctx.pacing, hop_now)?;
         apply_pacing_step(
             scope,
-            active_pacer.as_deref_mut(),
+            ctx.active_pacer.as_deref_mut(),
             &PacingStepInput {
-                origin: &next.origin,
+                origin: &next_prepared.logical_url.origin,
                 origin_class: first_class,
                 proposed_delay_ms: None,
                 dry_run: false,
             },
-            pacing.audit,
+            ctx.pacing.audit,
         )?;
-        hops.push(current.raw.clone());
-        current = next;
+        hops.push(current.logical_url.raw);
+        current = next_prepared;
     };
     Ok(ConnectOutcome {
-        url: first.raw,
-        final_url: current.raw,
-        origin: current.origin,
+        url: first_raw,
+        final_url: current.logical_url.raw,
+        origin: current.logical_url.origin,
         hops,
         status: parsed.0,
         status_line: parsed.1,
@@ -611,6 +978,7 @@ fn connect_bounded_paced_with(
         truncated: parsed.4,
         dry_run: false,
         peer_addr: final_peer_addr,
+        binding_evidence_ids: all_binding_evidence_ids,
     })
 }
 
@@ -667,8 +1035,9 @@ fn record_paced_timeout(
 fn dispatch_and_parse_hop(
     scope: &Scope,
     current: &HttpUrl,
+    pinned: Option<&transport::PinnedTarget>,
     pacer: Option<&mut Pacer>,
-    fetcher: &dyn Fn(&Scope, &HttpUrl, &str) -> Result<transport::HttpWireResponse, ConnectError>,
+    fetcher: FetcherFn<'_>,
 ) -> Result<
     (
         transport::HttpWireResponse,
@@ -678,7 +1047,7 @@ fn dispatch_and_parse_hop(
     ConnectError,
 > {
     let request = build_request(current);
-    let wire = match fetcher(scope, current, &request) {
+    let wire = match fetcher(scope, current, &request, pinned) {
         Ok(w) => w,
         Err(ConnectError::Http(he)) => {
             return Err(ConnectError::Http(sanitize_http_error(
@@ -716,7 +1085,7 @@ fn reconcile_scope_pacer(
     }
 }
 
-fn build_dry_run_outcome(first: &HttpUrl) -> ConnectOutcome {
+fn build_dry_run_outcome(first: &HttpUrl, binding_evidence_ids: Vec<String>) -> ConnectOutcome {
     let mut preview_url = first.clone();
     preview_url.path = redacted_url_display(&first.path);
     let redacted = redacted_url_display(&first.raw);
@@ -732,6 +1101,7 @@ fn build_dry_run_outcome(first: &HttpUrl) -> ConnectOutcome {
         truncated: false,
         dry_run: true,
         peer_addr: None,
+        binding_evidence_ids,
     }
 }
 
@@ -740,6 +1110,7 @@ fn build_hop_outcome(
     hops: &[String],
     parsed: &(u16, String, String, String, bool),
     peer_addr: Option<&str>,
+    binding_evidence_ids: Vec<String>,
 ) -> ConnectOutcome {
     let redacted = redacted_url_display(&current.raw);
     ConnectOutcome {
@@ -754,6 +1125,7 @@ fn build_hop_outcome(
         truncated: parsed.4,
         dry_run: false,
         peer_addr: peer_addr.map(str::to_string),
+        binding_evidence_ids,
     }
 }
 
@@ -814,10 +1186,11 @@ fn validate_redirect_hop(
             origin: current.origin.clone(),
             reason: sanitize_http_error(e, Some(&current.origin)).to_string(),
         })?;
-    let next = parse_http_url(&next_raw).map_err(|e| ConnectError::InvalidRedirect {
-        origin: current.origin.clone(),
-        reason: sanitize_http_error(e, None).to_string(),
-    })?;
+    let next =
+        parse_http_url_for_scope(scope, &next_raw).map_err(|e| ConnectError::InvalidRedirect {
+            origin: current.origin.clone(),
+            reason: sanitize_http_error(e, None).to_string(),
+        })?;
     if current.scheme == "https" && next.scheme == "http" {
         return Err(ConnectError::SchemeDowngrade {
             from: current.origin.clone(),
@@ -838,7 +1211,10 @@ fn validate_redirect_hop(
 fn check_origin(scope: &Scope, origin: &str) -> Result<OriginClass, ConnectError> {
     scope
         .classify_connect_origin(origin)
-        .map_err(|_| ConnectError::OriginNotAllowlisted(origin.to_string()))
+        .map_err(|err| match err {
+            ScopeError::OriginPolicyRefused(origin_err) => ConnectError::OriginPolicy(origin_err),
+            _ => ConnectError::OriginNotAllowlisted(origin.to_string()),
+        })
 }
 
 #[cfg(test)]
@@ -994,6 +1370,7 @@ mod tests {
         scope.pacing = Some(pacing_cfg.clone());
         let mut pacer = Pacer::new(&pacing_cfg);
         let mut sink = VecSink(Vec::new(), Vec::new());
+        let mut bindings = OriginBindingTable::new();
         let out = connect_bounded_paced(
             &scope,
             &format!("http://127.0.0.1:{port}/ct"),
@@ -1004,6 +1381,7 @@ mod tests {
                 origin_class: Some(OriginClass::Osint),
                 window_end_unix: None,
                 audit: &mut sink,
+                origin_bindings: &mut bindings,
             },
         )
         .unwrap();
@@ -1025,6 +1403,7 @@ mod tests {
                 origin_class: Some(OriginClass::Osint),
                 window_end_unix: None,
                 audit: &mut noop,
+                origin_bindings: &mut bindings,
             },
         )
         .unwrap_err();
@@ -1155,6 +1534,7 @@ mod tests {
             ..PacingConfig::default()
         });
         let mut noop = NoopAuditSink;
+        let mut bindings = OriginBindingTable::new();
         let err = connect_bounded_paced(
             &scope,
             &format!("http://127.0.0.1:{port}/ct"),
@@ -1165,6 +1545,7 @@ mod tests {
                 origin_class: Some(OriginClass::Osint),
                 window_end_unix: None,
                 audit: &mut noop,
+                origin_bindings: &mut bindings,
             },
         )
         .unwrap_err();
@@ -1197,7 +1578,12 @@ mod tests {
 
         struct CountingRunner(Cell<usize>);
         impl ConnectRunner for CountingRunner {
-            fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+            fn connect(
+                &self,
+                url: &str,
+                dry_run: bool,
+                _origin_bindings: &mut OriginBindingTable,
+            ) -> Result<ConnectOutcome, ConnectError> {
                 self.0.set(self.0.get() + 1);
                 Ok(ConnectOutcome {
                     url: url.to_string(),
@@ -1211,6 +1597,7 @@ mod tests {
                     truncated: false,
                     dry_run,
                     peer_addr: None,
+                    binding_evidence_ids: Vec::new(),
                 })
             }
         }
@@ -1225,6 +1612,7 @@ mod tests {
         let mut pacer = Pacer::new(&cfg);
         let runner = CountingRunner(Cell::new(0));
         let mut sink = FailingSink;
+        let mut bindings = OriginBindingTable::new();
         let err = runner
             .connect_with_pacer(
                 "http://127.0.0.1:18090/osint/v1/ct-logs",
@@ -1235,17 +1623,13 @@ mod tests {
                     origin_class: Some(OriginClass::Osint),
                     window_end_unix: None,
                     audit: &mut sink,
+                    origin_bindings: &mut bindings,
                 },
             )
             .unwrap_err();
         assert!(matches!(err, ConnectError::Audit(_)), "got {err:?}");
-        assert_eq!(
-            runner.0.get(),
-            0,
-            "HTTP dispatch must not run after audit error"
-        );
+        assert_eq!(runner.0.get(), 0);
 
-        // Also test real `connect_bounded_paced` path against a live listener.
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1268,21 +1652,11 @@ mod tests {
             &scope,
             &format!("http://127.0.0.1:{port}/ct"),
             false,
-            ConnectPacing {
-                pacer: None,
-                proposed_delay_ms: None,
-                origin_class: Some(OriginClass::Osint),
-                window_end_unix: None,
-                audit: &mut sink2,
-            },
+            s19_pacing(None, &mut sink2, &mut bindings),
         )
         .unwrap_err();
         assert!(matches!(err2, ConnectError::Audit(_)), "got {err2:?}");
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "wire connect must not occur when on_pacing fails"
-        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1386,6 +1760,7 @@ mod tests {
             end,
             hops: Vec::new(),
         };
+        let mut bindings = OriginBindingTable::new();
         let url = format!("{}/start", scope.connect_allowlist[0]);
         let err = connect_bounded_paced_with(
             &scope,
@@ -1397,9 +1772,11 @@ mod tests {
                 origin_class: None,
                 window_end_unix: Some(end),
                 audit: &mut audit,
+                origin_bindings: &mut bindings,
             },
             ConnectHooks {
-                fetcher: &transport::http_get,
+                fetcher: &transport::http_get_pinned,
+                resolver: &dns::resolve_ipv4,
                 now: &|| clock.get(),
             },
         )
@@ -1610,6 +1987,7 @@ mod tests {
             hop_urls: Vec::new(),
             hop_keys: Vec::new(),
         };
+        let mut bindings = OriginBindingTable::new();
         let out = connect_bounded_paced(
             &scope,
             &format!("http://127.0.0.1:{hop0_port}/start?tok={canary}"),
@@ -1620,6 +1998,7 @@ mod tests {
                 origin_class: Some(OriginClass::Connect),
                 window_end_unix: None,
                 audit: &mut sink,
+                origin_bindings: &mut bindings,
             },
         )
         .unwrap();
@@ -1688,19 +2067,21 @@ mod tests {
             let ip: IpAddr = ip_str.parse().unwrap();
             let dial_calls = Arc::new(AtomicUsize::new(0));
             let dial_calls_bg = Arc::clone(&dial_calls);
-            let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
-                transport::http_get_with(
-                    s,
-                    u,
-                    req,
-                    Arc::new(move |_h, p| Ok(vec![SocketAddr::new(ip, p)])),
-                    &|_addr, _rem| {
-                        dial_calls_bg.fetch_add(1, Ordering::SeqCst);
-                        Err(std::io::Error::other("must not dial"))
-                    },
-                )
-            };
+            let fetcher =
+                |s: &Scope, u: &HttpUrl, req: &str, _p: Option<&transport::PinnedTarget>| {
+                    transport::http_get_with(
+                        s,
+                        u,
+                        req,
+                        Arc::new(move |_h, p| Ok(vec![SocketAddr::new(ip, p)])),
+                        &|_addr, _rem| {
+                            dial_calls_bg.fetch_add(1, Ordering::SeqCst);
+                            Err(std::io::Error::other("must not dial"))
+                        },
+                    )
+                };
             let mut noop = NoopAuditSink;
+            let mut bindings = OriginBindingTable::new();
             let err = connect_bounded_paced_with(
                 &live_scope,
                 url,
@@ -1711,9 +2092,11 @@ mod tests {
                     origin_class: None,
                     window_end_unix: live_scope.window.map(|w| w.end_unix),
                     audit: &mut noop,
+                    origin_bindings: &mut bindings,
                 },
                 ConnectHooks {
                     fetcher: &fetcher,
+                    resolver: &dns::resolve_ipv4,
                     now: &crate::scope::now_unix,
                 },
             )
@@ -1748,7 +2131,7 @@ mod tests {
         let lookups_bg = Arc::clone(&lookups);
         let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
         let dialed_bg = Arc::clone(&dialed);
-        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str, _p: Option<&transport::PinnedTarget>| {
             transport::http_get_with(
                 s,
                 u,
@@ -1775,6 +2158,7 @@ mod tests {
             )
         };
         let mut noop = NoopAuditSink;
+        let mut bindings = OriginBindingTable::new();
         let out = connect_bounded_paced_with(
             &live_scope,
             "http://api.example.invalid:80/ok",
@@ -1785,9 +2169,11 @@ mod tests {
                 origin_class: None,
                 window_end_unix: live_scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
+                origin_bindings: &mut bindings,
             },
             ConnectHooks {
                 fetcher: &fetcher,
+                resolver: &dns::resolve_ipv4,
                 now: &crate::scope::now_unix,
             },
         )
@@ -1822,7 +2208,7 @@ mod tests {
         );
         let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
         let dialed_bg = Arc::clone(&dialed);
-        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str, _p: Option<&transport::PinnedTarget>| {
             transport::http_get_with(
                 s,
                 u,
@@ -1845,6 +2231,7 @@ mod tests {
             )
         };
         let mut noop = NoopAuditSink;
+        let mut bindings = OriginBindingTable::new();
         let err = connect_bounded_paced_with(
             &scope,
             "http://hop0.example.invalid:80/start",
@@ -1855,9 +2242,11 @@ mod tests {
                 origin_class: None,
                 window_end_unix: scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
+                origin_bindings: &mut bindings,
             },
             ConnectHooks {
                 fetcher: &fetcher,
+                resolver: &dns::resolve_ipv4,
                 now: &crate::scope::now_unix,
             },
         )
@@ -1893,7 +2282,7 @@ mod tests {
         );
         let dialed: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
         let dialed_bg = Arc::clone(&dialed);
-        let fetcher = |s: &Scope, u: &HttpUrl, req: &str| {
+        let fetcher = |s: &Scope, u: &HttpUrl, req: &str, _p: Option<&transport::PinnedTarget>| {
             let target_port = if u.host == "hop0.example.invalid" {
                 hop0_port
             } else {
@@ -1921,6 +2310,7 @@ mod tests {
             )
         };
         let mut noop = NoopAuditSink;
+        let mut bindings = OriginBindingTable::new();
         let out = connect_bounded_paced_with(
             &scope,
             "http://hop0.example.invalid:80/start",
@@ -1931,9 +2321,11 @@ mod tests {
                 origin_class: None,
                 window_end_unix: scope.window.map(|w| w.end_unix),
                 audit: &mut noop,
+                origin_bindings: &mut bindings,
             },
             ConnectHooks {
                 fetcher: &fetcher,
+                resolver: &dns::resolve_ipv4,
                 now: &crate::scope::now_unix,
             },
         )
@@ -2015,6 +2407,7 @@ mod tests {
                     origin_class: Some(OriginClass::Connect),
                     window_end_unix: None,
                     audit,
+                    origin_bindings: &mut OriginBindingTable::new(),
                 },
             )
             .unwrap_err()
@@ -2100,7 +2493,12 @@ mod tests {
     fn default_runner_timeout_dry_run_unpaced_non_timeout_and_audit_fail() {
         struct ErrRunner(fn() -> ConnectError);
         impl ConnectRunner for ErrRunner {
-            fn connect(&self, _: &str, _: bool) -> Result<ConnectOutcome, ConnectError> {
+            fn connect(
+                &self,
+                _: &str,
+                _: bool,
+                _: &mut OriginBindingTable,
+            ) -> Result<ConnectOutcome, ConnectError> {
                 Err((self.0)())
             }
         }
@@ -2114,6 +2512,7 @@ mod tests {
                     p: Option<&mut Pacer>,
                     cls: Option<OriginClass>,
                     s: &mut TimeoutCaptureSink| {
+            let mut bindings = OriginBindingTable::new();
             runner
                 .connect_with_pacer(
                     url,
@@ -2124,6 +2523,7 @@ mod tests {
                         origin_class: cls,
                         window_end_unix: None,
                         audit: s,
+                        origin_bindings: &mut bindings,
                     },
                 )
                 .unwrap_err()
@@ -2202,7 +2602,7 @@ mod tests {
         scope.osint_allowlist = vec![origin_a.into(), origin_b.into()];
         scope.pacing = Some(cfg.clone());
 
-        let fetcher = |_: &Scope, url: &HttpUrl, _: &str| {
+        let fetcher = |_: &Scope, url: &HttpUrl, _: &str, _: Option<&transport::PinnedTarget>| {
             if url.origin == origin_a {
                 Ok(transport::HttpWireResponse {
                     raw: format!(
@@ -2218,6 +2618,7 @@ mod tests {
         };
         let hooks = ConnectHooks {
             fetcher: &fetcher,
+            resolver: &dns::resolve_ipv4,
             now: &crate::scope::now_unix,
         };
         let call = |s: &Scope,
@@ -2225,12 +2626,14 @@ mod tests {
                     dry_run: bool,
                     p: Option<&mut Pacer>,
                     audit: &mut TimeoutCaptureSink| {
+            let mut bindings = OriginBindingTable::new();
             let pacing = ConnectPacing {
                 pacer: p,
                 proposed_delay_ms: None,
                 origin_class: Some(OriginClass::Osint),
                 window_end_unix: None,
                 audit,
+                origin_bindings: &mut bindings,
             };
             connect_bounded_paced_with(s, url, dry_run, pacing, hooks)
         };
@@ -2285,5 +2688,277 @@ mod tests {
             Err(ConnectError::ResponseTimeout(4))
         ));
         assert_eq!(unpaced_sink.timeouts.len(), 0);
+    }
+
+    #[derive(Default)]
+    struct RecordingDnsSink {
+        dns_events: Vec<DnsBindingAudit>,
+        pacing_events: Vec<PacingRecord>,
+        fail_dns: bool,
+        next_id: usize,
+    }
+
+    impl ConnectAuditSink for RecordingDnsSink {
+        fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
+            self.pacing_events.push(record.clone());
+            Ok(())
+        }
+        fn on_timeout(&mut self, _timeout: &TimeoutAudit) -> Result<(), AuditError> {
+            Ok(())
+        }
+        fn supports_dns_binding(&self) -> bool {
+            true
+        }
+        fn on_dns_binding(&mut self, obs: &DnsBindingAudit) -> Result<String, AuditError> {
+            if self.fail_dns {
+                return Err(AuditError::Io(std::io::Error::other("dns audit disk full")));
+            }
+            self.next_id += 1;
+            self.dns_events.push(obs.clone());
+            Ok(format!("e{}", self.next_id))
+        }
+    }
+
+    type CapturedWireReqs = Arc<std::sync::Mutex<Vec<(String, Option<transport::PinnedTarget>)>>>;
+
+    fn s19_test_scope() -> Scope {
+        use crate::origin::{OriginDepth, OriginPolicy};
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.origin_policy = Some(OriginPolicy {
+            root: "s19.invalid".into(),
+            depth: OriginDepth::AnyDepth,
+            ports: vec![18080],
+            resolver: "127.0.0.1:15353".into(),
+        });
+        scope.pacing = Some(fast_pacing_cfg());
+        scope
+    }
+
+    fn s19_pacing<'a>(
+        pacer: Option<&'a mut Pacer>,
+        audit: &'a mut dyn ConnectAuditSink,
+        origin_bindings: &'a mut OriginBindingTable,
+    ) -> ConnectPacing<'a> {
+        ConnectPacing {
+            pacer,
+            proposed_delay_ms: None,
+            origin_class: None,
+            window_end_unix: None,
+            audit,
+            origin_bindings,
+        }
+    }
+
+    #[test]
+    fn s19_policy_noop_dry_run_and_audit_failure_refuse_before_dial() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scope = s19_test_scope();
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let dns_bg = Arc::clone(&dns_calls);
+        let resolver = move |host: &str, policy: &OriginPolicy, _t: Duration| {
+            dns_bg.fetch_add(1, Ordering::SeqCst);
+            Ok(dns::DnsResolution {
+                logical_hostname: host.to_string(),
+                resolved_ip: Ipv4Addr::LOCALHOST,
+                effective_ttl: 10,
+                resolver: policy.resolver_addr().unwrap(),
+                records: vec![dns::DnsRecordObservation {
+                    owner: host.to_string(),
+                    record_type: dns::DnsRecordType::A,
+                    value: "127.0.0.1".into(),
+                    ttl: 10,
+                }],
+            })
+        };
+        let dial_bg = Arc::clone(&dial_calls);
+        let fetcher =
+            move |_: &Scope, _: &HttpUrl, _: &str, _: Option<&transport::PinnedTarget>| {
+                dial_bg.fetch_add(1, Ordering::SeqCst);
+                panic!("must not dial")
+            };
+        let hooks = ConnectHooks {
+            fetcher: &fetcher,
+            resolver: &resolver,
+            now: &|| 1_000,
+        };
+        let mut bindings = OriginBindingTable::new();
+        let mut sink = RecordingDnsSink::default();
+
+        let err = connect_bounded_paced_with(
+            &scope,
+            "http://evil-s19.invalid:18080/s19/host",
+            false,
+            s19_pacing(None, &mut sink, &mut bindings),
+            hooks,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::OriginPolicy(OriginError::OutOfScope { .. })
+        ));
+        assert_eq!(
+            (
+                dns_calls.load(Ordering::SeqCst),
+                dial_calls.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+
+        let mut noop = NoopAuditSink;
+        let err = connect_bounded_paced_with(
+            &scope,
+            "http://api.s19.invalid:18080/s19/host",
+            false,
+            s19_pacing(None, &mut noop, &mut bindings),
+            hooks,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Audit(_)));
+        assert_eq!(
+            (
+                dns_calls.load(Ordering::SeqCst),
+                dial_calls.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+
+        let dry = connect_bounded_paced_with(
+            &scope,
+            "http://api.s19.invalid:18080/s19/host",
+            true,
+            s19_pacing(None, &mut noop, &mut bindings),
+            hooks,
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(
+            (
+                dns_calls.load(Ordering::SeqCst),
+                dial_calls.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+        assert!(bindings.is_empty());
+
+        sink.fail_dns = true;
+        let err = connect_bounded_paced_with(
+            &scope,
+            "http://api.s19.invalid:18080/s19/host",
+            false,
+            s19_pacing(None, &mut sink, &mut bindings),
+            hooks,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Audit(_)));
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 0);
+        assert!(bindings.is_empty());
+    }
+
+    #[test]
+    fn s19_bound_ip_uses_zero_dns_logical_host_pacing_and_fake_clock_expiry() {
+        use std::cell::Cell;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scope = s19_test_scope();
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let captured_reqs: CapturedWireReqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dns_bg = Arc::clone(&dns_calls);
+        let resolver = move |host: &str, policy: &OriginPolicy, _t: Duration| {
+            dns_bg.fetch_add(1, Ordering::SeqCst);
+            Ok(dns::DnsResolution {
+                logical_hostname: host.to_string(),
+                resolved_ip: Ipv4Addr::LOCALHOST,
+                effective_ttl: 10,
+                resolver: policy.resolver_addr().unwrap(),
+                records: vec![dns::DnsRecordObservation {
+                    owner: host.to_string(),
+                    record_type: dns::DnsRecordType::A,
+                    value: "127.0.0.1".into(),
+                    ttl: 10,
+                }],
+            })
+        };
+        let dial_bg = Arc::clone(&dial_calls);
+        let reqs_bg = Arc::clone(&captured_reqs);
+        let fetcher =
+            move |_: &Scope, _: &HttpUrl, req: &str, p: Option<&transport::PinnedTarget>| {
+                dial_bg.fetch_add(1, Ordering::SeqCst);
+                reqs_bg.lock().unwrap().push((req.to_string(), p.cloned()));
+                Ok(transport::HttpWireResponse {
+                    raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_vec(),
+                    eof: crate::http::EofKind::Clean,
+                    peer_addr: Some("peer_addr=127.0.0.1:18080".into()),
+                })
+            };
+        let clock = Cell::new(1_000u64);
+        let hooks = ConnectHooks {
+            fetcher: &fetcher,
+            resolver: &resolver,
+            now: &|| clock.get(),
+        };
+        let mut bindings = OriginBindingTable::new();
+        let mut sink = RecordingDnsSink::default();
+        let mut pacer = Pacer::new(scope.pacing.as_ref().unwrap());
+
+        let out = connect_bounded_paced_with(
+            &scope,
+            "http://api.s19.invalid:18080/s19/host",
+            false,
+            s19_pacing(Some(&mut pacer), &mut sink, &mut bindings),
+            hooks,
+        )
+        .unwrap();
+        assert_eq!(out.origin, "http://api.s19.invalid:18080");
+        assert_eq!(out.binding_evidence_ids, vec!["e1".to_string()]);
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+
+        let ip_out = connect_bounded_paced_with(
+            &scope,
+            "http://127.0.0.1:18080/s19/host",
+            false,
+            s19_pacing(Some(&mut pacer), &mut sink, &mut bindings),
+            hooks,
+        )
+        .unwrap();
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ip_out.origin, "http://api.s19.invalid:18080");
+        assert_eq!(ip_out.url, "http://127.0.0.1:18080/s19/host");
+        assert_eq!(ip_out.binding_evidence_ids, vec!["e1".to_string()]);
+        assert_eq!(
+            sink.pacing_events.last().unwrap().origin,
+            "http://api.s19.invalid:18080"
+        );
+        let reqs = captured_reqs.lock().unwrap();
+        assert!(reqs[1].0.contains("Host: api.s19.invalid:18080\r\n"));
+        assert_eq!(
+            reqs[1]
+                .1
+                .as_ref()
+                .map(|p| (p.ip, p.logical_hostname.as_str())),
+            Some((Ipv4Addr::LOCALHOST, "api.s19.invalid"))
+        );
+
+        let dials_before_expiry = dial_calls.load(Ordering::SeqCst);
+        clock.set(1_010);
+        let exp_err = connect_bounded_paced_with(
+            &scope,
+            "http://127.0.0.1:18080/s19/host",
+            false,
+            s19_pacing(Some(&mut pacer), &mut sink, &mut bindings),
+            hooks,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            exp_err,
+            ConnectError::OriginPolicy(OriginError::BindingExpired { .. })
+        ));
+        assert_eq!(dial_calls.load(Ordering::SeqCst), dials_before_expiry);
     }
 }

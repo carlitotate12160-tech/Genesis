@@ -6,7 +6,7 @@
 //! child reaping, and ssh stderr diagnostics.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,6 +27,15 @@ pub(super) struct HttpWireResponse {
     pub(super) raw: Vec<u8>,
     pub(super) eof: EofKind,
     pub(super) peer_addr: Option<String>,
+}
+
+/// Pinned dial target for S19 `origin_policy` requests (ADR-027): transport
+/// dials `ip` directly (TCP or `ssh -W <ip>:<port>`) without OS/remote DNS
+/// resolution, while TLS SNI/cert verification uses `logical_hostname`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PinnedTarget {
+    pub(super) ip: Ipv4Addr,
+    pub(super) logical_hostname: String,
 }
 
 /// Byte stream usable for a (possibly TLS-wrapped) HTTP exchange.
@@ -72,17 +81,24 @@ impl Write for PipeStream {
 /// Returns the raw response bytes plus how the stream ended (`EofKind`):
 /// `Clean` (TCP FIN or TLS `close_notify`), `Unclean` (`UnexpectedEof` after
 /// handshake), or `CapStop` (our own wire cap stopped reading).
-pub(super) fn http_get(
+/// S19-aware variant of `http_get`: when `pinned` is `Some`, dials the
+/// resolved IPv4 directly (never `ToSocketAddrs` or remote SSH hostname
+/// resolution) while using `pinned.logical_hostname` for TLS SNI/verification.
+pub(super) fn http_get_pinned(
     scope: &Scope,
     url: &HttpUrl,
     request: &str,
+    pinned: Option<&PinnedTarget>,
 ) -> Result<HttpWireResponse, ConnectError> {
-    http_get_with(
+    http_get_with_pinned(
         scope,
         url,
         request,
-        Arc::new(default_resolve),
-        &default_dial,
+        TransportDial {
+            pinned,
+            resolver: Arc::new(default_resolve),
+            dialer: &default_dial,
+        },
     )
 }
 
@@ -205,15 +221,23 @@ fn resolve_bounded(
 
 fn prepare_tunnel(
     scope: &Scope,
-    url: &HttpUrl,
+    dial_host: &str,
+    port: u16,
     budget: HopBudget,
     now: impl FnOnce() -> Instant,
 ) -> Result<std::process::Command, ConnectError> {
-    let setup = direct_tcpip_command(&scope.transport, &url.host, url.port);
+    let setup = direct_tcpip_command(&scope.transport, dial_host, port);
     budget.check(None, now())?;
     setup.map_err(|e| ConnectError::TransportUnsupported(e.to_string()))
 }
 
+pub(super) struct TransportDial<'a> {
+    pub(super) pinned: Option<&'a PinnedTarget>,
+    pub(super) resolver: Resolver,
+    pub(super) dialer: &'a dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
+}
+
+#[cfg(test)]
 pub(super) fn http_get_with(
     scope: &Scope,
     url: &HttpUrl,
@@ -221,57 +245,130 @@ pub(super) fn http_get_with(
     resolver: Resolver,
     dialer: &dyn Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
 ) -> Result<HttpWireResponse, ConnectError> {
+    http_get_with_pinned(
+        scope,
+        url,
+        request,
+        TransportDial {
+            pinned: None,
+            resolver,
+            dialer,
+        },
+    )
+}
+
+pub(super) fn http_get_with_pinned(
+    scope: &Scope,
+    url: &HttpUrl,
+    request: &str,
+    dial: TransportDial<'_>,
+) -> Result<HttpWireResponse, ConnectError> {
     let mode = scope
         .mode_enum()
         .map_err(|e| ConnectError::ScopeInvalid(e.to_string()))?;
     let budget = HopBudget::new(scope, url);
     budget.check(None, Instant::now())?;
+    let tls_host = dial
+        .pinned
+        .map_or(url.host.as_str(), |p| p.logical_hostname.as_str());
     if matches!(scope.transport, TransportConfig::Direct) {
-        let addrs = resolve_bounded(url, resolver, budget)?;
-        if mode == ScopeMode::Live {
-            validate_resolved_addrs(&url.origin, &addrs)?;
-        } else if addrs.is_empty() {
-            return Err(ConnectError::DirectConnect(format!(
-                "{}:{} resolved to no addresses",
-                url.host, url.port
-            )));
-        }
-        let (stream, pinned_addr) = tcp_connect_pinned(
-            url,
-            &addrs,
-            DialBudget {
-                mode,
-                deadline: budget.connect_deadline,
-                timeout: budget.connect_timeout,
-            },
-            dialer,
-        )?;
-        let peer_addr = if mode == ScopeMode::Live {
-            "peer_addr=redacted class=global guard=pass".to_string()
-        } else {
-            format!("peer_addr={pinned_addr}")
-        };
-        // Keep a cloned handle so the caller can shut the socket down on
-        // deadline and promptly end the worker's pending I/O (`CodeRabbit` F5).
-        let guard = stream.try_clone().map_err(ConnectError::Io)?;
-        let (raw, eof) = exchange(
+        return http_get_direct(
             scope,
             url,
             request,
-            ExchangeInput {
-                io: Box::new(stream),
-                child: None,
-                sock_guard: Some(guard),
+            DirectExchangeCtx {
+                tls_host,
+                mode,
                 budget,
+                dial,
             },
-        )?;
-        return Ok(HttpWireResponse {
-            raw,
-            eof,
-            peer_addr: Some(peer_addr),
-        });
+        );
     }
-    let mut cmd = prepare_tunnel(scope, url, budget, Instant::now)?;
+    http_get_tunnel(scope, url, request, budget, dial.pinned)
+}
+
+struct DirectExchangeCtx<'a> {
+    tls_host: &'a str,
+    mode: ScopeMode,
+    budget: HopBudget,
+    dial: TransportDial<'a>,
+}
+
+fn http_get_direct(
+    scope: &Scope,
+    url: &HttpUrl,
+    request: &str,
+    ctx: DirectExchangeCtx<'_>,
+) -> Result<HttpWireResponse, ConnectError> {
+    let DirectExchangeCtx {
+        tls_host,
+        mode,
+        budget,
+        dial:
+            TransportDial {
+                pinned,
+                resolver,
+                dialer,
+            },
+    } = ctx;
+    let addrs = if let Some(p) = pinned {
+        vec![SocketAddr::new(IpAddr::V4(p.ip), url.port)]
+    } else {
+        resolve_bounded(url, resolver, budget)?
+    };
+    if mode == ScopeMode::Live {
+        validate_resolved_addrs(&url.origin, &addrs)?;
+    } else if addrs.is_empty() {
+        return Err(ConnectError::DirectConnect(format!(
+            "{}:{} resolved to no addresses",
+            url.host, url.port
+        )));
+    }
+    let (stream, pinned_addr) = tcp_connect_pinned(
+        url,
+        &addrs,
+        DialBudget {
+            mode,
+            deadline: budget.connect_deadline,
+            timeout: budget.connect_timeout,
+        },
+        dialer,
+    )?;
+    let peer_addr = if mode == ScopeMode::Live {
+        "peer_addr=redacted class=global guard=pass".to_string()
+    } else {
+        format!("peer_addr={pinned_addr}")
+    };
+    let guard = stream.try_clone().map_err(ConnectError::Io)?;
+    let (raw, eof) = exchange(
+        scope,
+        url,
+        tls_host,
+        request,
+        ExchangeInput {
+            io: Box::new(stream),
+            child: None,
+            sock_guard: Some(guard),
+            budget,
+        },
+    )?;
+    Ok(HttpWireResponse {
+        raw,
+        eof,
+        peer_addr: Some(peer_addr),
+    })
+}
+
+fn http_get_tunnel(
+    scope: &Scope,
+    url: &HttpUrl,
+    request: &str,
+    budget: HopBudget,
+    pinned: Option<&PinnedTarget>,
+) -> Result<HttpWireResponse, ConnectError> {
+    let tls_host = pinned.map_or(url.host.as_str(), |p| p.logical_hostname.as_str());
+    let dial_host = pinned.map_or_else(|| url.host.clone(), |p| p.ip.to_string());
+    let mut cmd = prepare_tunnel(scope, &dial_host, url.port, budget, Instant::now)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -298,6 +395,7 @@ pub(super) fn http_get_with(
     let (raw, eof) = exchange(
         scope,
         url,
+        tls_host,
         request,
         ExchangeInput {
             io: Box::new(pipe),
@@ -658,6 +756,7 @@ fn spawn_stderr_reader(
 fn exchange(
     scope: &Scope,
     url: &HttpUrl,
+    tls_host: &str,
     request: &str,
     input: ExchangeInput,
 ) -> Result<(Vec<u8>, EofKind), ConnectError> {
@@ -673,7 +772,7 @@ fn exchange(
         }
     };
     let tls = if url.scheme == "https" {
-        match tls_config(scope, &url.host) {
+        match tls_config(scope, tls_host) {
             Ok(t) => Some(t),
             Err(e) => {
                 let error = budget.check(None, Instant::now()).err().unwrap_or(e);
@@ -689,7 +788,7 @@ fn exchange(
     let job = ExchangeJob {
         io: input.io,
         tls,
-        host: url.host.clone(),
+        host: tls_host.to_string(),
         raw_url: url.raw.clone(),
         request: request.to_string(),
         cap,
@@ -1216,10 +1315,11 @@ Connection: close\r\n\r\nedge-web01 ok",
             if !window {
                 current.window_cutoff = None;
             }
-            let result = dispatch_and_parse_hop(&scope, url, Some(&mut pacer), &|s, u, _| {
-                prepare_tunnel(s, u, current, || at)?;
-                panic!("failed setup reached spawn")
-            });
+            let result =
+                dispatch_and_parse_hop(&scope, url, None, Some(&mut pacer), &|s, u, _, _| {
+                    prepare_tunnel(s, &u.host, u.port, current, || at)?;
+                    panic!("failed setup reached spawn")
+                });
             if expect_timeout {
                 assert!(matches!(result, Err(ConnectError::ConnectTimeout(2))));
             } else {
@@ -1230,9 +1330,9 @@ Connection: close\r\n\r\nedge-web01 ok",
             assert_eq!(pacer.backoff_level(&url.origin), 0);
         }
         let lab = Scope::default_lab();
-        assert!(prepare_tunnel(&lab, url, budget, || before).is_ok());
+        assert!(prepare_tunnel(&lab, &url.host, url.port, budget, || before).is_ok());
         assert!(matches!(
-            prepare_tunnel(&lab, url, budget, || cutoff),
+            prepare_tunnel(&lab, &url.host, url.port, budget, || cutoff),
             Err(ConnectError::ConnectTimeout(2))
         ));
     }
@@ -1675,6 +1775,70 @@ Connection: close\r\n\r\nedge-web01 ok",
         assert!(
             matches!(err, ConnectError::ResponseTimeout(1)),
             "expected ResponseTimeout(1) when total dribble time > 180ms, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn s19_pinned_transport_skips_os_resolver_and_pins_ssh_tunnel_ip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Direct pinned dial never invokes OS ToSocketAddrs resolver and dials exact pinned IP.
+        let port =
+            one_shot_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let scope = direct_scope(port);
+        let url = crate::url::parse_http_url_for_origin_policy(&format!(
+            "http://api.s19.invalid:{port}/s19/host"
+        ))
+        .unwrap();
+        let req = crate::http::build_request(&url);
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver_bg = Arc::clone(&resolver_calls);
+        let pinned = PinnedTarget {
+            ip: Ipv4Addr::LOCALHOST,
+            logical_hostname: "api.s19.invalid".into(),
+        };
+        let wire = http_get_with_pinned(
+            &scope,
+            &url,
+            &req,
+            TransportDial {
+                pinned: Some(&pinned),
+                resolver: Arc::new(move |_, _| {
+                    resolver_bg.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::Error::other("OS resolver must not be called"))
+                }),
+                dialer: &default_dial,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            wire.peer_addr.as_deref(),
+            Some(format!("peer_addr=127.0.0.1:{port}").as_str())
+        );
+
+        // 2. SSH lab prepare_tunnel passes resolved IPv4 to `ssh -W <ip>:<port>`, never hostname.
+        let ssh_lab = Scope::default_lab();
+        let ssh_url = crate::url::parse_http_url_for_origin_policy(
+            "http://inventory-api.lab.internal:8080/api/v1/services",
+        )
+        .unwrap();
+        let budget = HopBudget::new(&ssh_lab, &ssh_url);
+        let cmd = prepare_tunnel(&ssh_lab, "10.219.0.2", 8080, budget, Instant::now).unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-W" && w[1] == "10.219.0.2:8080"),
+            "expected ssh -W 10.219.0.2:8080, got {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("inventory-api.lab.internal")),
+            "ssh tunnel must not pass hostname to remote resolver: {args:?}"
         );
     }
 }

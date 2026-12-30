@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::origin::is_ip_literal;
+use crate::origin::{OriginError, OriginPolicy, parse_canonical_ip};
 use crate::pacing::{OriginClass, PacingConfig, PacingError};
 
 /// Explicit owner authorization window (unix seconds, inclusive bounds).
@@ -188,6 +190,11 @@ pub struct Scope {
     /// request may execute; exact string match on canonical origin.
     #[serde(default)]
     pub osint_allowlist: Vec<String>,
+    /// Optional lab-only origin policy and explicit DNS resolver (S19 / ADR-027).
+    /// Omitted when `None` so existing saved scopes stay unchanged. Rejected in
+    /// live mode, on non-lab transports, or alongside non-empty allowlists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_policy: Option<OriginPolicy>,
     /// Deterministic OPSEC pacing, heavy-tailed jitter/burst, circadian calendar,
     /// and rate-limit budget configuration for `connect_bounded` (ADR-014).
     /// Required whenever an origin in `osint_allowlist` is accessed; enforced for
@@ -262,6 +269,10 @@ pub enum ScopeError {
     InvalidResponseTimeoutOrigin { index: usize },
     #[error("canonical scope serialization failed: {0}")]
     CanonicalSerialize(String),
+    #[error("invalid origin_policy configuration (S19): {0}")]
+    InvalidOriginPolicy(String),
+    #[error("origin policy refused connect (S19): {0}")]
+    OriginPolicyRefused(#[from] OriginError),
 }
 
 /// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
@@ -434,6 +445,7 @@ impl Scope {
             high_impact_tools: default_high_impact_tools(),
             connect_allowlist: Vec::new(),
             osint_allowlist: Vec::new(),
+            origin_policy: None,
             pacing: None,
             tls_ca_path: None,
             max_timeout_secs: 10,
@@ -485,6 +497,15 @@ impl Scope {
             pacing.validate()?;
         }
         validate_targets_transport(mode, &self.targets, &self.transport)?;
+        if let Some(policy) = &self.origin_policy {
+            validate_origin_policy(
+                mode,
+                &self.transport,
+                &self.connect_allowlist,
+                &self.osint_allowlist,
+                policy,
+            )?;
+        }
         Ok(())
     }
 
@@ -598,6 +619,33 @@ impl Scope {
     /// # Errors
     /// Returns `ConnectOriginNotAllowed` when the origin is in neither allowlist.
     pub fn classify_connect_origin(&self, origin: &str) -> Result<OriginClass, ScopeError> {
+        if let Some(policy) = &self.origin_policy {
+            let parsed = crate::url::parse_http_url_for_origin_policy(origin).map_err(|e| {
+                ScopeError::OriginPolicyRefused(OriginError::InvalidHostname(e.to_string()))
+            })?;
+            if parsed.origin != origin || parsed.path != "/" {
+                return Err(ScopeError::OriginPolicyRefused(
+                    OriginError::InvalidHostname(
+                        "expected canonical scheme://host:port origin".into(),
+                    ),
+                ));
+            }
+            if !policy.allows_port(parsed.port) {
+                return Err(ScopeError::OriginPolicyRefused(
+                    OriginError::PortNotAllowed { port: parsed.port },
+                ));
+            }
+            if is_ip_literal(&parsed.host) {
+                if !matches!(parse_canonical_ip(&parsed.host), Some(IpAddr::V4(_))) {
+                    return Err(ScopeError::OriginPolicyRefused(
+                        OriginError::InvalidHostname("IPv6 literals are not supported".into()),
+                    ));
+                }
+                return Ok(OriginClass::Connect);
+            }
+            let _ = policy.matches_hostname(&parsed.host)?;
+            return Ok(OriginClass::Connect);
+        }
         if self.osint_allowlist.iter().any(|o| o == origin) {
             Ok(OriginClass::Osint)
         } else if self.connect_allowlist.iter().any(|o| o == origin) {
@@ -849,42 +897,35 @@ fn validate_targets_transport(
     Ok(())
 }
 
-/// True when `raw` represents an IPv4 or IPv6 literal (including bracketed
-/// IPv6, IPv4-mapped IPv6, trailing dots, and shorthand/octal/hex IPv4 forms).
-#[must_use]
-pub fn is_ip_literal(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        return false;
+fn validate_origin_policy(
+    mode: ScopeMode,
+    transport: &TransportConfig,
+    connect_allowlist: &[String],
+    osint_allowlist: &[String],
+    policy: &OriginPolicy,
+) -> Result<(), ScopeError> {
+    policy
+        .validate()
+        .map_err(|e| ScopeError::InvalidOriginPolicy(e.to_string()))?;
+    if mode != ScopeMode::Lab {
+        return Err(ScopeError::InvalidOriginPolicy(
+            "origin_policy is only permitted in mode 'lab'".into(),
+        ));
     }
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    let without_zone = unbracketed
-        .split_once('%')
-        .map_or(unbracketed, |(addr, _)| addr);
-    if without_zone.parse::<IpAddr>().is_ok() {
-        return true;
+    if !matches!(
+        transport,
+        TransportConfig::Direct | TransportConfig::SshLab { .. }
+    ) {
+        return Err(ScopeError::InvalidOriginPolicy(
+            "origin_policy is only permitted on lab 'direct' or 'ssh_lab' transports".into(),
+        ));
     }
-    if without_zone.contains(':') {
-        return true;
+    if !connect_allowlist.is_empty() || !osint_allowlist.is_empty() {
+        return Err(ScopeError::InvalidOriginPolicy(
+            "origin_policy cannot be combined with connect_allowlist or osint_allowlist".into(),
+        ));
     }
-    let labels: Vec<&str> = without_zone.split('.').collect();
-    (1..=4).contains(&labels.len()) && labels.iter().all(|l| is_numeric_ipv4_label(l))
-}
-
-fn is_numeric_ipv4_label(label: &str) -> bool {
-    if label.is_empty() {
-        return false;
-    }
-    if let Some(hex) = label
-        .strip_prefix("0x")
-        .or_else(|| label.strip_prefix("0X"))
-    {
-        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    label.bytes().all(|b| b.is_ascii_digit())
+    Ok(())
 }
 
 fn is_valid_live_hostname(raw: &str) -> bool {
@@ -1923,5 +1964,101 @@ mod tests {
         d.response_timeout_ms
             .insert("https://ct.invalid:443".into(), 60_000);
         assert_ne!(a.sha256().unwrap(), d.sha256().unwrap());
+    }
+
+    #[test]
+    fn origin_policy_scope_validation_and_legacy_omission() {
+        use crate::origin::{OriginDepth, OriginPolicy};
+
+        // Legacy scopes omit `origin_policy` when serialized.
+        let legacy = Scope::default_lab();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("origin_policy"));
+
+        let policy = OriginPolicy {
+            root: "s19.invalid".into(),
+            depth: OriginDepth::AnyDepth,
+            ports: vec![18080, 18444],
+            resolver: "127.0.0.1:15353".into(),
+        };
+
+        // Valid on lab Direct and lab SshLab.
+        let mut s_direct = Scope::default_lab();
+        s_direct.transport = TransportConfig::Direct;
+        s_direct.origin_policy = Some(policy.clone());
+        assert!(s_direct.validate().is_ok());
+        assert_eq!(
+            s_direct
+                .classify_connect_origin("https://api.s19.invalid:18444")
+                .unwrap(),
+            OriginClass::Connect
+        );
+        assert_eq!(
+            s_direct
+                .classify_connect_origin("https://127.0.0.1:18444")
+                .unwrap(),
+            OriginClass::Connect
+        );
+        assert!(matches!(
+            s_direct.classify_connect_origin("https://evil-s19.invalid:18444"),
+            Err(ScopeError::OriginPolicyRefused(
+                OriginError::OutOfScope { .. }
+            ))
+        ));
+
+        let mut s_ssh_lab = Scope::default_lab();
+        s_ssh_lab.origin_policy = Some(policy.clone());
+        assert!(s_ssh_lab.validate().is_ok());
+
+        // Rejected in live mode, on Ssh (even in lab mode with window), on DockerExec,
+        // and alongside non-empty connect_allowlist or osint_allowlist.
+        let mut s_live = s_direct.clone();
+        s_live.mode = "live".into();
+        s_live.targets = vec!["api.s19.invalid".into()];
+        assert!(matches!(
+            s_live.validate(),
+            Err(ScopeError::InvalidOriginPolicy(_))
+        ));
+
+        let mut s_ssh = s_direct.clone();
+        s_ssh.transport = TransportConfig::Ssh {
+            host: "127.0.0.1".into(),
+            port: 2222,
+            user: "operator".into(),
+            key_path: "keys/op".into(),
+            known_hosts_path: "keys/kh".into(),
+        };
+        s_ssh.window = Some(Window {
+            start_unix: 1,
+            end_unix: u64::MAX - 1,
+        });
+        assert!(matches!(
+            s_ssh.validate(),
+            Err(ScopeError::InvalidOriginPolicy(_))
+        ));
+
+        let mut s_docker = Scope::default_lab();
+        s_docker.transport = TransportConfig::DockerExec {
+            container: "genesis-target".into(),
+        };
+        s_docker.origin_policy = Some(policy.clone());
+        assert!(matches!(
+            s_docker.validate(),
+            Err(ScopeError::InvalidOriginPolicy(_))
+        ));
+
+        let mut s_with_allow = s_direct.clone();
+        s_with_allow.connect_allowlist = vec!["http://127.0.0.1:18080".into()];
+        assert!(matches!(
+            s_with_allow.validate(),
+            Err(ScopeError::InvalidOriginPolicy(_))
+        ));
+
+        let mut s_with_osint = s_direct;
+        s_with_osint.osint_allowlist = vec!["http://127.0.0.1:18090".into()];
+        assert!(matches!(
+            s_with_osint.validate(),
+            Err(ScopeError::InvalidOriginPolicy(_))
+        ));
     }
 }

@@ -394,6 +394,7 @@ mod tests {
             truncated: false,
             dry_run: false,
             peer_addr: None,
+            binding_evidence_ids: Vec::new(),
         };
         let line = connect_effect_line(&conn, false, "h: v", "b");
         for key in [

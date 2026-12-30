@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use genesis::audit::{AuditError, AuditKind, AuditLog, read_all as read_audit_all};
 use genesis::connect::{
     ConnectError, ConnectPacing, ConnectRunner, RunAuditSink, ScopeConnector, has_url_query,
-    query_keys,
+    parse_http_url_for_scope, query_keys,
 };
 use genesis::effect::{
     capped_connect_effect, capped_exec_effect, connect_action_line, connect_effect_fields,
@@ -26,6 +26,7 @@ use genesis::effect::{
 };
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
+use genesis::origin::{OriginBindingTable, check_exec_argv};
 use genesis::pacing::{Pacer, PriorPacingCounts, parse_pacing_audit_line};
 use genesis::reasoner::{RunContext, RunMeta, RunOutcome, run_loop};
 use genesis::redact::{RedactingLlm, redact_secrets, redact_with_terms};
@@ -168,6 +169,26 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
             &format!("refused command {program}: {e}"),
         )?;
         return Err(anyhow::anyhow!("refused: {e}"));
+    }
+
+    if let Some(policy) = &scope.origin_policy {
+        // S19 process-local boundary: one-shot `genesis exec` always starts with
+        // an empty table and never reconstructs bindings from audit/state logs.
+        let empty_bindings = OriginBindingTable::new();
+        if let Err(e) = check_exec_argv(
+            policy,
+            &empty_bindings,
+            program,
+            &cmd_args,
+            genesis::scope::now_unix(),
+        ) {
+            let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
+            audit.append(
+                AuditKind::Refusal,
+                &format!("refused command {program}: {e}"),
+            )?;
+            return Err(anyhow::anyhow!("refused: {e}"));
+        }
     }
 
     let target = scope
@@ -396,6 +417,7 @@ fn run_loop_guarded(
         },
         state,
         audit,
+        origin_bindings: OriginBindingTable::new(),
         verbose: true,
     };
     Ok(run_loop(&opts.goal, &mut ctx)?)
@@ -482,6 +504,9 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
             state: &mut state,
             max_output_bytes: scope.max_output_bytes,
         };
+        // S19 process-local boundary: one-shot `genesis connect` starts with an
+        // empty table and never replays prior audit records into bindings.
+        let mut origin_bindings = OriginBindingTable::new();
         connector.connect_with_pacer(
             url,
             scope.dry_run || dry_run_flag,
@@ -491,6 +516,7 @@ fn cmd_connect(args: &[String]) -> anyhow::Result<ExitCode> {
                 origin_class: None,
                 window_end_unix: scope.window.map(|w| w.end_unix),
                 audit: &mut sink,
+                origin_bindings: &mut origin_bindings,
             },
         )
     };
@@ -610,7 +636,12 @@ fn reconstruct_prior_pacing_for_scope(
     scope: &Scope,
 ) -> Result<PriorPacingCounts, AuditError> {
     let candidates = scope_allowlist_origins(scope);
-    reconstruct_prior_pacing_with_terms(audit_path, &scope.targets, &candidates)
+    reconstruct_prior_pacing_with_terms_for_policy(
+        audit_path,
+        &scope.targets,
+        &candidates,
+        scope.origin_policy.is_some(),
+    )
 }
 
 fn scope_allowlist_origins(scope: &Scope) -> Vec<String> {
@@ -620,7 +651,7 @@ fn scope_allowlist_origins(scope: &Scope) -> Vec<String> {
         .iter()
         .chain(scope.osint_allowlist.iter())
     {
-        if let Ok(parsed) = genesis::connect::parse_http_url(raw)
+        if let Ok(parsed) = parse_http_url_for_scope(scope, raw)
             && !origins.contains(&parsed.origin)
         {
             origins.push(parsed.origin);
@@ -629,11 +660,42 @@ fn scope_allowlist_origins(scope: &Scope) -> Vec<String> {
     origins
 }
 
+fn parse_origin_for_pacing(raw: &str, use_origin_policy: bool) -> Option<String> {
+    if use_origin_policy {
+        genesis::connect::parse_http_url_for_origin_policy(raw)
+            .ok()
+            .map(|u| u.origin)
+    } else {
+        genesis::connect::parse_http_url(raw).ok().map(|u| u.origin)
+    }
+}
+
+#[cfg(test)]
 fn reconstruct_prior_pacing_with_terms(
     audit_path: &Path,
     terms: &[String],
     candidate_origins: &[String],
 ) -> Result<PriorPacingCounts, AuditError> {
+    reconstruct_prior_pacing_with_terms_for_policy(audit_path, terms, candidate_origins, false)
+}
+
+struct PriorPacingCtx<'a> {
+    terms: &'a [String],
+    candidate_origins: &'a [String],
+    use_origin_policy: bool,
+}
+
+fn reconstruct_prior_pacing_with_terms_for_policy(
+    audit_path: &Path,
+    terms: &[String],
+    candidate_origins: &[String],
+    use_origin_policy: bool,
+) -> Result<PriorPacingCounts, AuditError> {
+    let ctx = PriorPacingCtx {
+        terms,
+        candidate_origins,
+        use_origin_policy,
+    };
     let events = read_audit_all(audit_path)?;
     let start = events
         .iter()
@@ -648,18 +710,12 @@ fn reconstruct_prior_pacing_with_terms(
     for ev in &events[start..] {
         if let Some(p) = &ev.pacing {
             if !p.dry_run {
-                record_prior_pacing_origin(
-                    &mut prior,
-                    &mut pending_redacted,
-                    &p.origin,
-                    terms,
-                    candidate_origins,
-                );
+                record_prior_pacing_origin(&mut prior, &mut pending_redacted, &p.origin, &ctx);
             }
             continue;
         }
         if let Some(t) = &ev.timeout {
-            let origin = resolve_timeout_origin(&t.origin, terms, candidate_origins)?;
+            let origin = resolve_timeout_origin(&t.origin, &ctx)?;
             prior.consecutive_backoffs.insert(origin, t.backoff_level);
             continue;
         }
@@ -667,11 +723,16 @@ fn reconstruct_prior_pacing_with_terms(
             AuditKind::Decision => {
                 if let Some((origin, false)) = parse_pacing_audit_line(&ev.detail) {
                     if let Some(prev) = pending_redacted.take() {
-                        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+                        attribute_redacted_pacing(
+                            &mut prior,
+                            &prev,
+                            ctx.terms,
+                            ctx.candidate_origins,
+                        );
                     }
                     prior.total = prior.total.saturating_add(1);
                     if origin.contains("[REDACTED:target]")
-                        || genesis::connect::parse_http_url(&origin).is_err()
+                        || parse_origin_for_pacing(&origin, ctx.use_origin_policy).is_none()
                     {
                         pending_redacted = Some(origin);
                     } else {
@@ -681,24 +742,18 @@ fn reconstruct_prior_pacing_with_terms(
                 }
             }
             AuditKind::Effect => {
-                handle_effect_for_prior_pacing(
-                    &ev.detail,
-                    &mut prior,
-                    &mut pending_redacted,
-                    terms,
-                    candidate_origins,
-                );
+                handle_effect_for_prior_pacing(&ev.detail, &mut prior, &mut pending_redacted, &ctx);
             }
             AuditKind::Proposal | AuditKind::Refusal | AuditKind::Error => {
                 if let Some(prev) = pending_redacted.take() {
-                    attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+                    attribute_redacted_pacing(&mut prior, &prev, ctx.terms, ctx.candidate_origins);
                 }
             }
             AuditKind::Action | AuditKind::Report => {}
         }
     }
     if let Some(prev) = pending_redacted.take() {
-        attribute_redacted_pacing(&mut prior, &prev, terms, candidate_origins);
+        attribute_redacted_pacing(&mut prior, &prev, ctx.terms, ctx.candidate_origins);
     }
     Ok(prior)
 }
@@ -707,17 +762,16 @@ fn record_prior_pacing_origin(
     prior: &mut PriorPacingCounts,
     pending_redacted: &mut Option<String>,
     raw_origin: &str,
-    terms: &[String],
-    candidate_origins: &[String],
+    ctx: &PriorPacingCtx<'_>,
 ) {
     if let Some(prev) = pending_redacted.take() {
-        attribute_redacted_pacing(prior, &prev, terms, candidate_origins);
+        attribute_redacted_pacing(prior, &prev, ctx.terms, ctx.candidate_origins);
     }
     prior.total = prior.total.saturating_add(1);
     if raw_origin.contains("[REDACTED:target]") {
         *pending_redacted = Some(raw_origin.to_string());
-    } else if let Ok(parsed) = genesis::connect::parse_http_url(raw_origin) {
-        let count = prior.per_origin.entry(parsed.origin).or_insert(0);
+    } else if let Some(parsed) = parse_origin_for_pacing(raw_origin, ctx.use_origin_policy) {
+        let count = prior.per_origin.entry(parsed).or_insert(0);
         *count = count.saturating_add(1);
     } else {
         *pending_redacted = Some(raw_origin.to_string());
@@ -726,25 +780,24 @@ fn record_prior_pacing_origin(
 
 /// Resolve a typed timeout origin to its canonical URL form (ADR-026).
 ///
-/// Unredacted valid HTTP/HTTPS origins normalize via `parse_http_url`.
+/// Unredacted valid HTTP/HTTPS origins normalize via the active URL parser.
 /// Redacted origins require a unique match against `candidate_origins` under
 /// `redact_with_terms`; zero or multiple matches return `AuditError::InvalidAudit`.
 fn resolve_timeout_origin(
     raw_origin: &str,
-    terms: &[String],
-    candidate_origins: &[String],
+    ctx: &PriorPacingCtx<'_>,
 ) -> Result<String, AuditError> {
     if !raw_origin.contains("[REDACTED:")
-        && let Ok(parsed) = genesis::connect::parse_http_url(raw_origin)
+        && let Some(parsed) = parse_origin_for_pacing(raw_origin, ctx.use_origin_policy)
     {
-        return Ok(parsed.origin);
+        return Ok(parsed);
     }
     let mut matches: Vec<String> = Vec::new();
-    for cand in candidate_origins {
-        let canonical = genesis::connect::parse_http_url(cand)
-            .ok()
-            .map_or_else(|| cand.clone(), |u| u.origin);
-        if redact_with_terms(terms, &canonical).text == raw_origin && !matches.contains(&canonical)
+    for cand in ctx.candidate_origins {
+        let canonical =
+            parse_origin_for_pacing(cand, ctx.use_origin_policy).unwrap_or_else(|| cand.clone());
+        if redact_with_terms(ctx.terms, &canonical).text == raw_origin
+            && !matches.contains(&canonical)
         {
             matches.push(canonical);
         }
@@ -764,21 +817,19 @@ fn handle_effect_for_prior_pacing(
     detail: &str,
     prior: &mut PriorPacingCounts,
     pending_redacted: &mut Option<String>,
-    terms: &[String],
-    candidate_origins: &[String],
+    ctx: &PriorPacingCtx<'_>,
 ) {
     if let Some(fields) = connect_effect_fields(detail)
         && let (Some(raw), Some(status)) = (fields.origin, fields.status)
     {
-        let origin = genesis::connect::parse_http_url(raw)
-            .ok()
-            .map_or_else(|| raw.to_owned(), |url| url.origin);
+        let origin =
+            parse_origin_for_pacing(raw, ctx.use_origin_policy).unwrap_or_else(|| raw.to_owned());
         if let Some(redacted) = pending_redacted.take() {
-            if redact_with_terms(terms, &origin).text == redacted {
+            if redact_with_terms(ctx.terms, &origin).text == redacted {
                 let count = prior.per_origin.entry(origin.clone()).or_insert(0);
                 *count = count.saturating_add(1);
             } else {
-                attribute_redacted_pacing(prior, &redacted, terms, candidate_origins);
+                attribute_redacted_pacing(prior, &redacted, ctx.terms, ctx.candidate_origins);
             }
         }
         if status == 429 || (500..600).contains(&status) {
@@ -789,15 +840,14 @@ fn handle_effect_for_prior_pacing(
         }
     } else if let Some(err_origin) = connect_error_url_tokens(detail)
         .first()
-        .and_then(|raw| genesis::connect::parse_http_url(raw).ok())
-        .map(|url| url.origin)
+        .and_then(|raw| parse_origin_for_pacing(raw, ctx.use_origin_policy))
         && let Some(redacted) = pending_redacted.take()
     {
-        if redact_with_terms(terms, &err_origin).text == redacted {
+        if redact_with_terms(ctx.terms, &err_origin).text == redacted {
             let count = prior.per_origin.entry(err_origin).or_insert(0);
             *count = count.saturating_add(1);
         } else {
-            attribute_redacted_pacing(prior, &redacted, terms, candidate_origins);
+            attribute_redacted_pacing(prior, &redacted, ctx.terms, ctx.candidate_origins);
         }
     }
 }

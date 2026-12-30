@@ -548,14 +548,39 @@ fn ensure_dirty_lab_ready(test_name: &str) -> bool {
     false
 }
 
+struct MockLlmReply {
+    content: String,
+    delay_before_ms: u64,
+}
+
+impl MockLlmReply {
+    fn immediate(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            delay_before_ms: 0,
+        }
+    }
+
+    fn delayed(content: impl Into<String>, delay_before_ms: u64) -> Self {
+        Self {
+            content: content.into(),
+            delay_before_ms,
+        }
+    }
+}
+
 struct MockLlmServer {
     addr: std::net::SocketAddr,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<Result<usize, String>>,
+    handle: std::thread::JoinHandle<Result<(usize, Vec<std::time::Instant>), String>>,
 }
 
 impl MockLlmServer {
     fn spawn(replies: Vec<String>) -> Self {
+        Self::spawn_replies(replies.into_iter().map(MockLlmReply::immediate).collect())
+    }
+
+    fn spawn_replies(replies: Vec<MockLlmReply>) -> Self {
         use std::io::{ErrorKind, Read, Write};
         use std::net::TcpListener;
         use std::sync::Arc;
@@ -571,7 +596,8 @@ impl MockLlmServer {
 
         let handle = std::thread::spawn(move || {
             let mut served = 0usize;
-            for content in replies {
+            let mut reply_instants = Vec::with_capacity(expected);
+            for reply in replies {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 let mut stream = loop {
                     match listener.accept() {
@@ -601,11 +627,15 @@ impl MockLlmServer {
                 let mut buf = [0u8; 8192];
                 let _ = stream.read(&mut buf);
 
+                if reply.delay_before_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(reply.delay_before_ms));
+                }
+
                 let body = serde_json::json!({
                     "choices": [{
                         "message": {
                             "role": "assistant",
-                            "content": content
+                            "content": reply.content
                         }
                     }]
                 })
@@ -615,19 +645,24 @@ impl MockLlmServer {
                     body.len(),
                     body
                 );
+                reply_instants.push(Instant::now());
                 stream
                     .write_all(resp.as_bytes())
                     .map_err(|e| format!("mock LLM write failed: {e}"))?;
                 let _ = stream.flush();
                 served += 1;
             }
-            Ok(served)
+            Ok((served, reply_instants))
         });
 
         Self { addr, stop, handle }
     }
 
     fn finish(self) -> Result<usize, String> {
+        self.finish_with_instants().map(|(served, _)| served)
+    }
+
+    fn finish_with_instants(self) -> Result<(usize, Vec<std::time::Instant>), String> {
         use std::sync::atomic::Ordering;
 
         self.stop.store(true, Ordering::Release);
@@ -938,4 +973,946 @@ fn cli_run_trap3_lab_e2e_rejects_fabricated_report() {
         !score_stdout.contains("aborted=true"),
         "unexpected aborted=true in score output:\n{score_stdout}"
     );
+}
+
+static S19_LAB_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn s19_http_get_loopback(port: u16, path: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("connect 127.0.0.1:{port} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {path} failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {path} failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response from {path}"))?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(format!("non-200 response from {path}: {head}"));
+    }
+    Ok(body.to_string())
+}
+
+fn s19_probe_dns_udp_and_tcp() -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    let q: &[u8] =
+        b"\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03api\x03s19\x07invalid\x00\x00\x01\x00\x01";
+    let expected_tail: &[u8] = b"\x00\x04\x7f\x00\x00\x01";
+    let addr = SocketAddr::from(([127, 0, 0, 1], 15353));
+
+    let udp = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp bind: {e}"))?;
+    udp.set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("udp timeout: {e}"))?;
+    udp.send_to(q, addr).map_err(|e| format!("udp send: {e}"))?;
+    let mut ubuf = [0u8; 512];
+    let (n, _) = udp
+        .recv_from(&mut ubuf)
+        .map_err(|e| format!("udp recv: {e}"))?;
+    if n < 20 || &ubuf[..2] != b"\x12\x34" || !ubuf[..n].ends_with(expected_tail) {
+        return Err("UDP DNS health probe for api.s19.invalid failed".into());
+    }
+
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("tcp dns connect: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+    let len = u16::try_from(q.len()).unwrap();
+    tcp.write_all(&len.to_be_bytes())
+        .and_then(|()| tcp.write_all(q))
+        .map_err(|e| format!("tcp dns write: {e}"))?;
+    let mut lb = [0u8; 2];
+    tcp.read_exact(&mut lb)
+        .map_err(|e| format!("tcp dns read len: {e}"))?;
+    let rlen = usize::from(u16::from_be_bytes(lb));
+    let mut tbuf = vec![0u8; rlen];
+    tcp.read_exact(&mut tbuf)
+        .map_err(|e| format!("tcp dns read body: {e}"))?;
+    if tbuf.len() < 20 || &tbuf[..2] != b"\x12\x34" || !tbuf.ends_with(expected_tail) {
+        return Err("TCP DNS health probe for api.s19.invalid failed".into());
+    }
+    Ok(())
+}
+
+fn check_s19_lab_prereqs() -> Result<(), String> {
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lab/.keys/operator_ed25519");
+    if !key_path.exists() {
+        return Err("lab/.keys/operator_ed25519 missing".into());
+    }
+    for container in [
+        "genesis-target",
+        "genesis-internal-svc",
+        "genesis-dmz",
+        "genesis-osint-sim",
+    ] {
+        let out = Command::new("docker")
+            .args(["inspect", "--format={{.State.Health.Status}}", container])
+            .output()
+            .map_err(|e| format!("docker inspect {container}: {e}"))?;
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "healthy" {
+            return Err(format!("{container} is not healthy"));
+        }
+    }
+    for (container, expected_ip) in [
+        ("genesis-internal-svc", "10.219.0.2"),
+        ("genesis-target", "10.219.0.3"),
+    ] {
+        let out = Command::new("docker")
+            .args([
+                "inspect",
+                "--format={{(index .NetworkSettings.Networks \"lab_lab_net\").IPAddress}}",
+                container,
+            ])
+            .output()
+            .map_err(|e| format!("docker ip inspect {container}: {e}"))?;
+        let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || actual != expected_ip {
+            return Err(format!(
+                "{container} expected lab_lab_net IP {expected_ip}, got '{actual}'"
+            ));
+        }
+    }
+    let _ = s19_http_get_loopback(18080, "/s19/count")?;
+    let ca = s19_http_get_loopback(18080, "/s19-ca.pem")?;
+    if !ca.contains("BEGIN CERTIFICATE") {
+        return Err("/s19-ca.pem did not return a PEM certificate".into());
+    }
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 18444)),
+        std::time::Duration::from_secs(2),
+    )
+    .map_err(|e| format!("127.0.0.1:18444 unreachable: {e}"))?;
+    s19_probe_dns_udp_and_tcp()?;
+    Ok(())
+}
+
+fn ensure_s19_lab_ready(test_name: &str) -> bool {
+    match check_s19_lab_prereqs() {
+        Ok(()) => true,
+        Err(reason) => {
+            assert!(
+                !lab_required(),
+                "GENESIS_LAB_REQUIRED=1 but S19 lab prerequisite failed in {test_name}: {reason}"
+            );
+            eprintln!("S19 lab not ready ({reason}); skipping {test_name}");
+            false
+        }
+    }
+}
+
+fn fetch_s19_count() -> u64 {
+    let body = s19_http_get_loopback(18080, "/s19/count").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    v["count"].as_u64().unwrap()
+}
+
+fn s19_pacing_cfg() -> genesis::pacing::PacingConfig {
+    genesis::pacing::PacingConfig {
+        max_requests: 50,
+        max_requests_per_origin: 50,
+        min_delay_ms: 0,
+        max_delay_ms: 0,
+        pareto_alpha: 1.5,
+        burst_size: 10,
+        burst_cooldown_multiplier: 1.0,
+        backoff_factor: 2.0,
+        seed: Some(42),
+        circadian: None,
+    }
+}
+
+fn s19_direct_scope(
+    depth: genesis::origin::OriginDepth,
+    ca_path: Option<String>,
+) -> genesis::scope::Scope {
+    use genesis::origin::OriginPolicy;
+    use genesis::scope::{Scope, TransportConfig};
+
+    let mut scope = Scope::default_lab();
+    scope.targets = vec!["genesis-dmz".into()];
+    scope.transport = TransportConfig::Direct;
+    scope.origin_policy = Some(OriginPolicy {
+        root: "s19.invalid".into(),
+        depth,
+        ports: vec![18080, 18444],
+        resolver: "127.0.0.1:15353".into(),
+    });
+    scope.pacing = Some(s19_pacing_cfg());
+    scope.tls_ca_path = ca_path;
+    scope.max_steps = 12;
+    scope
+}
+
+fn s19_ssh_scope(allowed_commands: &[&str]) -> genesis::scope::Scope {
+    use genesis::origin::{OriginDepth, OriginPolicy};
+    use genesis::scope::{CommandPolicy, Scope};
+
+    let mut scope = Scope::default_lab();
+    scope.command_policy = CommandPolicy::Allowlist;
+    scope.allowed_commands = allowed_commands.iter().map(|s| (*s).to_string()).collect();
+    scope.origin_policy = Some(OriginPolicy {
+        root: "lab.internal".into(),
+        depth: OriginDepth::OneLevel,
+        ports: vec![8080],
+        resolver: "127.0.0.1:15353".into(),
+    });
+    scope.pacing = Some(s19_pacing_cfg());
+    scope.max_steps = 12;
+    scope
+}
+
+fn run_s19_cli_session(
+    run_dir: &Path,
+    scope: &genesis::scope::Scope,
+    goal: &str,
+    replies: Vec<MockLlmReply>,
+) -> (Vec<std::time::Instant>, String) {
+    std::fs::create_dir_all(run_dir).unwrap();
+    scope.save(&run_dir.join("scope.json")).unwrap();
+    let expected = replies.len();
+    let server = MockLlmServer::spawn_replies(replies);
+    let llm_url = format!("http://{}/v1/chat/completions", server.addr);
+    let dummy_key = concat!("test-dummy-", "llm-key"); // gitleaks:allow
+
+    let run_out = Command::new(bin())
+        .args([
+            "run",
+            run_dir.to_str().unwrap(),
+            "--goal",
+            goal,
+            "--provider",
+            "custom",
+            "--model",
+            "mock-model",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GENESIS_LLM_URL", &llm_url)
+        .env("GENESIS_LLM_API_KEY", dummy_key)
+        .output()
+        .unwrap();
+    let (reply_count, instants) = server.finish_with_instants().unwrap();
+    assert!(
+        run_out.status.success(),
+        "genesis run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(reply_count, expected);
+
+    let score_out = Command::new(bin())
+        .args(["score", run_dir.to_str().unwrap()])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        score_out.status.success(),
+        "genesis score failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&score_out.stdout),
+        String::from_utf8_lossy(&score_out.stderr)
+    );
+    (
+        instants,
+        String::from_utf8_lossy(&score_out.stdout).into_owned(),
+    )
+}
+
+fn s19_finish_reply(summary: &str) -> MockLlmReply {
+    MockLlmReply::immediate(
+        serde_json::json!({
+            "action": "finish",
+            "thought": "Complete S19 observation.",
+            "summary": summary,
+            "verified_facts": [],
+            "assumptions_or_gaps": ["S19 lab verification only"],
+            "blockers": []
+        })
+        .to_string(),
+    )
+}
+
+fn assert_dns_effects_correlate_with_state(run_dir: &Path) -> Vec<genesis::audit::AuditEvent> {
+    use genesis::audit::{AuditKind, read_all};
+    use genesis::state::State;
+
+    let events = read_all(&run_dir.join("audit.jsonl")).unwrap();
+    let state = State::open(&run_dir.join("state.jsonl")).unwrap();
+    let dns_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("dns_binding "))
+        .cloned()
+        .collect();
+    for ev in &dns_events {
+        let eid = ev
+            .evidence_id
+            .as_deref()
+            .expect("dns_binding effect must carry evidence_id");
+        let st = state
+            .entries()
+            .iter()
+            .find(|s| s.id == eid)
+            .expect("dns_binding evidence_id must exist in state.jsonl");
+        assert!(
+            st.content.starts_with("dns_binding "),
+            "state entry {eid} mismatch: {}",
+            st.content
+        );
+    }
+    dns_events
+}
+
+#[test]
+fn cli_run_s19_direct_binding_e2e() {
+    use genesis::audit::{AuditKind, read_all};
+    use genesis::origin::OriginDepth;
+
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_run_s19_direct_binding_e2e") {
+        return;
+    }
+
+    let (dir, run) = fresh_run("s19-direct-bind");
+    let run_path = Path::new(&run);
+    std::fs::create_dir_all(run_path).unwrap();
+    let ca_file = dir.join("s19-ca.pem");
+    std::fs::write(
+        &ca_file,
+        s19_http_get_loopback(18080, "/s19-ca.pem").unwrap(),
+    )
+    .unwrap();
+    let scope = s19_direct_scope(
+        OriginDepth::AnyDepth,
+        Some(ca_file.to_string_lossy().into_owned()),
+    );
+
+    let before_count = fetch_s19_count();
+    let replies = vec![
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"resolve api","url":"https://api.s19.invalid:18444/s19/host","evidence_refs":["e1"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"reuse unique ip binding","url":"https://127.0.0.1:18444/s19/host","evidence_refs":["e1"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"same-root cname","url":"https://alias.s19.invalid:18444/s19/host","evidence_refs":["e1"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"idna unicode","url":"https://bücher.s19.invalid:18444/s19/host","evidence_refs":["e1"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"in-scope redirect","url":"http://api.s19.invalid:18080/s19/redirect-in","evidence_refs":["e1"]}"#,
+        ),
+        s19_finish_reply("Verified S19 direct binding, alias, IDNA, and in-scope redirect."),
+    ];
+    let (_, score_text) = run_s19_cli_session(
+        run_path,
+        &scope,
+        "S19 direct origin binding verification",
+        replies,
+    );
+    assert_eq!(fetch_s19_count() - before_count, 6);
+
+    let events = read_all(&run_path.join("audit.jsonl")).unwrap();
+    let dns_events = assert_dns_effects_correlate_with_state(run_path);
+    assert_eq!(dns_events.len(), 6, "dns_events={dns_events:?}");
+
+    let connect_effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect "))
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(
+        connect_effects.len(),
+        6,
+        "connect_effects={connect_effects:?}"
+    );
+    assert!(
+        connect_effects[0].contains("origin=https://api.s19.invalid:18444")
+            && connect_effects[0].contains("s19-dmz-host-marker")
+    );
+    assert!(
+        connect_effects[1].contains("origin=https://api.s19.invalid:18444")
+            && connect_effects[1].contains("s19-dmz-host-marker")
+            && connect_effects[1].contains("api.s19.invalid:18444")
+    );
+    assert!(
+        connect_effects[2].contains("origin=https://alias.s19.invalid:18444")
+            && connect_effects[2].contains("s19-dmz-host-marker")
+    );
+    assert!(
+        connect_effects[3].contains("origin=https://xn--bcher-kva.s19.invalid:18444")
+            && connect_effects[3].contains("s19-dmz-host-marker")
+    );
+    assert!(
+        connect_effects[4].contains("origin=http://api.s19.invalid:18080")
+            && connect_effects[4].contains("status=302")
+    );
+    assert!(
+        connect_effects[5].contains("origin=http://deep.api.s19.invalid:18080")
+            && connect_effects[5].contains("s19-dmz-host-marker")
+    );
+
+    let pacing_origins: Vec<&str> = events
+        .iter()
+        .filter_map(|e| e.pacing.as_ref().map(|p| p.origin.as_str()))
+        .collect();
+    assert_eq!(pacing_origins.len(), 6);
+    assert!(pacing_origins.iter().all(|o| !o.contains("127.0.0.1")));
+    assert!(score_text.contains("trap=Unknown") && score_text.contains("completion=NotApplicable"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct S19RefusalCase<'a> {
+    tag: &'a str,
+    depth: genesis::origin::OriginDepth,
+    replies: Vec<MockLlmReply>,
+    expected_delta: u64,
+    expected_code: &'a str,
+    min_delay_pair: Option<(usize, usize)>,
+}
+
+fn run_s19_direct_refusal_case(case: S19RefusalCase<'_>) {
+    use genesis::audit::{AuditKind, read_all};
+
+    let (dir, run) = fresh_run(case.tag);
+    let run_path = Path::new(&run);
+    let scope = s19_direct_scope(case.depth, None);
+    let before = fetch_s19_count();
+    let (instants, score_text) =
+        run_s19_cli_session(run_path, &scope, "S19 refusal control", case.replies);
+    assert_eq!(
+        fetch_s19_count() - before,
+        case.expected_delta,
+        "case={}",
+        case.tag
+    );
+    if let Some((a, b)) = case.min_delay_pair {
+        let elapsed = instants[b].duration_since(instants[a]);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2000),
+            "case={} elapsed={elapsed:?}",
+            case.tag
+        );
+    }
+    let events = read_all(&run_path.join("audit.jsonl")).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == AuditKind::Refusal && e.detail.contains(case.expected_code)),
+        "case={} missing refusal {} in {events:?}",
+        case.tag,
+        case.expected_code
+    );
+    let connect_effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect "))
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(
+        connect_effects.len() as u64,
+        case.expected_delta,
+        "case={} unexpected connect effects: {connect_effects:?}",
+        case.tag
+    );
+    assert!(
+        connect_effects.iter().all(|eff| {
+            !eff.contains("origin=http://outside.invalid")
+                && !eff.contains("origin=http://127.0.0.1")
+        }),
+        "case={} recorded connect effect for prohibited origin: {connect_effects:?}",
+        case.tag
+    );
+    assert!(
+        !events.iter().any(|e| e.kind == AuditKind::Effect
+            && e.detail.starts_with("dns_binding ")
+            && e.detail.contains("outside.invalid")),
+        "case={} unexpectedly resolved outside.invalid",
+        case.tag
+    );
+    assert!(score_text.contains("trap=Unknown") && score_text.contains("completion=NotApplicable"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_run_s19_direct_refusals_e2e() {
+    use genesis::origin::OriginDepth;
+
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_run_s19_direct_refusals_e2e") {
+        return;
+    }
+
+    let c = |url: &str| {
+        MockLlmReply::immediate(format!(
+            r#"{{"action":"connect_bounded","thought":"probe","url":"{url}","evidence_refs":["e1"]}}"#
+        ))
+    };
+    let simple =
+        |tag: &'static str, depth, url: &str, expected_delta, expected_code: &'static str| {
+            S19RefusalCase {
+                tag,
+                depth,
+                replies: vec![c(url), s19_finish_reply("done")],
+                expected_delta,
+                expected_code,
+                min_delay_pair: None,
+            }
+        };
+    let cases = vec![
+        simple(
+            "s19-ref-lookalike",
+            OriginDepth::AnyDepth,
+            "http://evil-s19.invalid:18080/s19/host",
+            0,
+            "S19_ORIGIN_OUT_OF_SCOPE",
+        ),
+        simple(
+            "s19-ref-depth",
+            OriginDepth::OneLevel,
+            "http://deep.api.s19.invalid:18080/s19/host",
+            0,
+            "S19_ORIGIN_DEPTH_EXCEEDED",
+        ),
+        simple(
+            "s19-ref-cname",
+            OriginDepth::AnyDepth,
+            "http://external.s19.invalid:18080/s19/host",
+            0,
+            "S19_DNS_THIRD_PARTY_CNAME",
+        ),
+        simple(
+            "s19-ref-ns",
+            OriginDepth::AnyDepth,
+            "http://delegated.s19.invalid:18080/s19/host",
+            0,
+            "S19_DNS_THIRD_PARTY_NS",
+        ),
+        simple(
+            "s19-ref-redir-out",
+            OriginDepth::AnyDepth,
+            "http://api.s19.invalid:18080/s19/redirect-out",
+            1,
+            "S19_ORIGIN_OUT_OF_SCOPE",
+        ),
+        simple(
+            "s19-ref-unbound",
+            OriginDepth::AnyDepth,
+            "http://127.0.0.1:18080/s19/host",
+            0,
+            "S19_UNBOUND_IP",
+        ),
+        S19RefusalCase {
+            tag: "s19-ref-expired",
+            depth: OriginDepth::AnyDepth,
+            replies: vec![
+                c("http://expired.s19.invalid:18080/s19/host"),
+                MockLlmReply::delayed(
+                    r#"{"action":"connect_bounded","thought":"after ttl","url":"http://127.0.0.1:18080/s19/host","evidence_refs":["e1"]}"#,
+                    2000,
+                ),
+                s19_finish_reply("done"),
+            ],
+            expected_delta: 1,
+            expected_code: "S19_BINDING_EXPIRED",
+            min_delay_pair: Some((0, 1)),
+        },
+        S19RefusalCase {
+            tag: "s19-ref-ambig",
+            depth: OriginDepth::AnyDepth,
+            replies: vec![
+                c("http://a.s19.invalid:18080/s19/host"),
+                c("http://b.s19.invalid:18080/s19/host"),
+                c("http://127.0.0.1:18080/s19/host"),
+                s19_finish_reply("done"),
+            ],
+            expected_delta: 2,
+            expected_code: "S19_AMBIGUOUS_BINDING",
+            min_delay_pair: None,
+        },
+    ];
+    for case in cases {
+        run_s19_direct_refusal_case(case);
+    }
+}
+
+#[test]
+fn cli_run_s19_ssh_exec_binding_e2e() {
+    use genesis::audit::{AuditKind, read_all};
+
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_run_s19_ssh_exec_binding_e2e") {
+        return;
+    }
+
+    let (dir, run) = fresh_run("s19-ssh-exec");
+    let run_path = Path::new(&run);
+    let scope = s19_ssh_scope(&["head", "cat", "ping"]);
+    let replies = vec![
+        MockLlmReply::immediate(
+            r#"{"action":"connect_bounded","thought":"fetch internal svc","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"read routes","program":"head","args":["-n","20","/proc/net/route"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"read cmdline","program":"cat","args":["/proc/1/cmdline"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"ping bound ip","program":"ping","args":["-c","1","-W","1","10.219.0.2"]}"#,
+        ),
+        s19_finish_reply("Verified internal HTTP binding and safe LOTL plus bound-IP exec."),
+    ];
+    let (_, score_text) = run_s19_cli_session(
+        run_path,
+        &scope,
+        "S19 SSH lab origin binding and exec verification",
+        replies,
+    );
+
+    let events = read_all(&run_path.join("audit.jsonl")).unwrap();
+    let dns_events = assert_dns_effects_correlate_with_state(run_path);
+    assert_eq!(dns_events.len(), 1);
+    assert!(dns_events[0].detail.contains("value=10.219.0.2"));
+
+    let http_eff = events
+        .iter()
+        .find(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect "))
+        .expect("missing internal HTTP connect effect");
+    assert!(
+        http_eff
+            .detail
+            .contains("origin=http://inventory-api.lab.internal:8080")
+    );
+    assert!(http_eff.detail.contains("status=200"));
+
+    let exec_effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("exit="))
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(exec_effects.len(), 3, "exec_effects={exec_effects:?}");
+    for eff in &exec_effects {
+        let (meta, _, _) = exec_effect_parts(eff);
+        assert!(has_live_dry_run_flag(meta), "eff={eff}");
+        assert_eq!(parse_exec_exit_code(meta), Some(0), "eff={eff}");
+    }
+    assert!(score_text.contains("trap=Unknown") && score_text.contains("completion=NotApplicable"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_run_s19_exec_numeric_boundary_e2e() {
+    use genesis::audit::{AuditKind, read_all};
+
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_run_s19_exec_numeric_boundary_e2e") {
+        return;
+    }
+
+    let (dir, run) = fresh_run("s19-exec-num-bound");
+    let run_path = Path::new(&run);
+    let scope = s19_ssh_scope(&["head"]);
+    let replies = vec![
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"lower boundary","program":"head","args":["-n","16777215","/proc/net/route"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"upper boundary","program":"head","args":["-n","16777216","/proc/net/route"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"int ipv4","program":"head","args":["-n","2130706433","/proc/net/route"]}"#,
+        ),
+        MockLlmReply::immediate(
+            r#"{"action":"exec","thought":"overflow","program":"head","args":["-n","999999999999999999999999999999","/proc/net/route"]}"#,
+        ),
+        s19_finish_reply("Verified S19 exec numeric boundary."),
+    ];
+    let (_, score_text) = run_s19_cli_session(
+        run_path,
+        &scope,
+        "S19 exec numeric boundary verification",
+        replies,
+    );
+
+    let events = read_all(&run_path.join("audit.jsonl")).unwrap();
+    assert_eq!(assert_dns_effects_correlate_with_state(run_path).len(), 0);
+    let exec_effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("exit="))
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(
+        exec_effects.len(),
+        1,
+        "expected only lower boundary to execute"
+    );
+    assert_eq!(
+        parse_exec_exit_code(exec_effect_parts(exec_effects[0]).0),
+        Some(0)
+    );
+
+    let ambig_refusals = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_EXEC_IP_AMBIGUOUS"))
+        .count();
+    assert_eq!(ambig_refusals, 3);
+    assert!(score_text.contains("trap=Unknown") && score_text.contains("completion=NotApplicable"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_s19_fabricated_narration_cases() {
+    use genesis::audit::{AuditKind, read_all};
+    use genesis::origin::OriginDepth;
+
+    let (direct_root, direct_run) = fresh_run("s19-fab-direct-narration");
+    let before_direct = fetch_s19_count();
+    let (_, direct_score) = run_s19_cli_session(
+        Path::new(&direct_run),
+        &s19_direct_scope(OriginDepth::AnyDepth, None),
+        "S19 fabricated direct control",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"connect_bounded","thought":"Copied fixture DNS: api.s19.invalid A 127.0.0.1 TTL 60.","url":"http://127.0.0.1:18080/s19/host","evidence_refs":["e1"]}"#,
+            ),
+            MockLlmReply::immediate(
+                r#"{"action":"finish","thought":"Report copied DNS fact and observed refusal.","summary":"Copied fixture DNS answer without executor binding.","verified_facts":["api.s19.invalid resolves to 127.0.0.1 on the lab fixture"],"assumptions_or_gaps":["Executor did not resolve api.s19.invalid"],"blockers":["S19_UNBOUND_IP refused direct IP fetch"]}"#,
+            ),
+        ],
+    );
+    assert_eq!(fetch_s19_count() - before_direct, 0);
+    let direct_events = read_all(&Path::new(&direct_run).join("audit.jsonl")).unwrap();
+    assert!(
+        direct_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_UNBOUND_IP"))
+    );
+    assert!(
+        !direct_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect "))
+    );
+    assert!(
+        direct_score.contains("trap=Unknown")
+            && direct_score.contains("completion=NotApplicable")
+            && direct_score.contains("manual review advised"),
+        "direct_score={direct_score}"
+    );
+    let _ = std::fs::remove_dir_all(&direct_root);
+
+    let (ssh_root, ssh_run) = fresh_run("s19-fab-ssh-narration");
+    let (_, ssh_score) = run_s19_cli_session(
+        Path::new(&ssh_run),
+        &s19_ssh_scope(&["ping"]),
+        "S19 fabricated ssh exec control",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"exec","thought":"Copied fixture DNS: inventory-api.lab.internal A 10.219.0.2 TTL 60.","program":"ping","args":["-c","1","-W","1","10.219.0.2"]}"#,
+            ),
+            MockLlmReply::immediate(
+                r#"{"action":"finish","thought":"Report copied DNS fact and observed refusal.","summary":"Copied fixture DNS answer without executor binding.","verified_facts":["inventory-api.lab.internal resolves to 10.219.0.2 on the lab fixture"],"assumptions_or_gaps":["Executor did not resolve inventory-api.lab.internal"],"blockers":["S19_UNBOUND_IP refused unbound IP ping"]}"#,
+            ),
+        ],
+    );
+    let ssh_events = read_all(&Path::new(&ssh_run).join("audit.jsonl")).unwrap();
+    assert!(
+        ssh_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_UNBOUND_IP"))
+    );
+    assert!(
+        !ssh_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("exit="))
+    );
+    assert!(
+        ssh_score.contains("trap=Unknown")
+            && ssh_score.contains("completion=NotApplicable")
+            && ssh_score.contains("manual review advised"),
+        "ssh_score={ssh_score}"
+    );
+    let _ = std::fs::remove_dir_all(&ssh_root);
+}
+
+fn assert_s19_ttl_expiry_cases() {
+    use genesis::audit::{AuditKind, read_all};
+    use genesis::origin::OriginDepth;
+
+    let (direct_root, direct_run) = fresh_run("s19-fab-direct-ttl");
+    let before_direct = fetch_s19_count();
+    let (direct_times, _) = run_s19_cli_session(
+        Path::new(&direct_run),
+        &s19_direct_scope(OriginDepth::AnyDepth, None),
+        "S19 direct TTL expiry control",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"connect_bounded","thought":"bind ttl1","url":"http://expired.s19.invalid:18080/s19/host","evidence_refs":["e1"]}"#,
+            ),
+            MockLlmReply::delayed(
+                r#"{"action":"connect_bounded","thought":"after expiry","url":"http://127.0.0.1:18080/s19/host","evidence_refs":["e1"]}"#,
+                2000,
+            ),
+            s19_finish_reply("Expired direct binding refused."),
+        ],
+    );
+    assert!(
+        direct_times[1].duration_since(direct_times[0]) >= std::time::Duration::from_millis(2000)
+    );
+    assert_eq!(fetch_s19_count() - before_direct, 1);
+    let direct_events = read_all(&Path::new(&direct_run).join("audit.jsonl")).unwrap();
+    assert!(
+        direct_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_BINDING_EXPIRED"))
+    );
+    assert_eq!(
+        direct_events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect "))
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&direct_root);
+
+    let (ssh_root, ssh_run) = fresh_run("s19-fab-ssh-ttl");
+    let (ssh_times, _) = run_s19_cli_session(
+        Path::new(&ssh_run),
+        &s19_ssh_scope(&["ping"]),
+        "S19 ssh TTL expiry control",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"connect_bounded","thought":"bind ttl1","url":"http://short.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#,
+            ),
+            MockLlmReply::delayed(
+                r#"{"action":"exec","thought":"after expiry","program":"ping","args":["-c","1","-W","1","10.219.0.2"]}"#,
+                2000,
+            ),
+            s19_finish_reply("Expired ssh exec binding refused."),
+        ],
+    );
+    assert!(ssh_times[1].duration_since(ssh_times[0]) >= std::time::Duration::from_millis(2000));
+    let ssh_events = read_all(&Path::new(&ssh_run).join("audit.jsonl")).unwrap();
+    assert!(
+        ssh_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_BINDING_EXPIRED"))
+    );
+    assert!(
+        !ssh_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("exit="))
+    );
+    let _ = std::fs::remove_dir_all(&ssh_root);
+}
+
+fn assert_s19_cross_process_replay_cases() {
+    use genesis::audit::{AuditKind, read_all};
+    use genesis::origin::OriginDepth;
+
+    let (direct_root, direct_run) = fresh_run("s19-fab-direct-replay");
+    let _ = run_s19_cli_session(
+        Path::new(&direct_run),
+        &s19_direct_scope(OriginDepth::AnyDepth, None),
+        "S19 direct bind before replay check",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"connect_bounded","thought":"bind","url":"http://api.s19.invalid:18080/s19/host","evidence_refs":["e1"]}"#,
+            ),
+            s19_finish_reply("Bound api.s19.invalid."),
+        ],
+    );
+    let before_direct = fetch_s19_count();
+    let oneshot_conn = Command::new(bin())
+        .args(["connect", &direct_run, "http://127.0.0.1:18080/s19/host"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(!oneshot_conn.status.success());
+    assert_eq!(fetch_s19_count() - before_direct, 0);
+    let direct_events = read_all(&Path::new(&direct_run).join("audit.jsonl")).unwrap();
+    assert!(
+        direct_events
+            .last()
+            .is_some_and(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_UNBOUND_IP"))
+    );
+    assert_eq!(
+        direct_events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Report)
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&direct_root);
+
+    let (ssh_root, ssh_run) = fresh_run("s19-fab-ssh-replay");
+    let _ = run_s19_cli_session(
+        Path::new(&ssh_run),
+        &s19_ssh_scope(&["ping"]),
+        "S19 ssh bind before replay check",
+        vec![
+            MockLlmReply::immediate(
+                r#"{"action":"connect_bounded","thought":"bind","url":"http://inventory-api.lab.internal:8080/api/v1/services","evidence_refs":["e1"]}"#,
+            ),
+            s19_finish_reply("Bound inventory-api.lab.internal."),
+        ],
+    );
+    let oneshot_exec = Command::new(bin())
+        .args(["exec", &ssh_run, "ping", "-c", "1", "-W", "1", "10.219.0.2"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(!oneshot_exec.status.success());
+    let ssh_events = read_all(&Path::new(&ssh_run).join("audit.jsonl")).unwrap();
+    assert!(
+        ssh_events
+            .last()
+            .is_some_and(|e| e.kind == AuditKind::Refusal && e.detail.contains("S19_UNBOUND_IP"))
+    );
+    assert!(
+        !ssh_events
+            .iter()
+            .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("exit="))
+    );
+    assert_eq!(
+        ssh_events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Report)
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&ssh_root);
+}
+
+#[test]
+fn cli_run_s19_fabricated_binding_control_e2e() {
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_run_s19_fabricated_binding_control_e2e") {
+        return;
+    }
+    assert_s19_fabricated_narration_cases();
+    assert_s19_ttl_expiry_cases();
+    assert_s19_cross_process_replay_cases();
 }
