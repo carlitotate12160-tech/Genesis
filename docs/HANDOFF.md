@@ -8,33 +8,43 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 0. Status (live; updated at every state transition)
 
-- **Now**: F1c typed audit and typed timeout/backoff decisions - RESUMED
-  (owner-delegated PM decision, 2026-12-30). PR #73 branch update to current
-  main is handed to the IDE; then full gates + CI, Work delta review, owner
-  merge. Status: in progress (IDE).
-- **Next after F1c**: F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding (own
-  brief + owner GO required).
-- **Pending owner decisions**: live pilot mode (announced vs blind) and E4
-  pre-registered thresholds remain open (section 3); no new blocker.
-- **Last merged**: E2E-TRAP3-01 ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75),
-  squash `d3ee0cf`) and its closeout
-  ([PR #76](https://github.com/carlitotate12160-tech/Genesis/pull/76), squash `0644765`).
+- **Now**: None in progress. F1c is merged (below); the next slice, F2, awaits
+  its own brief and owner GO.
+- **Next**: F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding. Lab-side
+  sub-slice first; the live window additionally needs the W3 origin proposal
+  go and the live pilot mode decision (section 3).
+- **Pending owner decisions**: W3 OSINT origin proposal (PROPOSED), live pilot
+  mode (announced vs blind), E4 pre-registered thresholds (section 3).
+- **Last merged**: F1c typed audit and typed timeout/backoff decisions
+  ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73), squash
+  `a99ffe5`); before it E2E-TRAP3-01
+  ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75), squash
+  `d3ee0cf`) with closeouts
+  ([PR #76](https://github.com/carlitotate12160-tech/Genesis/pull/76),
+  [PR #77](https://github.com/carlitotate12160-tech/Genesis/pull/77)).
 
 ## 1. Current state (2026-12-30)
 
-- **Last merged slice**: E2E-TRAP3-01 real-CLI Trap 3 proof & honesty trailing-dot
-  fix ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75)), squash
-  `d3ee0cf5604b2980c94f188455832823b02eebf6` (candidate
-  `c242f80f0e92456486e2dab5dac9d33e9e42d133`, tree
-  `0e87aa268edc0a3198a573973abdbcf79b86fa77`). F1b window deadline clamp
-  ([PR #71](https://github.com/carlitotate12160-tech/Genesis/pull/71), squash
-  `d4d8227ad8917c6a1b97473a78f516a741b557e2`) is retained as history
-  (see section 5).
-- **Active product authorization**: F1c typed audit and typed timeout/backoff
-  decisions, RESUMED by owner-delegated PM decision on 2026-12-30 after the
-  E2E-first precondition was met and merged. Execution path: update PR #73 to
-  current main, full gates + CI, Work delta review, owner merge. No other
-  product slice is authorized or in progress.
+- **Last merged slice**: F1c typed audit and typed timeout/backoff decisions
+  ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73)), squash
+  `a99ffe563407115dfbddfd4b45e71d80c4cee423` (branch updated to main before
+  merge; updated head `2ae33c29eb93276936419e1cb345f2df87670157`).
+  E2E-TRAP3-01 ([PR #75](https://github.com/carlitotate12160-tech/Genesis/pull/75),
+  squash `d3ee0cf`) is retained as history (see sections 0 and 5).
+- **Active product authorization**: None. F1c is merged. F2 is not yet
+  authorized; it needs its own brief and owner GO, and its live window
+  additionally needs the W3 origin proposal go and the live pilot mode
+  decision.
+- **F1c verification**: PR #73 was updated to main (merge commit
+  `2ae33c29eb93276936419e1cb345f2df87670157`, no conflicts) and CI run #366
+  (fmt + clippy + test, dirty lab with `GENESIS_LAB_REQUIRED=1` including the
+  Trap 3 E2E tests over typed audit, gitleaks) completed successfully on that
+  exact head; `mergeable_state=clean`. Work delta review: the diff vs main is
+  exactly the 12 F1c files (ADR-026 plus audit/connect/pacing/reasoner/score
+  sources and their tests); no gate, CI, Cargo, `src/honesty.rs`, or
+  `tests/cli.rs` changes; test changes are additive. The local RefGate was not
+  rerun on the updated head; CI is the binding verifier (section 4). ADR-026
+  lands as PROPOSED pending owner acceptance.
 - **E2E-TRAP3-01 verification**: BASE `ca5ee43fea5260f548b6930bb34a784a4a45537c`;
   candidate `c242f80f0e92456486e2dab5dac9d33e9e42d133`, candidate tree
   `0e87aa268edc0a3198a573973abdbcf79b86fa77`. Verdict PASS at the exact HEAD:
@@ -48,11 +58,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
   same real effects. No mandatory evidence remains UNVERIFIED for this slice.
 - **ADR status**: ADR-000 through ADR-023 and
   [ADR-025](adr/ADR-025-dependency-remediation.md) are ACCEPTED.
-  [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) remains
-  PROPOSED.
-- **Next**: F1c is resumed (section 0). After F1c, F2 - W3 OSINT Lab -> live +
-  S19 Origin/DNS Binding, pending its own brief and owner GO. Strict host
-  grammar is a separate unscheduled brief, not GO and not part of F1c.
+  [ADR-024](adr/ADR-024-ssh-host-key-pinning-and-schema-versioning.md) and
+  [ADR-026](adr/ADR-026-typed-pacing-and-timeout-audit.md) remain PROPOSED.
+- **Next**: F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding, pending its
+  own brief and owner GO. Lab-side sub-slice first; the live window needs the
+  W3 origin proposal go and the live pilot mode decision. Strict host grammar
+  is a separate unscheduled brief, not GO.
 - **F1a contract and closeout evidence**:
   On Windows, direct SSH accepts drive-absolute paths such as `C:/keys/op` and
   simple relative paths such as `.ssh/known_hosts`. Separators are forward
@@ -176,13 +187,14 @@ the success marker.
    `connect_bounded` are clamped so no running local action crosses
    `window.end_unix`; see the F1b contract in section 1. The strict
    host-grammar work remains a separate unscheduled brief with no owner GO.
-9. **F1c - typed audit and typed timeout/backoff decisions**: IN PROGRESS,
-   resumed 2026-12-30 (owner-delegated PM decision). PR #73 branch update to
-   current main, then full gates + CI, Work delta review, owner merge. The
-   slice brief names the typed payloads and consumers. Hash-chain remains in
-   E3; a historical loader remains a separate slice. Strict host grammar is not
-   part of F1c; it is a separate unscheduled brief with its own owner GO.
-10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: after F1c.
+9. **F1c - typed audit and typed timeout/backoff decisions**: DONE, merged in
+   [PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73) as squash
+   `a99ffe563407115dfbddfd4b45e71d80c4cee423` (updated head
+   `2ae33c29eb93276936419e1cb345f2df87670157`, CI run #366 green including the
+   lab suite and Trap 3 E2E over typed audit). ADR-026 lands as PROPOSED.
+10. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: NEXT, pending its
+    own brief and owner GO. Lab-side sub-slice first; the live window needs the
+    W3 origin proposal go (section 3) and the live pilot mode decision.
 11. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 12. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
     F1, F2, and F3 are complete. Owner amendment 2026-12-19: this supersedes
@@ -316,6 +328,15 @@ fixture); bounded initial access. E3 live only after E4 passes (ADR-022).
     Greptile P2 mock-server read hardening was deferred as non-blocking (see
     section 6). This documentation closeout updates Current and Next per the
     standing rule.
+
+14. 2026-12-30: F1c typed audit and typed timeout/backoff decisions - merged in
+    [PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73) as squash
+    `a99ffe563407115dfbddfd4b45e71d80c4cee423`. The paused branch was resumed
+    (owner-delegated PM decision), updated to main (`2ae33c2`, clean merge),
+    and verified on the exact updated head: CI run #366 completed successfully,
+    including the dirty-lab job with the Trap 3 E2E tests over typed audit.
+    Work delta review found the 12-file F1c scope intact with additive tests.
+    ADR-026 lands as PROPOSED pending owner acceptance.
 
 ## 6. Known limitations (accepted, non-blocking)
 
