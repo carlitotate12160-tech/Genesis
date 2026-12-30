@@ -1,6 +1,6 @@
 # ADR-027: Lab Origin Policy and Audited DNS Binding (S19)
 
-- Status: PROPOSED
+- Status: ACCEPTED
 - Date: 2026-12-30
 - Engages invariants 1 (reasoning is not authorization), 2 (two-layer safety), 5 (append-only audit), and 6 (secret and target-label redaction), plus ADR-006, ADR-010, ADR-011, ADR-013, ADR-014, ADR-020, and ADR-026.
 
