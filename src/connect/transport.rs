@@ -1196,7 +1196,7 @@ Connection: close\r\n\r\nedge-web01 ok",
     }
 
     fn check_tunnel_setup_cutoff(url: &HttpUrl, budget: HopBudget) {
-        use crate::connect::{SYNTHETIC_TIMEOUT_STATUS, dispatch_and_parse_hop};
+        use crate::connect::dispatch_and_parse_hop;
         use crate::pacing::{Pacer, PacingConfig};
 
         let mut scope = Scope::default_lab();
@@ -1206,12 +1206,11 @@ Connection: close\r\n\r\nedge-web01 ok",
         let cutoff = budget.connect_deadline;
         let before = cutoff.checked_sub(Duration::from_nanos(1)).unwrap();
         let mut pacer = Pacer::new(&PacingConfig::default());
-        assert_eq!(SYNTHETIC_TIMEOUT_STATUS, 599);
-        for (at, window, level) in [
-            (before, true, 0),
-            (cutoff, false, 0),
-            (cutoff, true, 1),
-            (cutoff + Duration::from_millis(1), true, 2),
+        for (at, window, expect_timeout) in [
+            (before, true, false),
+            (cutoff, false, false),
+            (cutoff, true, true),
+            (cutoff + Duration::from_millis(1), true, true),
         ] {
             let mut current = budget;
             if !window {
@@ -1221,12 +1220,14 @@ Connection: close\r\n\r\nedge-web01 ok",
                 prepare_tunnel(s, u, current, || at)?;
                 panic!("failed setup reached spawn")
             });
-            if level == 0 {
-                assert!(matches!(result, Err(ConnectError::TransportUnsupported(_))));
-            } else {
+            if expect_timeout {
                 assert!(matches!(result, Err(ConnectError::ConnectTimeout(2))));
+            } else {
+                assert!(matches!(result, Err(ConnectError::TransportUnsupported(_))));
             }
-            assert_eq!(pacer.backoff_level(&url.origin), level);
+            // ADR-026: transport classification never mutates pacing directly;
+            // paced timeout emission/commit happens in the caller loop.
+            assert_eq!(pacer.backoff_level(&url.origin), 0);
         }
         let lab = Scope::default_lab();
         assert!(prepare_tunnel(&lab, url, budget, || before).is_ok());

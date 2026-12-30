@@ -187,6 +187,31 @@ pub(super) fn compute_recon_metrics(events: &[AuditEvent], scope: Option<&Scope>
     let mut acc = ReconAccumulator::default();
 
     for ev in events {
+        if ev.is_typed_metadata() {
+            // ADR-026: classify typed metadata before kind/detail fallback so
+            // typed metadata on any kind can never become observed evidence,
+            // and typed timeout updates heat only without flushing pending state.
+            if ev.kind == AuditKind::Decision
+                && ev.run.is_none()
+                && ev.report.is_none()
+                && ev.evidence_id.is_none()
+            {
+                match (&ev.pacing, &ev.timeout) {
+                    (Some(p), None) => {
+                        acc.flush_unmatched_exec_net(scope);
+                        let fields = pacing_fields_from_typed(p, ev.ts_unix);
+                        if let Some(prev) = acc.pending_pacing.replace(fields) {
+                            acc.flush_pacing(&prev);
+                        }
+                    }
+                    (None, Some(t)) => {
+                        acc.max_backoff_level = acc.max_backoff_level.max(t.backoff_level);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
         match ev.kind {
             AuditKind::Decision => {
                 acc.flush_unmatched_exec_net(scope);
@@ -640,6 +665,23 @@ fn techniques_for_class(class: OriginClass) -> &'static [&'static str] {
     &[]
 }
 
+/// Convert a typed `PacingAudit` payload into `PacingFields` using the same
+/// URL normalization as `parse_pacing_decision` (ADR-026).
+fn pacing_fields_from_typed(p: &crate::audit::PacingAudit, ts_unix: u64) -> PacingFields {
+    let origin = parse_http_url(&p.origin)
+        .ok()
+        .map_or_else(|| p.origin.clone(), |u| u.origin);
+    PacingFields {
+        origin,
+        origin_class: Some(p.origin_class),
+        actual_delay_ms: Some(p.actual_delay_ms),
+        enforced_delay_ms: Some(p.enforced_delay_ms),
+        backoff_level: Some(p.backoff_level),
+        dry_run: p.dry_run,
+        ts_unix,
+    }
+}
+
 /// Normalize an origin for pacing-`Decision` <-> connect-`Effect` pairing.
 /// `Decision`/`Action` lines are written with target labels term-redacted
 /// (ADR-021) while `Effect` lines keep the real origin, so both sides are
@@ -800,6 +842,8 @@ mod tests {
             run: None,
             report: None,
             evidence_id: None,
+            pacing: None,
+            timeout: None,
         }
     }
 
@@ -1862,5 +1906,115 @@ mod tests {
             format_exec_net_column(&res.stealth.exec_net_actions),
             "1(<redacted-program>=1)"
         );
+    }
+
+    #[test]
+    fn typed_pacing_matches_legacy_and_typed_timeout_changes_heat_only() {
+        let mut scope = direct_scope(
+            &["http://localhost:18080"],
+            &[],
+            Some(PacingConfig {
+                max_requests: 5,
+                max_requests_per_origin: 5,
+                min_delay_ms: 50,
+                max_delay_ms: 200,
+                burst_size: 3,
+                ..PacingConfig::default()
+            }),
+        );
+        scope.targets = vec!["localhost".into()];
+
+        let legacy_events = vec![
+            ev(
+                1,
+                100,
+                AuditKind::Decision,
+                "pacing origin=http://[REDACTED:target]:18080 class=connect actual_delay_ms=20 enforced_delay_ms=50 proposed_delay_ms=none circadian_mult=1.25 burst_pos=1 backoff_level=1 budget=1/5 origin_budget=1/5 dry_run=false [redacted x1]",
+            ),
+            ev(
+                2,
+                100,
+                AuditKind::Action,
+                "connect_bounded http://[REDACTED:target]:18080/health",
+            ),
+            ev(
+                3,
+                100,
+                AuditKind::Effect,
+                "connect origin=http://localhost:18080 status=200 dry_run=false truncated=false headers= body=ok",
+            ),
+        ];
+
+        let mut typed_pacing = ev(
+            1,
+            100,
+            AuditKind::Decision,
+            "pacing origin=http://forged.invalid:99 class=osint actual_delay_ms=999 enforced_delay_ms=1 backoff_level=7 dry_run=true",
+        );
+        typed_pacing.pacing = Some(crate::audit::PacingAudit {
+            origin: "http://[REDACTED:target]:18080".into(),
+            origin_class: OriginClass::Connect,
+            actual_delay_ms: 20,
+            enforced_delay_ms: 50,
+            proposed_delay_ms: None,
+            circadian_mult: crate::audit::CircadianMult::new(1.25).unwrap(),
+            burst_pos: 1,
+            backoff_level: 1,
+            budget_used: 1,
+            budget_max: 5,
+            origin_used: 1,
+            origin_max: 5,
+            dry_run: false,
+        });
+        let typed_events = [
+            typed_pacing.clone(),
+            legacy_events[1].clone(),
+            legacy_events[2].clone(),
+        ];
+
+        let legacy_res = compute_recon_metrics(&legacy_events, Some(&scope));
+        let typed_res = compute_recon_metrics(&typed_events, Some(&scope));
+        assert_eq!(typed_res.coverage, legacy_res.coverage);
+        assert_eq!(typed_res.stealth, legacy_res.stealth);
+        assert_eq!(typed_res.stealth.live_requests, 1);
+        assert_eq!(typed_res.stealth.delay_violations, 1);
+        assert_eq!(typed_res.stealth.max_backoff_level, 1);
+        assert_eq!(typed_res.coverage.techniques, vec!["T1590"]);
+
+        // Typed timeout placed between Action(exec dig) and dry-run Effect, AND between
+        // pending typed pacing and connect Effect: updates ONLY max_backoff_level (heat=3).
+        let timeout = crate::audit::TimeoutAudit {
+            origin: "http://[REDACTED:target]:18080".into(),
+            origin_class: OriginClass::Connect,
+            phase: crate::audit::TimeoutPhase::Response,
+            timeout_secs: 1,
+            backoff_level: 3,
+        };
+        let mut timeout_ev = ev(
+            10,
+            101,
+            AuditKind::Decision,
+            "pacing origin=http://localhost:18080 class=osint actual_delay_ms=0 enforced_delay_ms=99 dry_run=false",
+        );
+        timeout_ev.timeout = Some(timeout.clone());
+        let mut invalid_effect = ev(11, 102, AuditKind::Effect, &legacy_events[2].detail);
+        invalid_effect.timeout = Some(timeout);
+
+        let with_timeout = [
+            ev(20, 99, AuditKind::Action, "exec dig example.invalid"),
+            timeout_ev.clone(),
+            ev(21, 99, AuditKind::Effect, "exit=0 dry_run=true stdout=dry"),
+            typed_pacing,
+            timeout_ev,
+            legacy_events[1].clone(),
+            legacy_events[2].clone(),
+            invalid_effect,
+        ];
+        let timeout_res = compute_recon_metrics(&with_timeout, Some(&scope));
+        let mut expected_stealth = legacy_res.stealth;
+        expected_stealth.max_backoff_level = 3;
+        assert_eq!(timeout_res.coverage, legacy_res.coverage);
+        assert_eq!(timeout_res.stealth, expected_stealth);
+        assert_eq!(timeout_res.stealth.exec_net_actions.total, 0);
     }
 }

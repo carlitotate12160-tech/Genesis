@@ -11,7 +11,7 @@
 use std::thread;
 use std::time::Duration;
 
-use crate::audit::{AuditError, AuditKind, AuditLog};
+use crate::audit::{AuditError, AuditKind, AuditLog, TimeoutAudit, TimeoutPhase};
 use crate::effect::{
     connect_action_line_with_keys, connect_effect_summary, connect_state_prefix_with_keys,
 };
@@ -24,10 +24,6 @@ use crate::state::{Provenance, State};
 
 mod guard;
 mod transport;
-
-/// Synthetic HTTP-like status recorded into per-origin backoff/heat on timeouts (R3).
-/// Never emitted as an HTTP response status in audit effects or scoring.
-pub const SYNTHETIC_TIMEOUT_STATUS: u16 = 599;
 
 // Request building and response parsing live in `src/http.rs`. URL parsing
 // lives in `src/url.rs` and reaches the public `genesis::connect::*` API
@@ -215,14 +211,26 @@ fn strip_query_tokens(msg: &str) -> String {
         .join(" ")
 }
 
-/// Fallible audit sink invoked synchronously before wire dispatch (F4) and
-/// after each completed intermediate redirect hop (F7).
+/// Fallible audit sink invoked synchronously before wire dispatch (F4),
+/// after a live paced timeout before committing backoff (ADR-026), and after
+/// each completed intermediate redirect hop (F7).
 pub trait ConnectAuditSink {
     /// Persist one applied pacing record BEFORE opening a socket (F4).
     ///
     /// # Errors
     /// Returning `AuditError` aborts the request before any network I/O.
     fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError>;
+
+    /// Persist one typed timeout decision BEFORE committing the post-timeout
+    /// backoff transition in memory (ADR-026).
+    ///
+    /// Required with no silent default no-op so every sink handles timeout
+    /// persistence explicitly.
+    ///
+    /// # Errors
+    /// Returning `AuditError` prevents the in-memory backoff transition and
+    /// propagates `ConnectError::Audit`.
+    fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError>;
 
     /// Persist `Action` + `Effect` for an intermediate redirect hop that
     /// actually completed on the wire before the next hop is validated or
@@ -256,10 +264,14 @@ impl ConnectAuditSink for NoopAuditSink {
     fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
         Ok(())
     }
+
+    fn on_timeout(&mut self, _timeout: &TimeoutAudit) -> Result<(), AuditError> {
+        Ok(())
+    }
 }
 
 /// Shared audit sink used by both the CLI (`src/main.rs`) and the reasoner
-/// loop (`src/reasoner.rs`) so F4 and F7 audit semantics never diverge.
+/// loop (`src/reasoner.rs`) so F4, F7, and ADR-026 audit semantics never diverge.
 pub struct RunAuditSink<'a> {
     pub audit: &'a mut AuditLog,
     pub state: &'a mut State,
@@ -269,6 +281,10 @@ pub struct RunAuditSink<'a> {
 impl ConnectAuditSink for RunAuditSink<'_> {
     fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
         self.audit.append_pacing(record).map(|_| ())
+    }
+
+    fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError> {
+        self.audit.append_timeout(timeout).map(|_| ())
     }
 
     fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
@@ -317,11 +333,14 @@ pub trait ConnectRunner {
     fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError>;
 
     /// Perform one bounded GET with deterministic pacing and fallible audit
-    /// callbacks (ADR-014, F4).
+    /// callbacks (ADR-014, F4, ADR-026).
     ///
     /// Default implementation enforces hop-0 pacing against `pacing.pacer` when
     /// provided, propagates `pacing.audit.on_pacing` errors BEFORE invoking
-    /// [`ConnectRunner::connect`], and delegates transport I/O to `connect`.
+    /// [`ConnectRunner::connect`], persists a typed timeout decision via
+    /// `pacing.audit.on_timeout` before committing timeout backoff on live
+    /// paced timeouts, and delegates transport I/O to `connect`. Dry-run paths
+    /// emit no timeout event and apply no timeout backoff transition.
     ///
     /// # Errors
     /// Returns `ConnectError` on audit failure, pacing refusal, invalid URL,
@@ -339,11 +358,13 @@ pub trait ConnectRunner {
             window_end_unix,
             audit,
         } = pacing;
+        let resolved_class = origin_class.unwrap_or(OriginClass::Connect);
+        let mut paced_origin: Option<String> = None;
         if let Some(p) = pacer.as_deref_mut() {
             let parsed = parse_http_url(url).map_err(|e| sanitize_http_error(e, None))?;
             let rec = p.plan_request(&PacingRequest {
                 origin: &parsed.origin,
-                origin_class: origin_class.unwrap_or(OriginClass::Connect),
+                origin_class: resolved_class,
                 proposed_delay_ms,
                 now_unix: crate::scope::now_unix(),
                 dry_run,
@@ -362,23 +383,31 @@ pub trait ConnectRunner {
                     )));
                 }
             }
+            paced_origin = Some(parsed.origin);
         }
         match self.connect(url, dry_run) {
             Ok(outcome) => {
-                if let Some(p) = pacer {
+                if !dry_run && let Some(p) = pacer {
                     p.record_response_status(&outcome.origin, outcome.status);
                 }
                 Ok(outcome)
             }
-            Err(err @ (ConnectError::ConnectTimeout(_) | ConnectError::ResponseTimeout(_))) => {
-                if let Some(p) = pacer
-                    && let Ok(parsed) = parse_http_url(url)
-                {
-                    p.record_response_status(&parsed.origin, SYNTHETIC_TIMEOUT_STATUS);
+            Err(err) => {
+                if let Some(origin) = paced_origin {
+                    Err(record_paced_timeout(
+                        pacer,
+                        TimeoutContext {
+                            origin: &origin,
+                            origin_class: resolved_class,
+                            dry_run,
+                        },
+                        err,
+                        audit,
+                    ))
+                } else {
+                    Err(err)
                 }
-                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 }
@@ -514,34 +543,29 @@ fn connect_bounded_paced_with(
 
     let mut current = first.clone();
     let mut hops: Vec<String> = Vec::new();
-    let (status, status_line, headers, body, truncated, final_peer_addr) = loop {
+    let (parsed, final_peer_addr) = loop {
         // F5: re-check owner authorization window immediately before EVERY
         // wire dispatch (hop 0 and every redirect hop), regardless of pacer/delay.
         scope
             .check_window((hooks.now)())
             .map_err(|e| ConnectError::WindowRefused(e.to_string()))?;
         let (wire, parsed, redirect_location) =
-            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), hooks.fetcher)?;
-        if !is_redirect(parsed.0) {
-            break (
-                parsed.0,
-                parsed.1,
-                parsed.2,
-                parsed.3,
-                parsed.4,
-                wire.peer_addr,
-            );
-        }
-        // Nit 1: a headerless 3xx terminates here regardless of hop count.
-        let Some(location) = redirect_location else {
-            break (
-                parsed.0,
-                parsed.1,
-                parsed.2,
-                parsed.3,
-                parsed.4,
-                wire.peer_addr,
-            );
+            dispatch_and_parse_hop(scope, &current, active_pacer.as_deref_mut(), hooks.fetcher)
+                .map_err(|err| {
+                    record_paced_timeout(
+                        active_pacer.as_deref_mut(),
+                        TimeoutContext {
+                            origin: &current.origin,
+                            origin_class: first_class,
+                            dry_run,
+                        },
+                        err,
+                        pacing.audit,
+                    )
+                })?;
+        // Nit 1: a non-redirect or headerless 3xx terminates here regardless of hop count.
+        let Some(location) = redirect_location.filter(|_| is_redirect(parsed.0)) else {
+            break (parsed, wire.peer_addr);
         };
         // F7: record this completed wire GET before validating/refusing the
         // next hop so redirect refusals never erase a GET that already ran.
@@ -580,14 +604,64 @@ fn connect_bounded_paced_with(
         final_url: current.raw,
         origin: current.origin,
         hops,
-        status,
-        status_line,
-        headers,
-        body,
-        truncated,
+        status: parsed.0,
+        status_line: parsed.1,
+        headers: parsed.2,
+        body: parsed.3,
+        truncated: parsed.4,
         dry_run: false,
         peer_addr: final_peer_addr,
     })
+}
+
+#[derive(Clone, Copy)]
+struct TimeoutContext<'a> {
+    origin: &'a str,
+    origin_class: OriginClass,
+    dry_run: bool,
+}
+
+const fn timeout_phase_and_secs(err: &ConnectError) -> Option<(TimeoutPhase, u64)> {
+    match err {
+        ConnectError::ConnectTimeout(secs) => Some((TimeoutPhase::Connect, *secs)),
+        ConnectError::ResponseTimeout(secs) => Some((TimeoutPhase::Response, *secs)),
+        _ => None,
+    }
+}
+
+/// Persist one typed timeout decision BEFORE committing the per-origin backoff
+/// transition (ADR-026). Shared by both `ConnectRunner::connect_with_pacer`
+/// and `connect_bounded_paced_with`. Dry-run, unpaced, and non-timeout paths
+/// emit nothing and mutate nothing.
+fn record_paced_timeout(
+    pacer: Option<&mut Pacer>,
+    ctx: TimeoutContext<'_>,
+    err: ConnectError,
+    audit: &mut dyn ConnectAuditSink,
+) -> ConnectError {
+    if ctx.dry_run {
+        return err;
+    }
+    let Some((phase, timeout_secs)) = timeout_phase_and_secs(&err) else {
+        return err;
+    };
+    let Some(p) = pacer else {
+        return err;
+    };
+    let backoff_level = p.preview_timeout_backoff(ctx.origin);
+    let timeout = TimeoutAudit {
+        origin: ctx.origin.to_string(),
+        origin_class: ctx.origin_class,
+        phase,
+        timeout_secs,
+        backoff_level,
+    };
+    if let Err(audit_err) = audit.on_timeout(&timeout) {
+        return ConnectError::Audit(audit_err);
+    }
+    let committed = p.commit_timeout_backoff(ctx.origin);
+    debug_assert_eq!(committed, backoff_level);
+    err
 }
 
 fn dispatch_and_parse_hop(
@@ -606,12 +680,6 @@ fn dispatch_and_parse_hop(
     let request = build_request(current);
     let wire = match fetcher(scope, current, &request) {
         Ok(w) => w,
-        Err(err @ (ConnectError::ConnectTimeout(_) | ConnectError::ResponseTimeout(_))) => {
-            if let Some(p) = pacer {
-                p.record_response_status(&current.origin, SYNTHETIC_TIMEOUT_STATUS);
-            }
-            return Err(err);
-        }
         Err(ConnectError::Http(he)) => {
             return Err(ConnectError::Http(sanitize_http_error(
                 he,
@@ -882,10 +950,15 @@ mod tests {
     fn osint_origin_requires_pacing_and_enforces_budget_and_cross_class_redirect() {
         use crate::pacing::PacingConfig;
 
-        struct VecSink(Vec<PacingRecord>);
+        struct VecSink(Vec<PacingRecord>, Vec<TimeoutAudit>);
         impl ConnectAuditSink for VecSink {
             fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
                 self.0.push(record.clone());
+                Ok(())
+            }
+
+            fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError> {
+                self.1.push(timeout.clone());
                 Ok(())
             }
         }
@@ -920,7 +993,7 @@ mod tests {
         };
         scope.pacing = Some(pacing_cfg.clone());
         let mut pacer = Pacer::new(&pacing_cfg);
-        let mut sink = VecSink(Vec::new());
+        let mut sink = VecSink(Vec::new(), Vec::new());
         let out = connect_bounded_paced(
             &scope,
             &format!("http://127.0.0.1:{port}/ct"),
@@ -938,6 +1011,7 @@ mod tests {
         assert!(out.body.contains("osint-data"));
         assert_eq!(sink.0.len(), 1);
         assert!(sink.0[0].actual_delay_ms >= 1);
+        assert_eq!(sink.1.len(), 0);
 
         // Second call hits budget exhaustion pre-spawn.
         let mut noop = NoopAuditSink;
@@ -1115,6 +1189,10 @@ mod tests {
             fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
                 Err(AuditError::Io(std::io::Error::other("disk full")))
             }
+
+            fn on_timeout(&mut self, _timeout: &TimeoutAudit) -> Result<(), AuditError> {
+                Err(AuditError::Io(std::io::Error::other("disk full")))
+            }
         }
 
         struct CountingRunner(Cell<usize>);
@@ -1274,6 +1352,9 @@ mod tests {
         impl ConnectAuditSink for Audit<'_> {
             fn on_pacing(&mut self, _: &PacingRecord) -> Result<(), AuditError> {
                 panic!("no pacing configured")
+            }
+            fn on_timeout(&mut self, _: &TimeoutAudit) -> Result<(), AuditError> {
+                panic!("no pacing timeout expected")
             }
             fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
                 self.hops.push(hop.clone());
@@ -1472,6 +1553,9 @@ mod tests {
         impl ConnectAuditSink for CaptureSink {
             fn on_pacing(&mut self, _record: &PacingRecord) -> Result<(), AuditError> {
                 Ok(())
+            }
+            fn on_timeout(&mut self, _timeout: &TimeoutAudit) -> Result<(), AuditError> {
+                panic!("unexpected timeout on unpaced redirect test")
             }
             fn on_hop(&mut self, hop: &ConnectOutcome) -> Result<(), AuditError> {
                 self.hop_urls.push(hop.url.clone());
@@ -1866,13 +1950,21 @@ mod tests {
     }
 
     #[test]
-    fn timeout_records_synthetic_599_into_per_origin_backoff() {
+    fn timeout_emits_typed_decision_and_advances_per_origin_backoff() {
         use crate::pacing::PacingConfig;
 
-        struct VecSink(Vec<PacingRecord>);
+        #[derive(Default)]
+        struct VecSink {
+            pacing: Vec<PacingRecord>,
+            timeouts: Vec<TimeoutAudit>,
+        }
         impl ConnectAuditSink for VecSink {
             fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
-                self.0.push(record.clone());
+                self.pacing.push(record.clone());
+                Ok(())
+            }
+            fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError> {
+                self.timeouts.push(timeout.clone());
                 Ok(())
             }
         }
@@ -1891,11 +1983,6 @@ mod tests {
         });
 
         let origin = format!("http://127.0.0.1:{port}");
-        let mut scope = Scope::default_lab();
-        scope.transport = TransportConfig::Direct;
-        scope.connect_allowlist = vec![origin.clone()];
-        scope.connect_timeout_ms = 500;
-        scope.response_timeout_ms.insert(origin.clone(), 150);
         let cfg = PacingConfig {
             max_requests: 5,
             max_requests_per_origin: 5,
@@ -1908,69 +1995,295 @@ mod tests {
             seed: Some(7),
             circadian: None,
         };
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.connect_allowlist = vec![origin.clone()];
+        scope.connect_timeout_ms = 500;
+        scope.response_timeout_ms.insert(origin.clone(), 150);
         scope.pacing = Some(cfg.clone());
         let mut pacer = Pacer::new(&cfg);
-        let mut sink = VecSink(Vec::new());
+        let mut sink = VecSink::default();
 
-        // First call times out -> ResponseTimeout, synthetic 599 increments backoff_level to 1.
-        let err = connect_bounded_paced(
-            &scope,
-            &format!("{origin}/stall"),
-            false,
-            ConnectPacing {
-                pacer: Some(&mut pacer),
-                proposed_delay_ms: None,
-                origin_class: Some(OriginClass::Connect),
-                window_end_unix: None,
-                audit: &mut sink,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ConnectError::ResponseTimeout(1)),
-            "got {err:?}"
-        );
+        let call = |s: &Scope, path: &str, p: &mut Pacer, audit: &mut VecSink| {
+            connect_bounded_paced(
+                s,
+                &format!("{origin}{path}"),
+                false,
+                ConnectPacing {
+                    pacer: Some(p),
+                    proposed_delay_ms: None,
+                    origin_class: Some(OriginClass::Connect),
+                    window_end_unix: None,
+                    audit,
+                },
+            )
+            .unwrap_err()
+        };
+
+        assert!(matches!(
+            call(&scope, "/stall", &mut pacer, &mut sink),
+            ConnectError::ResponseTimeout(1)
+        ));
         assert_eq!(pacer.backoff_level(&origin), 1);
 
-        // Second call sees backoff_level=1 in its pacing record and bumps heat to 2 on timeout.
-        let _ = connect_bounded_paced(
-            &scope,
-            &format!("{origin}/stall2"),
-            false,
-            ConnectPacing {
-                pacer: Some(&mut pacer),
-                proposed_delay_ms: None,
-                origin_class: Some(OriginClass::Connect),
-                window_end_unix: None,
-                audit: &mut sink,
-            },
-        );
+        assert!(matches!(
+            call(&scope, "/stall2", &mut pacer, &mut sink),
+            ConnectError::ResponseTimeout(1)
+        ));
         let _ = done_tx.send(());
-        assert_eq!(sink.0.len(), 2);
-        assert_eq!(sink.0[0].backoff_level, 0);
-        assert_eq!(sink.0[1].backoff_level, 1);
+        assert_eq!(sink.pacing.len(), 2);
+        assert_eq!(sink.pacing[0].backoff_level, 0);
+        assert_eq!(sink.pacing[1].backoff_level, 1);
         assert_eq!(pacer.backoff_level(&origin), 2);
 
-        // ConnectTimeout also records synthetic 599 into per-origin backoff.
-        let mut dial_scope = scope;
-        dial_scope.connect_timeout_ms = 0;
-        let conn_err = connect_bounded_paced(
-            &dial_scope,
-            &format!("{origin}/dial-timeout"),
-            false,
-            ConnectPacing {
-                pacer: Some(&mut pacer),
-                proposed_delay_ms: None,
-                origin_class: Some(OriginClass::Connect),
-                window_end_unix: None,
-                audit: &mut sink,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(conn_err, ConnectError::ConnectTimeout(0)),
-            "got {conn_err:?}"
-        );
+        scope.connect_timeout_ms = 0;
+        assert!(matches!(
+            call(&scope, "/dial-timeout", &mut pacer, &mut sink),
+            ConnectError::ConnectTimeout(0)
+        ));
         assert_eq!(pacer.backoff_level(&origin), 3);
+        let expect = |phase, timeout_secs, backoff_level| TimeoutAudit {
+            origin: origin.clone(),
+            origin_class: OriginClass::Connect,
+            phase,
+            timeout_secs,
+            backoff_level,
+        };
+        assert_eq!(
+            sink.timeouts,
+            vec![
+                expect(TimeoutPhase::Response, 1, 1),
+                expect(TimeoutPhase::Response, 1, 2),
+                expect(TimeoutPhase::Connect, 0, 3),
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct TimeoutCaptureSink {
+        pacing: Vec<PacingRecord>,
+        timeouts: Vec<TimeoutAudit>,
+        fail_invalid: bool,
+        fail_io: bool,
+    }
+
+    impl ConnectAuditSink for TimeoutCaptureSink {
+        fn on_pacing(&mut self, record: &PacingRecord) -> Result<(), AuditError> {
+            self.pacing.push(record.clone());
+            Ok(())
+        }
+        fn on_timeout(&mut self, timeout: &TimeoutAudit) -> Result<(), AuditError> {
+            if self.fail_invalid {
+                return Err(AuditError::InvalidAudit("rejected".into()));
+            }
+            if self.fail_io {
+                return Err(AuditError::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )));
+            }
+            self.timeouts.push(timeout.clone());
+            Ok(())
+        }
+    }
+
+    fn fast_pacing_cfg() -> crate::pacing::PacingConfig {
+        crate::pacing::PacingConfig {
+            max_requests: 10,
+            max_requests_per_origin: 10,
+            min_delay_ms: 0,
+            max_delay_ms: 5,
+            ..crate::pacing::PacingConfig::default()
+        }
+    }
+
+    #[test]
+    fn default_runner_timeout_dry_run_unpaced_non_timeout_and_audit_fail() {
+        struct ErrRunner(fn() -> ConnectError);
+        impl ConnectRunner for ErrRunner {
+            fn connect(&self, _: &str, _: bool) -> Result<ConnectOutcome, ConnectError> {
+                Err((self.0)())
+            }
+        }
+        let cfg = fast_pacing_cfg();
+        let url = "http://a.invalid:80/p";
+        let mut pacer = Pacer::new(&cfg);
+        let mut sink = TimeoutCaptureSink::default();
+
+        let call = |runner: &ErrRunner,
+                    dry_run: bool,
+                    p: Option<&mut Pacer>,
+                    cls: Option<OriginClass>,
+                    s: &mut TimeoutCaptureSink| {
+            runner
+                .connect_with_pacer(
+                    url,
+                    dry_run,
+                    ConnectPacing {
+                        pacer: p,
+                        proposed_delay_ms: None,
+                        origin_class: cls,
+                        window_end_unix: None,
+                        audit: s,
+                    },
+                )
+                .unwrap_err()
+        };
+
+        // 1. Live paced timeout emits once with resolved class and commits.
+        let r = ErrRunner(|| ConnectError::ConnectTimeout(0));
+        assert!(matches!(
+            call(
+                &r,
+                false,
+                Some(&mut pacer),
+                Some(OriginClass::Osint),
+                &mut sink
+            ),
+            ConnectError::ConnectTimeout(0)
+        ));
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+        assert_eq!(
+            sink.timeouts,
+            vec![TimeoutAudit {
+                origin: "http://a.invalid:80".into(),
+                origin_class: OriginClass::Osint,
+                phase: TimeoutPhase::Connect,
+                timeout_secs: 0,
+                backoff_level: 1,
+            }]
+        );
+
+        // 2. Dry-run even with fake timeout runner -> 0 timeout events, 0 mutation.
+        let resp_r = ErrRunner(|| ConnectError::ResponseTimeout(3));
+        assert!(matches!(
+            call(
+                &resp_r,
+                true,
+                Some(&mut pacer),
+                Some(OriginClass::Osint),
+                &mut sink
+            ),
+            ConnectError::ResponseTimeout(3)
+        ));
+        assert_eq!(sink.timeouts.len(), 1);
+        assert!(sink.pacing[1].dry_run);
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+
+        // 3. Unpaced and non-timeout errors emit nothing and mutate nothing.
+        let _ = call(&resp_r, false, None, None, &mut sink);
+        let non_t = ErrRunner(|| ConnectError::DirectConnect("refused".into()));
+        let _ = call(&non_t, false, Some(&mut pacer), None, &mut sink);
+        assert_eq!(sink.timeouts.len(), 1);
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+
+        // 4. Audit failures preserve exact AuditError variant and leave backoff unchanged.
+        sink.fail_invalid = true;
+        assert!(matches!(
+            call(&resp_r, false, Some(&mut pacer), None, &mut sink),
+            ConnectError::Audit(AuditError::InvalidAudit(_))
+        ));
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+        sink.fail_invalid = false;
+        sink.fail_io = true;
+        assert!(matches!(
+            call(&resp_r, false, Some(&mut pacer), None, &mut sink),
+            ConnectError::Audit(AuditError::Io(_))
+        ));
+        assert_eq!(pacer.backoff_level("http://a.invalid:80"), 1);
+    }
+
+    #[test]
+    fn real_path_redirect_hop_timeout_dry_run_unpaced_and_audit_failure() {
+        let origin_a = "http://a.invalid:80";
+        let origin_b = "http://b.invalid:80";
+        let cfg = fast_pacing_cfg();
+        let mut scope = Scope::default_lab();
+        scope.transport = TransportConfig::Direct;
+        scope.osint_allowlist = vec![origin_a.into(), origin_b.into()];
+        scope.pacing = Some(cfg.clone());
+
+        let fetcher = |_: &Scope, url: &HttpUrl, _: &str| {
+            if url.origin == origin_a {
+                Ok(transport::HttpWireResponse {
+                    raw: format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {origin_b}/hop1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    eof: crate::http::EofKind::Clean,
+                    peer_addr: None,
+                })
+            } else {
+                Err(ConnectError::ResponseTimeout(4))
+            }
+        };
+        let hooks = ConnectHooks {
+            fetcher: &fetcher,
+            now: &crate::scope::now_unix,
+        };
+        let call = |s: &Scope,
+                    url: &str,
+                    dry_run: bool,
+                    p: Option<&mut Pacer>,
+                    audit: &mut TimeoutCaptureSink| {
+            let pacing = ConnectPacing {
+                pacer: p,
+                proposed_delay_ms: None,
+                origin_class: Some(OriginClass::Osint),
+                window_end_unix: None,
+                audit,
+            };
+            connect_bounded_paced_with(s, url, dry_run, pacing, hooks)
+        };
+
+        // 1. Redirect hop timeout emits once for hop 1 (origin_b, Osint), not hop 0.
+        let mut pacer = Pacer::new(&cfg);
+        let mut sink = TimeoutCaptureSink::default();
+        let start_url = format!("{origin_a}/start");
+        let hop1_url = format!("{origin_b}/hop1");
+        assert!(matches!(
+            call(&scope, &start_url, false, Some(&mut pacer), &mut sink),
+            Err(ConnectError::ResponseTimeout(4))
+        ));
+        assert_eq!(
+            (pacer.backoff_level(origin_a), pacer.backoff_level(origin_b)),
+            (0, 1)
+        );
+        assert_eq!(
+            sink.timeouts,
+            vec![TimeoutAudit {
+                origin: origin_b.into(),
+                origin_class: OriginClass::Osint,
+                phase: TimeoutPhase::Response,
+                timeout_secs: 4,
+                backoff_level: 1,
+            }]
+        );
+
+        // 2. Dry-run emits zero timeout events and mutates no backoff.
+        assert!(
+            call(&scope, &hop1_url, true, Some(&mut pacer), &mut sink)
+                .unwrap()
+                .dry_run
+        );
+        assert_eq!((sink.timeouts.len(), pacer.backoff_level(origin_b)), (1, 1));
+
+        // 3. Audit failure returns ConnectError::Audit and does not commit backoff.
+        sink.fail_invalid = true;
+        assert!(matches!(
+            call(&scope, &hop1_url, false, Some(&mut pacer), &mut sink),
+            Err(ConnectError::Audit(AuditError::InvalidAudit(_)))
+        ));
+        assert_eq!(pacer.backoff_level(origin_b), 1);
+
+        // 4. Unpaced real path timeout emits zero timeout events.
+        let mut unpaced_scope = Scope::default_lab();
+        unpaced_scope.transport = TransportConfig::Direct;
+        unpaced_scope.connect_allowlist = vec![origin_b.into()];
+        let mut unpaced_sink = TimeoutCaptureSink::default();
+        assert!(matches!(
+            call(&unpaced_scope, &hop1_url, false, None, &mut unpaced_sink),
+            Err(ConnectError::ResponseTimeout(4))
+        ));
+        assert_eq!(unpaced_sink.timeouts.len(), 0);
     }
 }

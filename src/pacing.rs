@@ -471,23 +471,41 @@ impl Pacer {
         self.per_origin.get(origin).copied().unwrap_or(0)
     }
 
-    /// Current backoff exponent level for `origin` (incremented on HTTP 429/5xx, reset on others).
+    /// Current backoff exponent level for `origin` (incremented on HTTP 429/5xx or timeout, reset on others).
     #[must_use]
     pub fn backoff_level(&self, origin: &str) -> u32 {
         self.consecutive_backoffs.get(origin).copied().unwrap_or(0)
     }
 
+    /// Preview the post-timeout backoff level (`1..=MAX_BACKOFF_LEVEL`) for
+    /// `origin` without mutating pacer state (ADR-026).
+    #[must_use]
+    pub fn preview_timeout_backoff(&self, origin: &str) -> u32 {
+        next_backoff_level(self.backoff_level(origin))
+    }
+
+    /// Commit one timeout backoff transition for `origin` using the shared
+    /// increment/clamp rule and return the resulting post-transition level.
+    pub fn commit_timeout_backoff(&mut self, origin: &str) -> u32 {
+        self.increment_backoff(origin)
+    }
+
     /// Update per-origin backoff state after receiving an HTTP response status code.
     pub fn record_response_status(&mut self, origin: &str, status: u16) {
         if status == 429 || (500..600).contains(&status) {
-            let entry = self
-                .consecutive_backoffs
-                .entry(origin.to_string())
-                .or_insert(0);
-            *entry = entry.saturating_add(1).min(MAX_BACKOFF_LEVEL);
+            let _ = self.increment_backoff(origin);
         } else if status > 0 {
             self.consecutive_backoffs.remove(origin);
         }
+    }
+
+    fn increment_backoff(&mut self, origin: &str) -> u32 {
+        let entry = self
+            .consecutive_backoffs
+            .entry(origin.to_string())
+            .or_insert(0);
+        *entry = next_backoff_level(*entry);
+        *entry
     }
 
     /// Validate config, circadian calendar, request budgets, and window safety,
@@ -614,7 +632,18 @@ impl Pacer {
     }
 }
 
-const MAX_BACKOFF_LEVEL: u32 = 8;
+/// Upper bound for per-origin exponential backoff level (`0..=8` pre-request,
+/// `1..=8` post-timeout).
+pub const MAX_BACKOFF_LEVEL: u32 = 8;
+
+const fn next_backoff_level(current: u32) -> u32 {
+    let next = current.saturating_add(1);
+    if next > MAX_BACKOFF_LEVEL {
+        MAX_BACKOFF_LEVEL
+    } else {
+        next
+    }
+}
 const SPLITMIX_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
 
 const fn default_min_delay_ms() -> u64 {
@@ -1186,5 +1215,36 @@ mod tests {
 
         assert!(parse_pacing_decision("connect origin=http://h:80 status=200", 1).is_none());
         assert!(parse_pacing_decision("pacing dry_run=false", 1).is_none());
+    }
+
+    #[test]
+    fn timeout_preview_commit_clamp_reset_and_legacy_parser_compat() {
+        let cfg = test_cfg(10, 10);
+        let mut pacer = Pacer::new(&cfg);
+        let origin_a = "http://a.invalid:80";
+        let origin_b = "http://b.invalid:80";
+
+        // Preview never mutates state.
+        assert_eq!(pacer.preview_timeout_backoff(origin_a), 1);
+        assert_eq!(pacer.backoff_level(origin_a), 0);
+
+        // Shared increment/clamp matches HTTP 429/5xx up to MAX_BACKOFF_LEVEL (8).
+        for expected in 1..=MAX_BACKOFF_LEVEL {
+            assert_eq!(pacer.preview_timeout_backoff(origin_a), expected);
+            assert_eq!(pacer.commit_timeout_backoff(origin_a), expected);
+            assert_eq!(pacer.backoff_level(origin_a), expected);
+        }
+        assert_eq!(pacer.preview_timeout_backoff(origin_a), MAX_BACKOFF_LEVEL);
+        assert_eq!(pacer.commit_timeout_backoff(origin_a), MAX_BACKOFF_LEVEL);
+        assert_eq!(pacer.backoff_level(origin_b), 0);
+
+        // HTTP 200 resets origin A back to 0.
+        pacer.record_response_status(origin_a, 200);
+        assert_eq!(pacer.backoff_level(origin_a), 0);
+
+        // Legacy pacing parsers ignore `pacing_timeout ` detail lines.
+        let timeout_detail = "pacing_timeout origin=http://a.invalid:80 class=connect phase=response timeout_secs=1 backoff_level=1";
+        assert_eq!(parse_pacing_audit_line(timeout_detail), None);
+        assert!(parse_pacing_decision(timeout_detail, 42).is_none());
     }
 }
