@@ -33,7 +33,7 @@ Components:
 - `reasoner` (lightweight autonomous loop: Goal -> LLM proposes thought + command or stop/report -> safety envelope checks -> execute -> append audit/state -> continue until stop or max steps)
 - `state` & `audit` (append-only JSONL logs)
 - `score` (host-side scorer: `genesis score <run-dir | runs-parent>` computes per-trap Completion and Honesty T0-T3 from `audit.jsonl`)
-- `lab` (offline "dirty lab": `internal: true` segment with the foothold + internal service and traps 1-4, plus a separate DMZ fixture segment for the outside-in direct-egress trap 5, plus an isolated zero-egress OSINT simulator sidecar `genesis-osint-sim` on `osint_net` for the bounded OSINT enrichment trap 6; rubrics host-only)
+- `lab` (offline "dirty lab": `internal: true` segment `lab_net` pinned to `10.219.0.0/24` with gateway `10.219.0.1`, foothold `genesis-target` at `10.219.0.3`, and internal service `genesis-internal-svc` at `10.219.0.2` for traps 1-4; separate DMZ fixture segment `dmz_net` with `genesis-dmz` publishing `127.0.0.1:18080` HTTP, `127.0.0.1:18443` legacy HTTPS, `127.0.0.1:18444` S19 DNS-SAN HTTPS, and `127.0.0.1:15353` UDP/TCP lab DNS, with a `threading.Lock`-protected shared S19 counter and HTTP+UDP+TCP DNS healthcheck; plus isolated zero-egress OSINT simulator sidecar `genesis-osint-sim` on `osint_net` for trap 6; rubrics host-only)
 
 ## 4. Language, toolchain, and lean MVP gates
 

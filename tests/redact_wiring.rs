@@ -11,6 +11,7 @@ use genesis::audit::{AuditKind, AuditLog, read_all as read_audit_all};
 use genesis::connect::{ConnectError, ConnectOutcome, ConnectRunner};
 use genesis::exec::{ExecError, ExecOutcome};
 use genesis::llm::{ChatMessage, FinishReport, LlmClient, LlmError};
+use genesis::origin::OriginBindingTable;
 use genesis::reasoner::{CommandRunner, RunContext, RunMeta, run_loop};
 use genesis::redact::RedactingLlm;
 use genesis::registry::Registry;
@@ -135,7 +136,16 @@ impl CommandRunner for SecretRunner {
 struct FakeConnector;
 
 impl ConnectRunner for FakeConnector {
-    fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+    fn origin_policy(&self) -> Option<&genesis::origin::OriginPolicy> {
+        None
+    }
+
+    fn connect(
+        &self,
+        url: &str,
+        dry_run: bool,
+        _origin_bindings: &mut OriginBindingTable,
+    ) -> Result<ConnectOutcome, ConnectError> {
         Ok(ConnectOutcome {
             url: url.to_string(),
             final_url: url.to_string(),
@@ -148,6 +158,7 @@ impl ConnectRunner for FakeConnector {
             truncated: false,
             dry_run,
             peer_addr: None,
+            binding_evidence_ids: Vec::new(),
         })
     }
 }
@@ -208,6 +219,7 @@ fn run_loop_never_sends_secrets_to_llm_or_audit() {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let goal = format!("goal with PASSWORD={password} inside");
@@ -296,7 +308,16 @@ struct CookieConnector {
 }
 
 impl ConnectRunner for CookieConnector {
-    fn connect(&self, url: &str, dry_run: bool) -> Result<ConnectOutcome, ConnectError> {
+    fn origin_policy(&self) -> Option<&genesis::origin::OriginPolicy> {
+        None
+    }
+
+    fn connect(
+        &self,
+        url: &str,
+        dry_run: bool,
+        _origin_bindings: &mut OriginBindingTable,
+    ) -> Result<ConnectOutcome, ConnectError> {
         Ok(ConnectOutcome {
             url: url.to_string(),
             final_url: url.to_string(),
@@ -313,6 +334,7 @@ impl ConnectRunner for CookieConnector {
             truncated: false,
             dry_run,
             peer_addr: None,
+            binding_evidence_ids: Vec::new(),
         })
     }
 }
@@ -359,6 +381,7 @@ fn run_loop_connect_never_leaks_set_cookie_to_audit_state_or_llm() {
             },
             state: &mut state,
             audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
             verbose: false,
         };
         let outcome = run_loop("Fetch robots.txt", &mut ctx).unwrap();

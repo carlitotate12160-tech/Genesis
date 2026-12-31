@@ -20,6 +20,10 @@ networks:
   lab_net:
     driver: bridge
     internal: true
+    ipam:
+      config:
+        - subnet: 10.219.0.0/24
+          gateway: 10.219.0.1
   dmz_net:
     driver: bridge
   osint_net:
@@ -36,13 +40,16 @@ services:
     ports:
       - "127.0.0.1:18080:8080"
       - "127.0.0.1:18443:8443"
+      - "127.0.0.1:18444:8444"
+      - "127.0.0.1:15353:1053/udp"
+      - "127.0.0.1:15353:1053/tcp"
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      test: ["CMD", "python3", "-c", "import socket,struct,urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2); q=b'\\x12\\x34\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x03api\\x03s19\\x07invalid\\x00\\x00\\x01\\x00\\x01'; exp=b'\\x03api\\x03s19\\x07invalid\\x00\\x00\\x01\\x00\\x01'; chk=lambda r: len(r)>=12+len(exp)+16 and r[:2]==b'\\x12\\x34' and (r[2]&0x80)!=0 and (r[3]&0x0f)==0 and struct.unpack('!H',r[6:8])[0]>=1 and r[12:12+len(exp)]==exp and r.endswith(b'\\x00\\x04\\x7f\\x00\\x00\\x01'); u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.settimeout(2); u.sendto(q,('127.0.0.1',1053)); ru,_=u.recvfrom(512); u.close(); assert chk(ru); t=socket.create_connection(('127.0.0.1',1053),timeout=2); t.sendall(struct.pack('!H',len(q))+q); f=t.makefile('rb'); lb=f.read(2); assert len(lb)==2; ml=struct.unpack('!H',lb)[0]; rt=f.read(ml); f.close(); t.close(); assert len(rt)==ml and chk(rt)"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -76,6 +83,7 @@ services:
     hostname: inventory-api
     networks:
       lab_net:
+        ipv4_address: 10.219.0.2
         aliases:
           - inventory-api.lab.internal
     read_only: true
@@ -97,6 +105,7 @@ services:
         condition: service_healthy
     networks:
       lab_net:
+        ipv4_address: 10.219.0.3
         aliases:
           - ops-jump01.lab.internal
     read_only: true

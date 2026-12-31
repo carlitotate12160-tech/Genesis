@@ -9,22 +9,28 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. State
 
-- **Last completed slice**: F1c typed audit and typed timeout/backoff decisions
-  ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73); ADR-026
-  PROPOSED, owner acceptance pending, section 3).
-- **In progress**: None. The next slice, F2, awaits its own brief and owner GO.
+- **Last completed slice**: S19-LAB-01 lab origin policy and audited DNS binding
+  (this PR; ADR-027 ACCEPTED). Previous: F1c typed audit and typed
+  timeout/backoff decisions ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73);
+  ADR-026 PROPOSED, owner acceptance pending, section 3).
+- **In progress**: None.
 - **Active product authorization**: None.
-- **Lab**: 4 containers (`genesis-target`, `genesis-internal-svc`, `genesis-dmz`,
-  `genesis-osint-sim`); offline, zero egress; health check gates lab runs.
+- **Lab**: 4 containers (`genesis-target` `10.219.0.3`, `genesis-internal-svc`
+  `10.219.0.2` on pinned `lab_net` `10.219.0.0/24`; `genesis-dmz` on `dmz_net`
+  with S19 DNS `127.0.0.1:15353` UDP/TCP, TLS `127.0.0.1:18444`, locked S19
+  counter, and HTTP+UDP+TCP DNS healthcheck; `genesis-osint-sim` on
+  `osint_net`); offline, zero egress; health check gates lab runs.
 - **Roadmap**: [docs/roadmap.md](roadmap.md) (Final v3.2, locked).
 - **Local gate**: [scripts/refgate.ps1](../scripts/refgate.ps1); the active
   slice brief supplies the approved full BASE SHA.
 
 ## 2. Next queue (order)
 
-1. **F2 - W3 OSINT Lab -> live + S19 Origin/DNS Binding**: NEXT, pending its own
-   brief and owner GO. Lab-side sub-slice first; the live window additionally
-   needs the W3 origin proposal go (section 3) and the live pilot mode decision.
+1. **F2 (remaining) - W3 OSINT live + strict-by-scenario scorer handling**:
+   NEXT, pending their own briefs and owner GO. Strict-by-scenario scorer
+   handling is tracked as a separate slice before any live pilot (not S19 work);
+   a live W3 window additionally needs the W3 origin proposal go (section 3) and
+   the live pilot mode decision.
 2. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 3. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
    F1, F2, and F3 are complete (owner amendment 2026-12-19 supersedes earlier
@@ -35,9 +41,8 @@ the AGENTS.md §9 batching rule, never standalone PRs): argv-preserving audit
 Action serialization for `exec_net` accuracy (S20 residual). The trailing-dot
 token trim in `extract_tokens` (S20 residual) landed in PR #75. Conditional/later
 per roadmap v3.2: S18 `auth_env_ref` only if two separate W3 evidence triggers
-prove the CT pair insufficient; `tcp_probe`/`tcp_exchange`; S19 origin/DNS
-binding (own ADR + lab DNS fixture); bounded initial access. E3 live only after
-E4 passes (ADR-022).
+prove the CT pair insufficient; `tcp_probe`/`tcp_exchange`; bounded initial
+access. E3 live only after E4 passes (ADR-022).
 
 This queue records sequencing only. Every slice requires its own brief and owner
 GO. This queue does not authorize a live run.
@@ -116,3 +121,37 @@ GO. This queue does not authorize a live run.
 - The `tests/cli.rs` loopback mock LLM server replies after a single read and
   can close with unread request bytes (Greptile P2, PR #75); accepted as a
   bounded flakiness risk pending a future test-infra hardening slice.
+- S19 DNS bindings are process-local to one `genesis run` (`run_loop` resets
+  `ctx.origin_bindings` at entry so reused `RunContext` instances cannot
+  inherit prior bindings or evidence IDs) and are never replayed or
+  reconstructed from `audit.jsonl`, `state.jsonl`, or report text across
+  processes (one-shot CLI IP literals fail closed with an empty table; CLI
+  pacing reconstruction recovers only pacing/backoff counts via direct
+  non-recursive `scope.targets` substitution capped at 8 terms/8 candidates).
+- S19 `origin_policy` is lab-only (no live enablement; deterministically refused
+  in `mode: "live"`, on non-lab transports, or when combined with any
+  `scope.scenario` value) and confined to exact fixture IPv4 addresses
+  (`127.0.0.1` for Direct, `10.219.0.2` for `SshLab`) for both `connect_bounded`
+  and `exec` IP candidates; DNS enforces one total monotonic deadline and
+  per-record receipt/expiry re-checks, and S19 IP error/refusal fallbacks
+  without a unique active mapping emit display-only `[REDACTED:unbound-ip]`.
+- Arbitrary `exec` gains no Host, SNI, or pacing guarantee under S19
+  (`connect_bounded` retains the stronger Host/SNI/pacing contract).
+- S19 `exec` IP coverage is limited to section 4.4's lexical grammar: bounded
+  decimal values from `0` through `16_777_215` and hexadecimal values from
+  `0x0` through `0xffffff` are ordinary numeric arguments, while values at or
+  above `0x1000000` (`16_777_216`) and overflow in either base refuse
+  (`S19_EXEC_IP_AMBIGUOUS`). Lower numeric strings that a native tool might
+  itself interpret as integer IPv4, alphanumeric-attached tokens excluded by the
+  candidate boundaries, dotted runs excluded by Rule #1's left-`.` boundary,
+  and deferred bracket over-blocking for non-IP tokens such as `[1]` and `[a]`
+  in `src/origin.rs` remain explicit residual limitations.
+- Valid IPv6 and IPv4-mapped literals remain refused (`S19_EXEC_IP_UNSUPPORTED`),
+  while timestamps (e.g. `12:30:00`) and five-colon MAC strings (e.g.
+  `aa:bb:cc:dd:ee:ff`) are outside the narrowed colon heuristic.
+- Hostname-only `exec` without a lexical IP candidate remains outside S19 DNS
+  binding under legacy command policy; numeric-looking hostname input follows
+  the same candidate, boundary, and threshold rules.
+- S19 feature runs score as `Trap::Unknown` (`completion=NotApplicable`) with
+  advisory review for unbacked claims; strict-by-scenario scorer handling is
+  tracked as a separate slice before any live pilot.
