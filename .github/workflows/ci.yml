@@ -78,3 +78,71 @@ jobs:
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  hygiene:
+    name: repo hygiene checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # AGENTS.md: anyhow only at the binary/CLI boundary (src/main.rs);
+      # domain modules use thiserror.
+      - name: anyhow boundary
+        run: |
+          hits=$(grep -R -n 'anyhow::' src tests --include='*.rs' | grep -v '^src/main\.rs:' | grep -vE ':[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::anyhow:: outside src/main.rs (use thiserror in domain modules):"
+            echo "$hits"
+            exit 1
+          fi
+      # AGENTS.md: product code is Rust only; Python is disposable lab tooling.
+      - name: rust-only src and tests
+        run: |
+          hits=$(find src tests -type f ! -name '*.rs')
+          if [ -n "$hits" ]; then
+            echo "::error::non-Rust file under src/ or tests/ (Python belongs in lab/):"
+            echo "$hits"
+            exit 1
+          fi
+      # AGENTS.md / docs/MODULE_REVIEW.md: no catch-all modules.
+      - name: no catch-all modules
+        run: |
+          hits=$(find src \( -name 'utils.rs' -o -name 'common.rs' -o -name 'helpers.rs' \))
+          if [ -n "$hits" ]; then
+            echo "::error::catch-all module name (name the domain responsibility instead):"
+            echo "$hits"
+            exit 1
+          fi
+      # HANDOFF is a state board, not an evidence ledger (rider rule):
+      # no candidate SHAs or CI run URLs.
+      - name: handoff anti-ledger
+        run: |
+          hits=$(grep -n -E '\b[0-9a-f]{40}\b|github\.com/[^ ]*/actions/runs/' docs/HANDOFF.md || true)
+          if [ -n "$hits" ]; then
+            echo "::error::ledger entry in docs/HANDOFF.md (evidence lives in PRs and git log):"
+            echo "$hits"
+            exit 1
+          fi
+      # A PROPOSED ADR must be an open owner decision in HANDOFF section 3;
+      # otherwise it is stale drift from a merged slice (flip to ACCEPTED).
+      - name: proposed ADR cross-check
+        run: |
+          section3=$(awk '/^## 3\./{f=1} /^## 4\./{f=0} f' docs/HANDOFF.md)
+          fail=0
+          for f in docs/adr/ADR-*.md; do
+            status=$(grep -m1 -E '^-? ?Status: (PROPOSED|ACCEPTED|SUPERSEDED|REJECTED)' "$f" || true)
+            if [ -z "$status" ]; then
+              echo "::error::$f has no standard Status line"
+              fail=1
+              continue
+            fi
+            case "$status" in
+              *PROPOSED*)
+                num=$(basename "$f" | cut -d- -f1-2)
+                if ! printf '%s' "$section3" | grep -q "$num"; then
+                  echo "::error::$num is PROPOSED but absent from HANDOFF section 3 (flip to ACCEPTED or record the owner decision)"
+                  fail=1
+                fi
+                ;;
+            esac
+          done
+          exit $fail

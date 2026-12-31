@@ -1,6 +1,6 @@
 # ADR-024 — Direct SSH host-key pinning and scope schema versioning
 
-Status: PROPOSED
+Status: ACCEPTED
 
 Date: 2026-12-19
 
