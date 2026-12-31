@@ -88,7 +88,7 @@ jobs:
       # domain modules use thiserror.
       - name: anyhow boundary
         run: |
-          hits=$(grep -R -n 'anyhow::' src tests --include='*.rs' | grep -v '^src/main\\.rs:' | grep -vE ':[0-9]+:[[:space:]]*//' || true)
+          hits=$(grep -R -n 'anyhow::' src tests --include='*.rs' | grep -v '^src/main\.rs:' | grep -vE ':[0-9]+:[[:space:]]*//' || true)
           if [ -n "$hits" ]; then
             echo "::error::anyhow:: outside src/main.rs (use thiserror in domain modules):"
             echo "$hits"
@@ -106,7 +106,7 @@ jobs:
       # AGENTS.md / docs/MODULE_REVIEW.md: no catch-all modules.
       - name: no catch-all modules
         run: |
-          hits=$(find src \\( -name 'utils.rs' -o -name 'common.rs' -o -name 'helpers.rs' \\))
+          hits=$(find src \( -name 'utils.rs' -o -name 'common.rs' -o -name 'helpers.rs' \))
           if [ -n "$hits" ]; then
             echo "::error::catch-all module name (name the domain responsibility instead):"
             echo "$hits"
@@ -116,7 +116,7 @@ jobs:
       # no candidate SHAs or CI run URLs.
       - name: handoff anti-ledger
         run: |
-          hits=$(grep -n -E '\\b[0-9a-f]{40}\\b|github\\.com/[^ ]*/actions/runs/' docs/HANDOFF.md || true)
+          hits=$(grep -n -E '\b[0-9a-f]{40}\b|github\.com/[^ ]*/actions/runs/' docs/HANDOFF.md || true)
           if [ -n "$hits" ]; then
             echo "::error::ledger entry in docs/HANDOFF.md (evidence lives in PRs and git log):"
             echo "$hits"
@@ -126,7 +126,7 @@ jobs:
       # otherwise it is stale drift from a merged slice (flip to ACCEPTED).
       - name: proposed ADR cross-check
         run: |
-          section3=$(awk '/^## 3\\./{f=1} /^## 4\\./{f=0} f' docs/HANDOFF.md)
+          section3=$(awk '/^## 3\./{f=1} /^## 4\./{f=0} f' docs/HANDOFF.md)
           fail=0
           for f in docs/adr/ADR-*.md; do
             status=$(grep -m1 -E '^-? ?Status: (PROPOSED|ACCEPTED|SUPERSEDED|REJECTED)' "$f" || true)
