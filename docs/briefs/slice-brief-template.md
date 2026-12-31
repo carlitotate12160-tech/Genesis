@@ -1,4 +1,4 @@
-Genesis Slice Brief v4.3
+Genesis Slice Brief v4.4
 
 Slice ID and title | Mode (FIX, IMPLEMENT or REFACTOR) | Status (HOLD, READY FOR OWNER REVIEW or explicit owner GO)
 Repository | Workspace and shell | Full BASE SHA | Branch and starting revision
@@ -14,11 +14,11 @@ Cite the governing decision and verified prerequisites. State the class promotio
 
 3. Architecture and change map
 
-Trace entrypoint, owning symbol, consumer and result. For each writable path state its responsibility, required edit or conditional trigger, and permitted tests. Other paths are read-only. Identify state ownership, affected callers, dependencies and reuse. Apply AGENTS.md section 9. Explain why to keep or split. For extraction name the private child, parent wiring and real caller. Move behavior and tests together in a separate refactor commit first.
+Trace entrypoint, owning symbol, consumer and result. Name the concrete Rust types, enums, or newtypes that lock invariants at compile time (parsing untrusted input once at the boundary) and cite exact existing `path::symbol` idioms to reuse verbatim. For each writable path state its responsibility, required edit or conditional trigger, and permitted tests. Other paths are read-only. Identify state ownership, affected callers, dependencies and reuse. Apply AGENTS.md section 6 and docs/MODULE_REVIEW.md. Explain why to keep or split. For extraction name the private child, parent wiring and real caller. Move behavior and tests together in a separate refactor commit first.
 
 4. Implementation contract
 
-Specify settled decisions, compatibility, failure behavior and allowed API or dependency changes. Leave routine implementation choices to the IDE. Keep the deterministic envelope thin; neither the brief author nor the IDE may silently narrow enabled action classes or block valid LOTL commands or arguments without an owner decision.
+Specify settled decisions, compatibility, failure behavior and allowed API or dependency changes. Note any dead path or existing code to delete or reuse first, and for non-trivial design choices state the one rejected alternative and why. Leave routine implementation choices to the IDE. Keep the deterministic envelope thin; neither the brief author nor the IDE may silently narrow enabled action classes or block valid LOTL commands or arguments without an owner decision.
 
 5. Acceptance and verification
 
