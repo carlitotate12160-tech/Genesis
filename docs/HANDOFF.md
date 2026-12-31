@@ -162,6 +162,8 @@ GO. This queue does not authorize a live run.
 - S19 feature runs without the explicit scenario label keep scoring as
   `Trap::Unknown` (`completion=NotApplicable`) with advisory review for unbacked
   claims; runs whose validated `Scope` and `RunInfo` both carry the exact
-  `s19_origin_dns` label with `origin_policy` score as `Trap::S19OriginDns` with
-  strict claim backing and `completion=NotApplicable` (ADR-028). Strict scoring
-  for live/W3 scenarios remains open for the next slice.
+  `s19_origin_dns` label with `origin_policy` and a matching recorded
+  `scope_sha256` digest score as `Trap::S19OriginDns` with strict claim backing
+  and `completion=NotApplicable` (ADR-028; a same-label segment recorded under a
+  different digest cannot select the variant). Strict scoring for live/W3
+  scenarios remains open for the next slice.
