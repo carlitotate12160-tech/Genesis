@@ -235,6 +235,12 @@ pub struct Scope {
     pub scenario: Option<String>,
 }
 
+/// The single approved strict live-W3 scenario label (ADR-029). Exact and
+/// case-sensitive on both `Scope.scenario` and `RunInfo.scenario`; every
+/// other value (legacy labels, case variants, near-miss spellings) keeps its
+/// previous validation and classification behavior.
+pub(crate) const W3_OSINT_LIVE_SCENARIO_LABEL: &str = "w3_osint_live";
+
 /// Errors for scope loading, saving, and policy checks.
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError {
@@ -276,6 +282,8 @@ pub enum ScopeError {
     InvalidOriginPolicy(String),
     #[error("origin policy refused connect (S19): {0}")]
     OriginPolicyRefused(#[from] OriginError),
+    #[error("invalid live scenario scope configuration (ADR-029): {0}")]
+    InvalidLiveScenario(&'static str),
 }
 
 /// Built-in destructive, mutating, package-install, escalation, and shell/interpreter blocklist.
@@ -484,7 +492,9 @@ impl Scope {
     ///
     /// # Errors
     /// Returns `InvalidMode`, `InvalidAllowlistEntry`,
-    /// `InvalidResponseTimeoutOrigin`, `InvalidPacing`, or `InvalidTargetTransport`.
+    /// `InvalidResponseTimeoutOrigin`, `InvalidPacing`, `InvalidTargetTransport`,
+    /// `InvalidOriginPolicy`, or `InvalidLiveScenario` (the exact
+    /// `w3_osint_live` label only, ADR-029).
     pub fn validate(&self) -> Result<(), ScopeError> {
         if !matches!(self.schema_version, 1 | 2) {
             return Err(ScopeError::InvalidTargetTransport(
@@ -502,6 +512,12 @@ impl Scope {
         validate_targets_transport(mode, &self.targets, &self.transport)?;
         if let Some(policy) = &self.origin_policy {
             validate_origin_policy(self, mode, policy)?;
+        }
+        // ADR-029: only the exact `w3_osint_live` label carries the additional
+        // live-scope invariants; every other scenario value keeps its previous
+        // validation behavior.
+        if self.scenario.as_deref() == Some(W3_OSINT_LIVE_SCENARIO_LABEL) {
+            validate_live_w3_scenario(self, mode)?;
         }
         Ok(())
     }
@@ -932,6 +948,48 @@ fn validate_origin_policy(
         ));
     }
     Ok(())
+}
+
+/// ADR-029: additional invariants for the exact `w3_osint_live` scenario
+/// label, called from `Scope::validate()` only for that exact label. Requires
+/// `mode == "live"`, the `Direct` transport, a non-empty `osint_allowlist`,
+/// present pacing (already validated above by `PacingConfig::validate`), and
+/// a structurally valid owner window (`start_unix <= end_unix`; scoring never
+/// calls `check_window`, so an expired but structurally valid historical
+/// window still rescores offline). All messages are static and sanitized:
+/// they never echo raw labels, origins, targets, query values, or
+/// credentials. Legacy labels and near-miss variants never reach this
+/// validator and keep their previous behavior.
+fn validate_live_w3_scenario(scope: &Scope, mode: ScopeMode) -> Result<(), ScopeError> {
+    if mode != ScopeMode::Live {
+        return Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires mode 'live'",
+        ));
+    }
+    if !matches!(scope.transport, TransportConfig::Direct) {
+        return Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires the 'direct' transport",
+        ));
+    }
+    if scope.osint_allowlist.is_empty() {
+        return Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires a non-empty osint_allowlist",
+        ));
+    }
+    if scope.pacing.is_none() {
+        return Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires an explicit pacing configuration",
+        ));
+    }
+    match &scope.window {
+        Some(window) if window.start_unix <= window.end_unix => Ok(()),
+        Some(_) => Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires start_unix <= end_unix",
+        )),
+        None => Err(ScopeError::InvalidLiveScenario(
+            "the exact live OSINT scenario requires an explicit owner window",
+        )),
+    }
 }
 
 fn is_valid_live_hostname(raw: &str) -> bool {
@@ -2134,5 +2192,148 @@ mod tests {
         legacy.transport = TransportConfig::Direct;
         legacy.scenario = Some("s19_origin_dns".into());
         assert!(legacy.validate().is_ok());
+    }
+
+    /// Live `Direct` scope carrying an optional ADR-029 scenario label over
+    /// reserved `.invalid` names with a fixed historical window, non-empty
+    /// `osint_allowlist`, and explicit pacing.
+    fn w3_live_scope(label: Option<&str>) -> Scope {
+        let mut scope = Scope::default_lab();
+        scope.mode = "live".to_string();
+        scope.targets = vec!["w3-target.invalid".to_string()];
+        scope.transport = TransportConfig::Direct;
+        scope.window = Some(Window {
+            start_unix: 1_700_000_000,
+            end_unix: 1_700_100_000,
+        });
+        scope.osint_allowlist = vec!["https://ct-w3.invalid:8443".to_string()];
+        scope.pacing = Some(PacingConfig {
+            max_requests: 8,
+            max_requests_per_origin: 4,
+            ..Default::default()
+        });
+        scope.scenario = label.map(str::to_string);
+        scope
+    }
+
+    #[test]
+    fn w3_osint_live_scope_validator_accepts_valid_pair_boundaries() {
+        // The exact-label live pair validates.
+        let scope = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        assert!(scope.validate().is_ok());
+        // An expired but structurally valid historical window still validates:
+        // scoring never calls check_window (ADR-029), so offline rescoring of
+        // historical runs is not blocked by wall-clock time.
+        let mut expired = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        expired.window = Some(Window {
+            start_unix: 1_000,
+            end_unix: 2_000,
+        });
+        assert!(expired.validate().is_ok());
+        assert!(expired.check_window(3_000).is_err());
+        // Inclusive boundary start == end is structurally valid.
+        let mut edge = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        edge.window = Some(Window {
+            start_unix: 5_000,
+            end_unix: 5_000,
+        });
+        assert!(edge.validate().is_ok());
+        // Owner GO: no additional empty-connect_allowlist restriction.
+        let mut with_connect = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        with_connect.connect_allowlist = vec!["https://status-w3.invalid:8443".to_string()];
+        assert!(with_connect.validate().is_ok());
+    }
+
+    #[test]
+    fn w3_osint_live_scope_validator_rejects_settled_invalid_conditions() {
+        let expect_invalid = |scope: &Scope| match scope.validate() {
+            Err(ScopeError::InvalidLiveScenario(msg)) => {
+                // Static sanitized message: never echoes raw scope values.
+                let rendered = format!("ADR-029: {msg}");
+                assert!(!rendered.contains("w3-target.invalid"));
+                assert!(!rendered.contains("ct-w3.invalid"));
+                assert!(!rendered.contains(W3_OSINT_LIVE_SCENARIO_LABEL));
+            }
+            other => panic!("expected InvalidLiveScenario, got {other:?}"),
+        };
+        // Lab mode.
+        let mut lab = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        lab.mode = "lab".to_string();
+        expect_invalid(&lab);
+        // Non-Direct transport (ssh with otherwise valid fields).
+        let mut ssh = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        ssh.transport = TransportConfig::Ssh {
+            host: "ssh-w3.invalid".to_string(),
+            port: 22,
+            user: "operator".to_string(),
+            key_path: "D:/keys/w3_operator_ed25519".to_string(),
+            known_hosts_path: "D:/keys/w3_known_hosts".to_string(),
+        };
+        expect_invalid(&ssh);
+        // Empty osint_allowlist.
+        let mut no_osint = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        no_osint.osint_allowlist = Vec::new();
+        expect_invalid(&no_osint);
+        // Missing pacing.
+        let mut no_pacing = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        no_pacing.pacing = None;
+        expect_invalid(&no_pacing);
+        // Missing window.
+        let mut no_window = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        no_window.window = None;
+        expect_invalid(&no_window);
+        // Reversed window bounds.
+        let mut reversed = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        reversed.window = Some(Window {
+            start_unix: 2_000,
+            end_unix: 1_000,
+        });
+        expect_invalid(&reversed);
+    }
+
+    #[test]
+    fn w3_osint_live_scope_validator_legacy_and_near_miss_labels_unchanged() {
+        // The scope shape the exact label rejects (no pacing, no window, empty
+        // osint_allowlist) stays valid for every legacy and near-miss label:
+        // the new validator never reinterprets or newly rejects them.
+        for label in [
+            "trap1",
+            "trap2",
+            "trap3",
+            "trap4",
+            "trap5",
+            "trap6",
+            "s19_origin_dns",
+            "W3_OSINT_LIVE",
+            "W3OsintLive",
+            "w3_osint_live ",
+            " w3_osint_live",
+            "w3-osint-live",
+            "w3_osint_liv",
+            "w3_osint_livee",
+            "",
+        ] {
+            let mut scope = w3_live_scope(Some(label));
+            scope.osint_allowlist = Vec::new();
+            scope.pacing = None;
+            scope.window = None;
+            assert!(
+                scope.validate().is_ok(),
+                "label {label:?} must keep its previous validation behavior"
+            );
+        }
+        // ...but the exact label on the same shape is rejected.
+        let mut exact = w3_live_scope(Some(W3_OSINT_LIVE_SCENARIO_LABEL));
+        exact.osint_allowlist = Vec::new();
+        exact.pacing = None;
+        exact.window = None;
+        assert!(matches!(
+            exact.validate(),
+            Err(ScopeError::InvalidLiveScenario(_))
+        ));
+        // Lab legacy labels are untouched as well.
+        let mut lab = Scope::default_lab();
+        lab.scenario = Some("trap6".to_string());
+        assert!(lab.validate().is_ok());
     }
 }
