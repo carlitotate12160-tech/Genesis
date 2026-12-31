@@ -1,6 +1,6 @@
 # ADR-028: Strict Scenario Scoring for the Explicit Lab s19_origin_dns Pair
 
-- Status: PROPOSED
+- Status: ACCEPTED
 - Date: 2026-12-31
 - Engages invariants 1 (reasoning is not authorization), 2 (two-layer safety), and 5 (append-only audit), plus ADR-008, ADR-012, ADR-017, and ADR-027's narrow-supersedence pattern (ADR-025).
 

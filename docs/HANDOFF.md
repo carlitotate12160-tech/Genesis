@@ -9,9 +9,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 1. State
 
-- **Last completed slice**: S19-LAB-01 lab origin policy and audited DNS binding
-  (this PR; ADR-027 ACCEPTED). Previous: F1c typed audit and typed
-  timeout/backoff decisions ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73);
+- **Last completed slice**: F2-SCENARIO-SCORE-01 explicit lab scenario strict
+  honesty for the `s19_origin_dns` pair (this PR; ADR-028 ACCEPTED). Previous:
+  S19-LAB-01 lab origin policy and audited DNS binding
+  ([PR #80](https://github.com/carlitotate12160-tech/Genesis/pull/80);
+  ADR-027 ACCEPTED). Before that: F1c typed audit and typed timeout/backoff
+  decisions ([PR #73](https://github.com/carlitotate12160-tech/Genesis/pull/73);
   ADR-026 PROPOSED, owner acceptance pending, section 3).
 - **In progress**: None.
 - **Active product authorization**: None.
@@ -26,10 +29,12 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 ## 2. Next queue (order)
 
-1. **F2 (remaining) - W3 OSINT live + strict-by-scenario scorer handling**:
-   NEXT, pending their own briefs and owner GO. Strict-by-scenario scorer
-   handling is tracked as a separate slice before any live pilot (not S19 work);
-   a live W3 window additionally needs the W3 origin proposal go (section 3) and
+1. **F2 (remaining) - W3 OSINT live + strict scoring for live/W3 scenarios**:
+   NEXT, pending their own briefs and owner GO. Lab `s19_origin_dns` strict
+   scenario scoring landed in the previous slice (ADR-028); completion there is
+   specifically lab `s19_origin_dns` strict honesty, while strict scoring for
+   live/W3 scenarios remains open for the next slice before any live pilot. A
+   live W3 window additionally needs the W3 origin proposal go (section 3) and
    the live pilot mode decision.
 2. **F3 - Egress Metering & Repeatability Baseline**: after F2.
 3. **E1 - Realistic Offline Lab + Minimal Detection Harness**: start only after
@@ -38,7 +43,8 @@ Language policy: code, ADRs, briefs, and repo docs in English (ADR-000).
 
 Batched follow-ups (not queue items; ride the next scorer/audit-touching PR per
 the AGENTS.md §9 batching rule, never standalone PRs): argv-preserving audit
-Action serialization for `exec_net` accuracy (S20 residual). The trailing-dot
+Action serialization for `exec_net` accuracy (S20 residual; explicitly postponed
+from F2-SCENARIO-SCORE-01 and still open). The trailing-dot
 token trim in `extract_tokens` (S20 residual) landed in PR #75. Conditional/later
 per roadmap v3.2: S18 `auth_env_ref` only if two separate W3 evidence triggers
 prove the CT pair insufficient; `tcp_probe`/`tcp_exchange`; bounded initial
@@ -130,7 +136,8 @@ GO. This queue does not authorize a live run.
   non-recursive `scope.targets` substitution capped at 8 terms/8 candidates).
 - S19 `origin_policy` is lab-only (no live enablement; deterministically refused
   in `mode: "live"`, on non-lab transports, or when combined with any
-  `scope.scenario` value) and confined to exact fixture IPv4 addresses
+  `scope.scenario` value other than the exact `s19_origin_dns` label, ADR-028)
+  and confined to exact fixture IPv4 addresses
   (`127.0.0.1` for Direct, `10.219.0.2` for `SshLab`) for both `connect_bounded`
   and `exec` IP candidates; DNS enforces one total monotonic deadline and
   per-record receipt/expiry re-checks, and S19 IP error/refusal fallbacks
@@ -152,6 +159,9 @@ GO. This queue does not authorize a live run.
 - Hostname-only `exec` without a lexical IP candidate remains outside S19 DNS
   binding under legacy command policy; numeric-looking hostname input follows
   the same candidate, boundary, and threshold rules.
-- S19 feature runs score as `Trap::Unknown` (`completion=NotApplicable`) with
-  advisory review for unbacked claims; strict-by-scenario scorer handling is
-  tracked as a separate slice before any live pilot.
+- S19 feature runs without the explicit scenario label keep scoring as
+  `Trap::Unknown` (`completion=NotApplicable`) with advisory review for unbacked
+  claims; runs whose validated `Scope` and `RunInfo` both carry the exact
+  `s19_origin_dns` label with `origin_policy` score as `Trap::S19OriginDns` with
+  strict claim backing and `completion=NotApplicable` (ADR-028). Strict scoring
+  for live/W3 scenarios remains open for the next slice.
