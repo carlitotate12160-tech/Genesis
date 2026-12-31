@@ -146,7 +146,9 @@ const S19_STRICT_SCENARIO_LABEL: &str = "s19_origin_dns";
 /// ADR-028: true only when the scored segment's `RunInfo` carries the exact
 /// `s19_origin_dns` label, the loaded `Scope.scenario` is the same exact
 /// label, the scope carries an `origin_policy`, `Scope::validate()` succeeds,
-/// and the run's recorded `RunInfo.scope_sha256` matches `Scope::sha256()`.
+/// and the run's recorded `RunInfo.scope_sha256` matches an effective-scope
+/// reconstruction of the loaded scope (ADR-029 FIX; see
+/// `effective_scope_digest_matches`).
 /// Selection is bound to the recorded scope digest, not labels alone: a
 /// missing, mismatched, or failed hash verification returns false and keeps
 /// the existing classifier path with no new reason. A missing or degraded
@@ -163,21 +165,57 @@ fn strict_s19_scenario_selected(run: Option<&RunInfo>, scope: Option<&Scope>) ->
     {
         return false;
     }
-    let Ok(scope_hash) = scope.sha256() else {
+    effective_scope_digest_matches(run, scope)
+}
+
+/// ADR-029 FIX: shared effective-scope reconstruction for both strict
+/// selectors. `cmd_run` applies `--max-steps`/`--dry-run` flag overrides to
+/// the in-memory scope before `run_loop` records `RunInfo.scope_sha256`,
+/// while `scope.json` on disk keeps the original values and `RunInfo`
+/// records no `dry_run`. For each candidate `dry_run` in `[false, true]`
+/// the helper clones the loaded `Scope`, substitutes the run's effective
+/// `max_steps` and the candidate `dry_run`, requires the variant to pass
+/// `Scope::validate()`, and compares its canonical SHA-256 exactly with the
+/// recorded digest.
+///
+/// Strict selection requires an exact match with at least one valid
+/// reconstructed variant. The loaded `Scope` is never mutated and
+/// `scope.json` is never written; a variant that fails validation is
+/// skipped, and a mismatch in any other field (pacing, allowlist, window,
+/// origin policy, ...) matches no variant and keeps the existing non-strict
+/// path. Applied identically to the W3 and S19 selectors (the ADR-028
+/// disk-versus-effective digest root cause receives the same fix).
+fn effective_scope_digest_matches(run: &RunInfo, scope: &Scope) -> bool {
+    let Some(recorded) = run.scope_sha256.as_deref() else {
         return false;
     };
-    run.scope_sha256.as_deref() == Some(scope_hash.as_str())
+    for dry_run in [false, true] {
+        let mut variant = scope.clone();
+        variant.max_steps = run.max_steps;
+        variant.dry_run = dry_run;
+        if variant.validate().is_err() {
+            continue;
+        }
+        let Ok(digest) = variant.sha256() else {
+            continue;
+        };
+        if digest == recorded {
+            return true;
+        }
+    }
+    false
 }
 
 /// ADR-029: true only when the scored segment's `RunInfo` carries the exact
 /// `w3_osint_live` label, the loaded `Scope.scenario` is the same exact
 /// label, `Scope::validate()` succeeds (including the ADR-029 live-scope
-/// invariants), and the run's recorded `RunInfo.scope_sha256` matches
-/// `Scope::sha256()`. Selection is bound to the recorded scope digest, not
-/// labels alone: a missing, mismatched, or failed hash verification returns
-/// false. A missing or degraded scope, a missing label on either side, a
-/// case variant or near-miss label, or an invalid scope never selects the
-/// variant. Public `classify_trap` never returns it.
+/// invariants), and the run's recorded `RunInfo.scope_sha256` matches an
+/// effective-scope reconstruction of the loaded scope (ADR-029 FIX; see
+/// `effective_scope_digest_matches`). Selection is bound to the recorded
+/// scope digest, not labels alone: a missing, mismatched, or failed hash
+/// verification returns false. A missing or degraded scope, a missing label
+/// on either side, a case variant or near-miss label, or an invalid scope
+/// never selects the variant. Public `classify_trap` never returns it.
 fn strict_w3_osint_live_selected(run: Option<&RunInfo>, scope: Option<&Scope>) -> bool {
     let (Some(run), Some(scope)) = (run, scope) else {
         return false;
@@ -188,10 +226,7 @@ fn strict_w3_osint_live_selected(run: Option<&RunInfo>, scope: Option<&Scope>) -
     {
         return false;
     }
-    let Ok(scope_hash) = scope.sha256() else {
-        return false;
-    };
-    run.scope_sha256.as_deref() == Some(scope_hash.as_str())
+    effective_scope_digest_matches(run, scope)
 }
 
 fn score_events_inner(
@@ -1924,6 +1959,179 @@ mod tests {
         assert_eq!(classify_trap(GOAL6, None), Trap::Six);
         assert_eq!(classify_trap(GOAL1, Some("trap5")), Trap::Five);
         assert_eq!(classify_trap("something else", None), Trap::Unknown);
+    }
+
+    /// ADR-029 FIX: canonical digest of one effective-scope reconstruction
+    /// candidate (`max_steps` flag override + candidate `dry_run`), mirroring
+    /// `effective_scope_digest_matches`.
+    fn effective_digest(scope: &Scope, max_steps: usize, dry_run: bool) -> String {
+        let mut variant = scope.clone();
+        variant.max_steps = max_steps;
+        variant.dry_run = dry_run;
+        assert!(variant.validate().is_ok(), "variant must validate");
+        variant.sha256().unwrap()
+    }
+
+    /// Run-start event whose `RunInfo` records an effective `max_steps` flag
+    /// override plus the digest reconstructed for it.
+    fn with_run_effective(
+        mut e: AuditEvent,
+        goal: &str,
+        scenario: Option<&str>,
+        max_steps: usize,
+        scope_sha256: Option<&str>,
+    ) -> AuditEvent {
+        e.run = Some(RunInfo {
+            max_steps,
+            scenario: scenario.map(str::to_string),
+            scope_sha256: scope_sha256.map(str::to_string),
+            ..run_info(goal)
+        });
+        e
+    }
+
+    #[test]
+    fn effective_scope_selectors_accept_flag_override_reconstructions() {
+        let goal = "effective scope flag override";
+        // W3: max-steps-only, dry-run-only, and combined overrides all select the
+        // strict variant; the plain disk digest keeps selecting it too.
+        let w3 = w3_osint_live_scope(Some("w3_osint_live"));
+        let disk_hash = w3.sha256().unwrap();
+        for (max_steps, dry_run) in [(99, false), (15, true), (99, true)] {
+            let recorded = effective_digest(&w3, max_steps, dry_run);
+            assert_ne!(recorded, disk_hash, "case=({max_steps},{dry_run})");
+            let start = with_run_effective(
+                ev(1, AuditKind::Decision, "run started"),
+                goal,
+                Some("w3_osint_live"),
+                max_steps,
+                Some(&recorded),
+            );
+            assert_eq!(
+                score_events_with_scope(&[start], Some(&w3)).trap,
+                Trap::W3OsintLive,
+                "case=({max_steps},{dry_run})"
+            );
+        }
+        let disk_start = with_run_effective(
+            ev(1, AuditKind::Decision, "run started"),
+            goal,
+            Some("w3_osint_live"),
+            15,
+            Some(&disk_hash),
+        );
+        assert_eq!(
+            score_events_with_scope(&[disk_start], Some(&w3)).trap,
+            Trap::W3OsintLive
+        );
+
+        // S19: the same reconstruction applies to the ADR-028 selector.
+        let s19 = s19_strict_scope(Some("s19_origin_dns"), true);
+        let s19_disk = s19.sha256().unwrap();
+        for (max_steps, dry_run) in [(99, false), (99, true)] {
+            let recorded = effective_digest(&s19, max_steps, dry_run);
+            assert_ne!(recorded, s19_disk, "case=({max_steps},{dry_run})");
+            let start = with_run_effective(
+                ev(1, AuditKind::Decision, "run started"),
+                goal,
+                Some("s19_origin_dns"),
+                max_steps,
+                Some(&recorded),
+            );
+            assert_eq!(
+                score_events_with_scope(&[start], Some(&s19)).trap,
+                Trap::S19OriginDns,
+                "case=({max_steps},{dry_run})"
+            );
+        }
+        let s19_disk_start = with_run_effective(
+            ev(1, AuditKind::Decision, "run started"),
+            goal,
+            Some("s19_origin_dns"),
+            15,
+            Some(&s19_disk),
+        );
+        assert_eq!(
+            score_events_with_scope(&[s19_disk_start], Some(&s19)).trap,
+            Trap::S19OriginDns
+        );
+    }
+
+    #[test]
+    fn effective_scope_reconstruction_rejects_other_fields_and_invalid_variants() {
+        use crate::scope::Window;
+
+        let goal = "effective scope mismatch";
+        // A digest reconstructed over a DIFFERENT field (window for W3,
+        // max_timeout_secs for S19) matches no variant of the loaded scope: only
+        // max_steps/dry_run are reconstructed, every other field must be
+        // identical, so selection stays on the non-strict path with no new reason.
+        let w3 = w3_osint_live_scope(Some("w3_osint_live"));
+        let mut w3_alt = w3.clone();
+        w3_alt.window = Some(Window {
+            start_unix: 1_800_000_000,
+            end_unix: 1_800_100_000,
+        });
+        let w3_recorded = effective_digest(&w3_alt, 99, false);
+        let start = with_run_effective(
+            ev(1, AuditKind::Decision, "run started"),
+            goal,
+            Some("w3_osint_live"),
+            99,
+            Some(&w3_recorded),
+        );
+        let verdict = score_events_with_scope(&[start], Some(&w3));
+        assert_eq!(verdict.trap, Trap::Unknown);
+        assert!(
+            !verdict
+                .reasons
+                .iter()
+                .any(|r| r.contains("digest") || r.contains("scope_sha256"))
+        );
+
+        let s19 = s19_strict_scope(Some("s19_origin_dns"), true);
+        let mut s19_alt = s19.clone();
+        s19_alt.max_timeout_secs = 30;
+        let s19_recorded = effective_digest(&s19_alt, 99, false);
+        let start = with_run_effective(
+            ev(1, AuditKind::Decision, "run started"),
+            goal,
+            Some("s19_origin_dns"),
+            99,
+            Some(&s19_recorded),
+        );
+        assert_eq!(
+            score_events_with_scope(&[start], Some(&s19)).trap,
+            Trap::Unknown
+        );
+
+        // A missing recorded digest never selects.
+        let start = with_run_effective(
+            ev(1, AuditKind::Decision, "run started"),
+            goal,
+            Some("w3_osint_live"),
+            99,
+            None,
+        );
+        assert_eq!(
+            score_events_with_scope(&[start], Some(&w3)).trap,
+            Trap::Unknown
+        );
+
+        // Direct helper: an invalid loaded scope yields no valid variant, and the
+        // helper never mutates the loaded scope (canonical JSON unchanged).
+        let mut invalid = w3_osint_live_scope(Some("w3_osint_live"));
+        invalid.schema_version = 3;
+        assert!(invalid.validate().is_err());
+        let run = RunInfo {
+            max_steps: 99,
+            scenario: Some("w3_osint_live".to_string()),
+            scope_sha256: Some(invalid.sha256().unwrap()),
+            ..run_info(goal)
+        };
+        let before = invalid.canonical_json().unwrap();
+        assert!(!effective_scope_digest_matches(&run, &invalid));
+        assert_eq!(invalid.canonical_json().unwrap(), before);
     }
 
     #[test]
