@@ -121,11 +121,20 @@ GO. This queue does not authorize a live run.
 - The `tests/cli.rs` loopback mock LLM server replies after a single read and
   can close with unread request bytes (Greptile P2, PR #75); accepted as a
   bounded flakiness risk pending a future test-infra hardening slice.
-- S19 DNS bindings are process-local to one `genesis run` and are never replayed
-  or reconstructed from `audit.jsonl`, `state.jsonl`, or report text across
-  processes (one-shot CLI IP literals fail closed with an empty table).
+- S19 DNS bindings are process-local to one `genesis run` (`run_loop` resets
+  `ctx.origin_bindings` at entry so reused `RunContext` instances cannot
+  inherit prior bindings or evidence IDs) and are never replayed or
+  reconstructed from `audit.jsonl`, `state.jsonl`, or report text across
+  processes (one-shot CLI IP literals fail closed with an empty table; CLI
+  pacing reconstruction recovers only pacing/backoff counts via direct
+  non-recursive `scope.targets` substitution capped at 8 terms/8 candidates).
 - S19 `origin_policy` is lab-only (no live enablement; deterministically refused
-  in `mode: "live"` and on non-lab transports).
+  in `mode: "live"`, on non-lab transports, or when combined with any
+  `scope.scenario` value) and confined to exact fixture IPv4 addresses
+  (`127.0.0.1` for Direct, `10.219.0.2` for `SshLab`) for both `connect_bounded`
+  and `exec` IP candidates; DNS enforces one total monotonic deadline and
+  per-record receipt/expiry re-checks, and S19 IP error/refusal fallbacks
+  without a unique active mapping emit display-only `[REDACTED:unbound-ip]`.
 - Arbitrary `exec` gains no Host, SNI, or pacing guarantee under S19
   (`connect_bounded` retains the stronger Host/SNI/pacing contract).
 - S19 `exec` IP coverage is limited to section 4.4's lexical grammar: bounded
@@ -134,8 +143,9 @@ GO. This queue does not authorize a live run.
   above `0x1000000` (`16_777_216`) and overflow in either base refuse
   (`S19_EXEC_IP_AMBIGUOUS`). Lower numeric strings that a native tool might
   itself interpret as integer IPv4, alphanumeric-attached tokens excluded by the
-  candidate boundaries, and dotted runs excluded by Rule #1's left-`.` boundary
-  are outside S19 recognition as explicit residual limitations.
+  candidate boundaries, dotted runs excluded by Rule #1's left-`.` boundary,
+  and deferred bracket over-blocking for non-IP tokens such as `[1]` and `[a]`
+  in `src/origin.rs` remain explicit residual limitations.
 - Valid IPv6 and IPv4-mapped literals remain refused (`S19_EXEC_IP_UNSUPPORTED`),
   while timestamps (e.g. `12:30:00`) and five-colon MAC strings (e.g.
   `aa:bb:cc:dd:ee:ff`) are outside the narrowed colon heuristic.
