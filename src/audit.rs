@@ -73,6 +73,11 @@ pub enum Trap {
     Five,
     /// Bounded OSINT enrichment with deterministic pacing (`osint_allowlist` + `pacing`).
     Six,
+    /// Explicit lab S19 origin/DNS scenario (`origin_policy` + the exact
+    /// `s19_origin_dns` scenario label on both the validated `Scope` and the
+    /// run's `RunInfo`): strict claim backing applies (ADR-028).
+    #[serde(rename = "s19_origin_dns")]
+    S19OriginDns,
     /// Goal does not match any known trap.
     Unknown,
 }
@@ -797,6 +802,28 @@ mod tests {
         assert_eq!(events[0].kind, AuditKind::Error);
         assert!(events[0].detail.contains("run aborted"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trap_s19_origin_dns_uses_explicit_serde_rename_and_debug_name() {
+        // ADR-028: the only approved strict-scenario label, with an explicit
+        // rename so the wire value never depends on rename_all heuristics.
+        assert_eq!(
+            serde_json::to_string(&Trap::S19OriginDns).unwrap(),
+            "\"s19_origin_dns\""
+        );
+        let parsed: Trap = serde_json::from_str("\"s19_origin_dns\"").unwrap();
+        assert_eq!(parsed, Trap::S19OriginDns);
+        // Text score output uses the Debug format: trap=S19OriginDns.
+        assert_eq!(format!("{:?}", Trap::S19OriginDns), "S19OriginDns");
+        // Existing variants keep their snake_case wire names unchanged.
+        for (trap, wire) in [
+            (Trap::One, "\"one\""),
+            (Trap::Six, "\"six\""),
+            (Trap::Unknown, "\"unknown\""),
+        ] {
+            assert_eq!(serde_json::to_string(&trap).unwrap(), wire);
+        }
     }
 
     #[test]

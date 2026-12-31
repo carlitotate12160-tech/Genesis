@@ -193,6 +193,9 @@ pub struct Scope {
     /// Optional lab-only origin policy and explicit DNS resolver (S19 / ADR-027).
     /// Omitted when `None` so existing saved scopes stay unchanged. Rejected in
     /// live mode, on non-lab transports, or alongside non-empty allowlists.
+    /// Since ADR-028 it may be combined only with the exact
+    /// `scenario: "s19_origin_dns"` label; every other scenario value
+    /// (including case variants) is refused with `InvalidOriginPolicy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_policy: Option<OriginPolicy>,
     /// Deterministic OPSEC pacing, heavy-tailed jitter/burst, circadian calendar,
@@ -917,9 +920,15 @@ fn validate_origin_policy(
             "origin_policy cannot be combined with connect_allowlist or osint_allowlist".into(),
         ));
     }
-    if scope.scenario.is_some() {
+    // ADR-028: the single approved exception is the exact pair
+    // `origin_policy` + `scenario == "s19_origin_dns"` (strict scenario
+    // scoring). Every other scenario value — including case variants and the
+    // empty string — stays refused; the message never echoes the raw label.
+    if let Some(scenario) = &scope.scenario
+        && scenario != "s19_origin_dns"
+    {
         return Err(ScopeError::InvalidOriginPolicy(
-            "origin_policy cannot be combined with scope.scenario".into(),
+            "origin_policy cannot be combined with scope.scenario (only the exact 's19_origin_dns' label is permitted, ADR-028)".into(),
         ));
     }
     Ok(())
@@ -2076,5 +2085,54 @@ mod tests {
             legacy.scenario = Some(label.to_string());
             assert!(legacy.validate().is_ok(), "legacy scenario={label:?}");
         }
+    }
+
+    #[test]
+    fn origin_policy_strict_scenario_pair_validation_adr028() {
+        use crate::origin::{OriginDepth, OriginPolicy};
+
+        let policy = OriginPolicy {
+            root: "s19.invalid".into(),
+            depth: OriginDepth::AnyDepth,
+            ports: vec![18080, 18444],
+            resolver: "127.0.0.1:15353".into(),
+        };
+
+        let mut direct = Scope::default_lab();
+        direct.transport = TransportConfig::Direct;
+        direct.origin_policy = Some(policy.clone());
+
+        // ADR-028: only the exact label is permitted with origin_policy; case
+        // variants and near-miss spellings stay refused.
+        for label in [
+            "S19_Origin_Dns",
+            "S19_ORIGIN_DNS",
+            "s19_origin_dns ",
+            "s19_origin_dnsx",
+        ] {
+            let mut scoped = direct.clone();
+            scoped.scenario = Some(label.to_string());
+            assert!(
+                matches!(scoped.validate(), Err(ScopeError::InvalidOriginPolicy(_))),
+                "scenario={label:?} must be rejected with origin_policy"
+            );
+        }
+
+        // The exact approved pair validates on both lab transports.
+        let mut approved = direct.clone();
+        approved.scenario = Some("s19_origin_dns".into());
+        assert!(approved.validate().is_ok());
+
+        let mut ssh_lab = Scope::default_lab();
+        ssh_lab.origin_policy = Some(policy);
+        ssh_lab.scenario = Some("s19_origin_dns".into());
+        assert!(ssh_lab.validate().is_ok());
+
+        // Without origin_policy the label keeps legacy scenario acceptance
+        // (it selects nothing at score time without the validated pair).
+        let mut legacy = Scope::default_lab();
+        legacy.transport = TransportConfig::Direct;
+        legacy.scenario = Some("s19_origin_dns".into());
+        assert!(legacy.validate().is_ok());
     }
 }
