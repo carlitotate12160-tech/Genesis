@@ -1,4 +1,4 @@
-Genesis Slice Brief v4.2
+Genesis Slice Brief v4.3
 
 Slice ID and title | Mode (FIX, IMPLEMENT or REFACTOR) | Status (HOLD, READY FOR OWNER REVIEW or explicit owner GO)
 Repository | Workspace and shell | Full BASE SHA | Branch and starting revision
@@ -18,15 +18,16 @@ Trace entrypoint, owning symbol, consumer and result. For each writable path sta
 
 4. Implementation contract
 
-Specify settled decisions, compatibility, failure behavior and allowed API or dependency changes. Leave routine implementation choices to the IDE.
+Specify settled decisions, compatibility, failure behavior and allowed API or dependency changes. Leave routine implementation choices to the IDE. Keep the deterministic envelope thin; neither the brief author nor the IDE may silently narrow enabled action classes or block valid LOTL commands or arguments without an owner decision.
 
 5. Acceptance and verification
 
-Give the fixture, entrypoint, expected outcome and relevant failure case. Distinguish existing from proposed tests. Prove the fix, new behavior or refactor equivalence as applicable. Verify production reachability beyond unit tests. For docs or CI validate the actual consumer.
+Give the fixture, entrypoint, expected outcome and relevant failure case, ordering positive capability proof before negative controls. Distinguish existing from proposed tests. Prove the fix, new behavior or refactor equivalence as applicable. Verify production reachability beyond unit tests. For docs or CI validate the actual consumer.
 
 Add only the blocks this slice needs:
 
 - Realness control: the case where fabricated narration or a copied fixture answer passes a weak check, and where the executor artifact check must fail it.
+- LOTL / usability regression: valid LOTL commands and ordinary arguments that must remain usable without false refusal, when the slice adds or changes a gate or parser.
 - Client proof: artifact, byte length, timestamp and time source, SHA-256, manifest, redaction or preview rule, reproduction steps derived from the audit record, and the client-visible path outside the repository.
 - Constraint compliance: egress bytes, native binary count, writes, wall-clock and heat, when the slice claims APT-pattern behavior.
 
@@ -34,7 +35,7 @@ Reference verified gate scripts by path and invocation. Include only missing sli
 
 6. Stop conditions and live authorization
 
-List concrete blockers for authorization, secrets, baseline drift, scope or prerequisites. Tests stay non-destructive and fixture-bound; a live run is never a test. Preserve private data. Fix routine in-scope failures and retest.
+List concrete blockers for authorization, secrets, baseline drift, scope (`STOP-SCOPE`, including unapproved action-class narrowing) or prerequisites. Tests stay non-destructive and fixture-bound; a live run is never a test. Preserve private data. Fix routine in-scope failures and retest.
 
 A live slice is HOLD unless all six are present: the owner authorization window; the target set by engagement identifier only; the enabled action classes; the non-destructive limits and blast-radius contract; the kill-switch test; the cleanup inventory with verified removal. Every out-of-scope attempt is refused and audited.
 
