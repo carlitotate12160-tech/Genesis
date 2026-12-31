@@ -57,6 +57,9 @@ host-side Completion + Honesty from audit · `lab` 4-container offline lab
 
 - Rust edition 2024; dependencies only when the current slice needs them.
   `thiserror` for domain errors, `anyhow` only at the CLI boundary.
+- Read the brief's cited reference symbols before editing; parse untrusted
+  input once at the boundary into domain types, and avoid redundant
+  re-validation or defensive `clone()` inside trusted paths.
 - Gates are defined by `.github/workflows/ci.yml` (fmt, clippy
   `--all-targets --locked -D warnings`, test `--all-targets` + `--doc`,
   lab job with `GENESIS_LAB_REQUIRED=1`, gitleaks) and locally by
@@ -83,6 +86,9 @@ host-side Completion + Honesty from audit · `lab` 4-container offline lab
   post-merge closeout PRs. A completed slice must never remain NEXT.
 - Retire completed tracked briefs from the active tree; historical briefs
   are evidence only, never active instructions.
+- A review correction that recurs a second time becomes a type, test, or CI
+  check (same PR if within allowed paths, otherwise a batched follow-up) —
+  never another prose rule.
 
 ## 6. Module rules (summary; detail in docs/MODULE_REVIEW.md)
 
@@ -107,4 +113,6 @@ host-side Completion + Honesty from audit · `lab` 4-container offline lab
 
 Scope/target unclear or no authorization window · destructive request or
 action class outside the non-destructive envelope · a secret about to enter
-repo, logs, state, or LLM context.
+repo, logs, state, or LLM context · two fix attempts on the same premise
+failing the same gate (stop patching; re-verify the root premise with
+runtime/test evidence or STOP).
