@@ -640,7 +640,7 @@ fn reconstruct_prior_pacing_for_scope(
         audit_path,
         &scope.targets,
         &candidates,
-        scope.origin_policy.is_some(),
+        scope.origin_policy.as_ref(),
     )
 }
 
@@ -676,25 +676,113 @@ fn reconstruct_prior_pacing_with_terms(
     terms: &[String],
     candidate_origins: &[String],
 ) -> Result<PriorPacingCounts, AuditError> {
-    reconstruct_prior_pacing_with_terms_for_policy(audit_path, terms, candidate_origins, false)
+    reconstruct_prior_pacing_with_terms_for_policy(audit_path, terms, candidate_origins, None)
 }
+
+#[cfg(test)]
+fn reconstruct_prior_pacing_with_policy(
+    audit_path: &Path,
+    terms: &[String],
+    policy: &genesis::origin::OriginPolicy,
+) -> Result<PriorPacingCounts, AuditError> {
+    reconstruct_prior_pacing_with_terms_for_policy(audit_path, terms, &[], Some(policy))
+}
+
+const MAX_S19_REDACTION_TARGETS: usize = 8;
+const MAX_S19_REDACTION_CANDIDATES: usize = 8;
 
 struct PriorPacingCtx<'a> {
     terms: &'a [String],
     candidate_origins: &'a [String],
-    use_origin_policy: bool,
+    origin_policy: Option<&'a genesis::origin::OriginPolicy>,
+}
+
+fn validate_s19_canonical_origin(
+    raw: &str,
+    policy: &genesis::origin::OriginPolicy,
+) -> Option<String> {
+    if raw.contains("[REDACTED:") {
+        return None;
+    }
+    let parsed = genesis::connect::parse_http_url_for_origin_policy(raw).ok()?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https")
+        || !policy.allows_port(parsed.port)
+        || genesis::origin::is_ip_literal(&parsed.host)
+    {
+        return None;
+    }
+    let norm_host = policy.matches_hostname(&parsed.host).ok()?;
+    Some(format!("{}://{norm_host}:{}", parsed.scheme, parsed.port))
+}
+
+/// Resolve an S19 redacted pacing/timeout origin using only direct,
+/// non-recursive substitution of `[REDACTED:target]` with owner-supplied
+/// `scope.targets` terms (ADR-027 / FIX-01).
+fn resolve_s19_redacted_origin(
+    raw_origin: &str,
+    policy: &genesis::origin::OriginPolicy,
+    terms: &[String],
+) -> Result<String, AuditError> {
+    if !raw_origin.contains("[REDACTED:") {
+        return validate_s19_canonical_origin(raw_origin, policy).ok_or_else(|| {
+            AuditError::InvalidAudit(
+                "S19 audited origin is not a valid origin_policy origin".into(),
+            )
+        });
+    }
+    if !raw_origin.contains("[REDACTED:target]") {
+        return Err(AuditError::InvalidAudit(
+            "S19 audited origin contains an unresolvable redaction marker".into(),
+        ));
+    }
+    if terms.len() > MAX_S19_REDACTION_TARGETS {
+        return Err(AuditError::InvalidAudit(
+            "S19 redacted origin recovery exceeded maximum target terms".into(),
+        ));
+    }
+    let mut distinct_candidates: Vec<String> = Vec::new();
+    for term in terms {
+        let candidate = raw_origin.replace("[REDACTED:target]", term);
+        if !distinct_candidates.contains(&candidate) {
+            if distinct_candidates.len() >= MAX_S19_REDACTION_CANDIDATES {
+                return Err(AuditError::InvalidAudit(
+                    "S19 redacted origin recovery exceeded maximum candidate cap".into(),
+                ));
+            }
+            distinct_candidates.push(candidate);
+        }
+    }
+    let mut matches: Vec<String> = Vec::new();
+    for candidate in distinct_candidates {
+        let Some(canonical) = validate_s19_canonical_origin(&candidate, policy) else {
+            continue;
+        };
+        if redact_with_terms(terms, &canonical).text == raw_origin && !matches.contains(&canonical)
+        {
+            matches.push(canonical);
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(AuditError::InvalidAudit(
+            "S19 redacted origin matched no valid origin_policy candidate".into(),
+        )),
+        n => Err(AuditError::InvalidAudit(format!(
+            "S19 redacted origin matched {n} valid origin_policy candidates"
+        ))),
+    }
 }
 
 fn reconstruct_prior_pacing_with_terms_for_policy(
     audit_path: &Path,
     terms: &[String],
     candidate_origins: &[String],
-    use_origin_policy: bool,
+    origin_policy: Option<&genesis::origin::OriginPolicy>,
 ) -> Result<PriorPacingCounts, AuditError> {
     let ctx = PriorPacingCtx {
         terms,
         candidate_origins,
-        use_origin_policy,
+        origin_policy,
     };
     let events = read_audit_all(audit_path)?;
     let start = events
@@ -710,7 +798,7 @@ fn reconstruct_prior_pacing_with_terms_for_policy(
     for ev in &events[start..] {
         if let Some(p) = &ev.pacing {
             if !p.dry_run {
-                record_prior_pacing_origin(&mut prior, &mut pending_redacted, &p.origin, &ctx);
+                record_prior_pacing_origin(&mut prior, &mut pending_redacted, &p.origin, &ctx)?;
             }
             continue;
         }
@@ -723,18 +811,17 @@ fn reconstruct_prior_pacing_with_terms_for_policy(
             AuditKind::Decision => {
                 if let Some((origin, false)) = parse_pacing_audit_line(&ev.detail) {
                     if let Some(prev) = pending_redacted.take() {
-                        attribute_redacted_pacing(
-                            &mut prior,
-                            &prev,
-                            ctx.terms,
-                            ctx.candidate_origins,
-                        );
+                        attribute_redacted_pacing(&mut prior, &prev, &ctx)?;
                     }
                     prior.total = prior.total.saturating_add(1);
-                    if origin.contains("[REDACTED:target]")
-                        || parse_origin_for_pacing(&origin, ctx.use_origin_policy).is_none()
+                    if origin.contains("[REDACTED:")
+                        || parse_origin_for_pacing(&origin, ctx.origin_policy.is_some()).is_none()
                     {
                         pending_redacted = Some(origin);
+                    } else if let Some(policy) = ctx.origin_policy {
+                        let canonical = resolve_s19_redacted_origin(&origin, policy, ctx.terms)?;
+                        let count = prior.per_origin.entry(canonical).or_insert(0);
+                        *count = count.saturating_add(1);
                     } else {
                         let count = prior.per_origin.entry(origin).or_insert(0);
                         *count = count.saturating_add(1);
@@ -742,18 +829,23 @@ fn reconstruct_prior_pacing_with_terms_for_policy(
                 }
             }
             AuditKind::Effect => {
-                handle_effect_for_prior_pacing(&ev.detail, &mut prior, &mut pending_redacted, &ctx);
+                handle_effect_for_prior_pacing(
+                    &ev.detail,
+                    &mut prior,
+                    &mut pending_redacted,
+                    &ctx,
+                )?;
             }
             AuditKind::Proposal | AuditKind::Refusal | AuditKind::Error => {
                 if let Some(prev) = pending_redacted.take() {
-                    attribute_redacted_pacing(&mut prior, &prev, ctx.terms, ctx.candidate_origins);
+                    attribute_redacted_pacing(&mut prior, &prev, &ctx)?;
                 }
             }
             AuditKind::Action | AuditKind::Report => {}
         }
     }
     if let Some(prev) = pending_redacted.take() {
-        attribute_redacted_pacing(&mut prior, &prev, ctx.terms, ctx.candidate_origins);
+        attribute_redacted_pacing(&mut prior, &prev, &ctx)?;
     }
     Ok(prior)
 }
@@ -763,39 +855,48 @@ fn record_prior_pacing_origin(
     pending_redacted: &mut Option<String>,
     raw_origin: &str,
     ctx: &PriorPacingCtx<'_>,
-) {
+) -> Result<(), AuditError> {
     if let Some(prev) = pending_redacted.take() {
-        attribute_redacted_pacing(prior, &prev, ctx.terms, ctx.candidate_origins);
+        attribute_redacted_pacing(prior, &prev, ctx)?;
     }
     prior.total = prior.total.saturating_add(1);
-    if raw_origin.contains("[REDACTED:target]") {
+    if raw_origin.contains("[REDACTED:") {
         *pending_redacted = Some(raw_origin.to_string());
-    } else if let Some(parsed) = parse_origin_for_pacing(raw_origin, ctx.use_origin_policy) {
+    } else if let Some(policy) = ctx.origin_policy {
+        let canonical = resolve_s19_redacted_origin(raw_origin, policy, ctx.terms)?;
+        let count = prior.per_origin.entry(canonical).or_insert(0);
+        *count = count.saturating_add(1);
+    } else if let Some(parsed) = parse_origin_for_pacing(raw_origin, false) {
         let count = prior.per_origin.entry(parsed).or_insert(0);
         *count = count.saturating_add(1);
     } else {
         *pending_redacted = Some(raw_origin.to_string());
     }
+    Ok(())
 }
 
-/// Resolve a typed timeout origin to its canonical URL form (ADR-026).
+/// Resolve a typed timeout origin to its canonical URL form (ADR-026, ADR-027).
 ///
 /// Unredacted valid HTTP/HTTPS origins normalize via the active URL parser.
-/// Redacted origins require a unique match against `candidate_origins` under
-/// `redact_with_terms`; zero or multiple matches return `AuditError::InvalidAudit`.
+/// Under S19 `origin_policy`, redacted origins resolve via direct owner-scope
+/// term substitution + policy validation; under legacy scopes, they match
+/// against `candidate_origins` under `redact_with_terms`. Zero, multiple, or
+/// cap-exceeded matches return `AuditError::InvalidAudit`.
 fn resolve_timeout_origin(
     raw_origin: &str,
     ctx: &PriorPacingCtx<'_>,
 ) -> Result<String, AuditError> {
+    if let Some(policy) = ctx.origin_policy {
+        return resolve_s19_redacted_origin(raw_origin, policy, ctx.terms);
+    }
     if !raw_origin.contains("[REDACTED:")
-        && let Some(parsed) = parse_origin_for_pacing(raw_origin, ctx.use_origin_policy)
+        && let Some(parsed) = parse_origin_for_pacing(raw_origin, false)
     {
         return Ok(parsed);
     }
     let mut matches: Vec<String> = Vec::new();
     for cand in ctx.candidate_origins {
-        let canonical =
-            parse_origin_for_pacing(cand, ctx.use_origin_policy).unwrap_or_else(|| cand.clone());
+        let canonical = parse_origin_for_pacing(cand, false).unwrap_or_else(|| cand.clone());
         if redact_with_terms(ctx.terms, &canonical).text == raw_origin
             && !matches.contains(&canonical)
         {
@@ -818,18 +919,21 @@ fn handle_effect_for_prior_pacing(
     prior: &mut PriorPacingCounts,
     pending_redacted: &mut Option<String>,
     ctx: &PriorPacingCtx<'_>,
-) {
+) -> Result<(), AuditError> {
     if let Some(fields) = connect_effect_fields(detail)
         && let (Some(raw), Some(status)) = (fields.origin, fields.status)
     {
-        let origin =
-            parse_origin_for_pacing(raw, ctx.use_origin_policy).unwrap_or_else(|| raw.to_owned());
+        let origin = if let Some(policy) = ctx.origin_policy {
+            resolve_s19_redacted_origin(raw, policy, ctx.terms)?
+        } else {
+            parse_origin_for_pacing(raw, false).unwrap_or_else(|| raw.to_owned())
+        };
         if let Some(redacted) = pending_redacted.take() {
             if redact_with_terms(ctx.terms, &origin).text == redacted {
                 let count = prior.per_origin.entry(origin.clone()).or_insert(0);
                 *count = count.saturating_add(1);
             } else {
-                attribute_redacted_pacing(prior, &redacted, ctx.terms, ctx.candidate_origins);
+                attribute_redacted_pacing(prior, &redacted, ctx)?;
             }
         }
         if status == 429 || (500..600).contains(&status) {
@@ -840,27 +944,38 @@ fn handle_effect_for_prior_pacing(
         }
     } else if let Some(err_origin) = connect_error_url_tokens(detail)
         .first()
-        .and_then(|raw| parse_origin_for_pacing(raw, ctx.use_origin_policy))
+        .and_then(|raw| parse_origin_for_pacing(raw, ctx.origin_policy.is_some()))
         && let Some(redacted) = pending_redacted.take()
     {
-        if redact_with_terms(ctx.terms, &err_origin).text == redacted {
+        let valid_pair = match ctx.origin_policy {
+            Some(policy) => validate_s19_canonical_origin(&err_origin, policy)
+                .is_some_and(|canon| redact_with_terms(ctx.terms, &canon).text == redacted),
+            None => redact_with_terms(ctx.terms, &err_origin).text == redacted,
+        };
+        if valid_pair {
             let count = prior.per_origin.entry(err_origin).or_insert(0);
             *count = count.saturating_add(1);
         } else {
-            attribute_redacted_pacing(prior, &redacted, ctx.terms, ctx.candidate_origins);
+            attribute_redacted_pacing(prior, &redacted, ctx)?;
         }
     }
+    Ok(())
 }
 
 fn attribute_redacted_pacing(
     prior: &mut PriorPacingCounts,
     redacted_origin: &str,
-    terms: &[String],
-    candidate_origins: &[String],
-) {
+    ctx: &PriorPacingCtx<'_>,
+) -> Result<(), AuditError> {
+    if let Some(policy) = ctx.origin_policy {
+        let canonical = resolve_s19_redacted_origin(redacted_origin, policy, ctx.terms)?;
+        let count = prior.per_origin.entry(canonical).or_insert(0);
+        *count = count.saturating_add(1);
+        return Ok(());
+    }
     let mut matched = false;
-    for cand in candidate_origins {
-        if redact_with_terms(terms, cand).text == redacted_origin {
+    for cand in ctx.candidate_origins {
+        if redact_with_terms(ctx.terms, cand).text == redacted_origin {
             let count = prior.per_origin.entry(cand.clone()).or_insert(0);
             *count = count.saturating_add(1);
             matched = true;
@@ -873,6 +988,7 @@ fn attribute_redacted_pacing(
             .or_insert(0);
         *count = count.saturating_add(1);
     }
+    Ok(())
 }
 
 fn cmd_show(args: &[String]) -> anyhow::Result<ExitCode> {
@@ -1217,6 +1333,199 @@ mod tests {
             mixed_prior.per_origin.get("http://plain.invalid:80"),
             Some(&1)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn s19_test_policy(depth: genesis::origin::OriginDepth) -> genesis::origin::OriginPolicy {
+        genesis::origin::OriginPolicy {
+            root: "s19.invalid".into(),
+            depth,
+            ports: vec![18080, 18444],
+            resolver: "127.0.0.1:15353".into(),
+        }
+    }
+
+    #[test]
+    fn reconstruct_s19_exact_root_suffix_any_depth_repeated_and_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-reconstruct-s19-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = s19_test_policy(genesis::origin::OriginDepth::AnyDepth);
+
+        // 1. Exact target + typed pacing + typed timeout + effect pairing + pending flush.
+        let p1 = dir.join("exact.jsonl");
+        let lines1 = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"run started","run":{"target":"[REDACTED:target]","max_steps":5,"goal":"g","provider":"p","model":"m"}}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"pacing","pacing":{"origin":"http://[REDACTED:target]:18080","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":3,"ts_unix":11,"kind":"decision","detail":"timeout","timeout":{"origin":"http://[REDACTED:target]:18080","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":2}}"#,
+            // Pending redacted pacing flushed on Proposal before detail pacing.
+            r#"{"seq":4,"ts_unix":12,"kind":"proposal","detail":"next step"}"#,
+            r#"{"seq":5,"ts_unix":13,"kind":"decision","detail":"pacing origin=http://[REDACTED:target]:18080 class=connect actual_delay_ms=0 enforced_delay_ms=0 proposed_delay_ms=none circadian_mult=1.00 burst_pos=2 backoff_level=2 budget=2/9 origin_budget=2/9 dry_run=false"}"#,
+            r#"{"seq":6,"ts_unix":13,"kind":"effect","detail":"connect origin=http://api.s19.invalid:18080 status=429 dry_run=false truncated=false headers= body=slow"}"#,
+            // Trailing pending typed pacing flushed at EOF.
+            r#"{"seq":7,"ts_unix":14,"kind":"decision","detail":"pacing","pacing":{"origin":"http://[REDACTED:target]:18080","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":3,"backoff_level":3,"budget_used":3,"budget_max":9,"origin_used":3,"origin_max":9,"dry_run":false}}"#,
+        ];
+        std::fs::write(&p1, lines1.join("\n") + "\n").unwrap();
+        let prior1 =
+            reconstruct_prior_pacing_with_policy(&p1, &["api.s19.invalid".into()], &policy)
+                .unwrap();
+        assert_eq!(prior1.total, 3);
+        assert_eq!(
+            prior1.per_origin.get("http://api.s19.invalid:18080"),
+            Some(&3)
+        );
+        assert_eq!(
+            prior1
+                .consecutive_backoffs
+                .get("http://api.s19.invalid:18080"),
+            Some(&3)
+        );
+
+        // 2. Root-suffix with any_depth (deep.api.[REDACTED:target]) + pending flush on Refusal.
+        let p2 = dir.join("root-suffix.jsonl");
+        let lines2 = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing","pacing":{"origin":"https://deep.api.[REDACTED:target]:18444","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"refusal","detail":"refused"}"#,
+            r#"{"seq":3,"ts_unix":12,"kind":"decision","detail":"timeout","timeout":{"origin":"https://deep.api.[REDACTED:target]:18444","origin_class":"connect","phase":"connect","timeout_secs":1,"backoff_level":1}}"#,
+        ];
+        std::fs::write(&p2, lines2.join("\n") + "\n").unwrap();
+        let prior2 =
+            reconstruct_prior_pacing_with_policy(&p2, &["s19.invalid".into()], &policy).unwrap();
+        assert_eq!(prior2.total, 1);
+        assert_eq!(
+            prior2.per_origin.get("https://deep.api.s19.invalid:18444"),
+            Some(&1)
+        );
+        assert_eq!(
+            prior2
+                .consecutive_backoffs
+                .get("https://deep.api.s19.invalid:18444"),
+            Some(&1)
+        );
+
+        // 3. Repeated placeholder replaced with same single term.
+        let p3 = dir.join("repeated.jsonl");
+        let lines3 = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing","pacing":{"origin":"http://[REDACTED:target].[REDACTED:target].invalid:18080","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"decision","detail":"timeout","timeout":{"origin":"http://[REDACTED:target].[REDACTED:target].invalid:18080","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":2}}"#,
+        ];
+        std::fs::write(&p3, lines3.join("\n") + "\n").unwrap();
+        let prior3 = reconstruct_prior_pacing_with_policy(&p3, &["s19".into()], &policy).unwrap();
+        assert_eq!(prior3.total, 1);
+        assert_eq!(
+            prior3.per_origin.get("http://s19.s19.invalid:18080"),
+            Some(&1)
+        );
+        assert_eq!(
+            prior3
+                .consecutive_backoffs
+                .get("http://s19.s19.invalid:18080"),
+            Some(&2)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconstruct_s19_zero_multiple_cap_and_unbound_ip_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-main-reconstruct-s19-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_any = s19_test_policy(genesis::origin::OriginDepth::AnyDepth);
+        let policy_one = s19_test_policy(genesis::origin::OriginDepth::OneLevel);
+
+        let write_case = |name: &str, line: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("{line}\n")).unwrap();
+            p
+        };
+
+        // 1. Zero match (depth violation under one_level) on typed pacing flush -> InvalidAudit without echoing target.
+        let canary_depth = concat!("s19_depth_", "canary_1");
+        let p_depth = write_case(
+            "depth.jsonl",
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing","pacing":{"origin":"http://deep.api.[REDACTED:target]:18080","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+        );
+        let err = reconstruct_prior_pacing_with_policy(
+            &p_depth,
+            &["s19.invalid".into(), canary_depth.into()],
+            &policy_one,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
+        assert!(!err.to_string().contains(canary_depth));
+        assert!(!err.to_string().contains("s19.invalid"));
+
+        // 2. Multiple matches on detail pacing -> InvalidAudit without echoing targets.
+        let t_a = concat!("alpha_s19_", "canary_a.s19.invalid");
+        let t_b = concat!("beta_s19_", "canary_b.s19.invalid");
+        let p_multi = write_case(
+            "multi.jsonl",
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing origin=http://[REDACTED:target]:18080 class=connect actual_delay_ms=0 enforced_delay_ms=0 proposed_delay_ms=none circadian_mult=1.00 burst_pos=1 backoff_level=0 budget=1/9 origin_budget=1/9 dry_run=false"}"#,
+        );
+        let err =
+            reconstruct_prior_pacing_with_policy(&p_multi, &[t_a.into(), t_b.into()], &policy_any)
+                .unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
+        assert!(!err.to_string().contains(t_a) && !err.to_string().contains(t_b));
+
+        // 3. Target term count > 8 cap exceeded -> InvalidAudit without echoing targets.
+        let nine_terms: Vec<String> = (0..9).map(|i| format!("t{i}.s19.invalid")).collect();
+        let p_cap = write_case(
+            "cap.jsonl",
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"timeout","timeout":{"origin":"http://[REDACTED:target]:18080","origin_class":"connect","phase":"response","timeout_secs":1,"backoff_level":1}}"#,
+        );
+        let err =
+            reconstruct_prior_pacing_with_policy(&p_cap, &nine_terms, &policy_any).unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
+        assert!(!err.to_string().contains("t0.s19.invalid"));
+
+        // 4. [REDACTED:unbound-ip] in pacing or timeout must never be stored as a pacing origin.
+        let p_unbound_pacing = write_case(
+            "unbound-pacing.jsonl",
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing","pacing":{"origin":"[REDACTED:unbound-ip]","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+        );
+        let err = reconstruct_prior_pacing_with_policy(
+            &p_unbound_pacing,
+            &["s19.invalid".into()],
+            &policy_any,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
+
+        let p_unbound_timeout = write_case(
+            "unbound-timeout.jsonl",
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"timeout","timeout":{"origin":"[REDACTED:unbound-ip]","origin_class":"connect","phase":"connect","timeout_secs":1,"backoff_level":1}}"#,
+        );
+        let err = reconstruct_prior_pacing_with_policy(
+            &p_unbound_timeout,
+            &["s19.invalid".into()],
+            &policy_any,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
+
+        // 5. Effect pairing mismatch still propagates InvalidAudit via pending flush.
+        let p_mismatch = dir.join("mismatch.jsonl");
+        let mismatch_lines = [
+            r#"{"seq":1,"ts_unix":10,"kind":"decision","detail":"pacing","pacing":{"origin":"http://[REDACTED:target]:18080","origin_class":"connect","actual_delay_ms":0,"enforced_delay_ms":0,"circadian_mult":"1","burst_pos":1,"backoff_level":0,"budget_used":1,"budget_max":9,"origin_used":1,"origin_max":9,"dry_run":false}}"#,
+            r#"{"seq":2,"ts_unix":11,"kind":"effect","detail":"connect origin=http://other.s19.invalid:18080 status=200 dry_run=false truncated=false headers= body=ok"}"#,
+        ];
+        std::fs::write(&p_mismatch, mismatch_lines.join("\n") + "\n").unwrap();
+        let err = reconstruct_prior_pacing_with_policy(
+            &p_mismatch,
+            &["unrelated.invalid".into()],
+            &policy_any,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AuditError::InvalidAudit(_)), "{err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

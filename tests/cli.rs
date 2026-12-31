@@ -1916,3 +1916,120 @@ fn cli_run_s19_fabricated_binding_control_e2e() {
     assert_s19_ttl_expiry_cases();
     assert_s19_cross_process_replay_cases();
 }
+
+#[test]
+fn cli_connect_s19_redacted_timeout_recovers_pacing() {
+    use genesis::audit::{AuditKind, AuditLog, TimeoutAudit, TimeoutPhase, read_all};
+    use genesis::origin::OriginDepth;
+    use genesis::pacing::{OriginClass, PacingRecord};
+
+    let _guard = S19_LAB_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !ensure_s19_lab_ready("cli_connect_s19_redacted_timeout_recovers_pacing") {
+        return;
+    }
+
+    let (root, run_dir) = fresh_run("s19-cli-redacted-tmo-recover");
+    let run_path = Path::new(&run_dir);
+    std::fs::create_dir_all(run_path).unwrap();
+
+    let mut scope = s19_direct_scope(OriginDepth::AnyDepth, None);
+    scope.targets = vec!["s19.invalid".into()];
+    scope.save(&run_path.join("scope.json")).unwrap();
+
+    // Seed prior redacted pacing + typed timeout under `s19.invalid` target redaction.
+    let mut audit =
+        AuditLog::open_with_terms(&run_path.join("audit.jsonl"), &scope.targets).unwrap();
+    audit
+        .append_pacing(&PacingRecord {
+            origin: "http://api.s19.invalid:18080".into(),
+            origin_class: OriginClass::Connect,
+            actual_delay_ms: 0,
+            enforced_delay_ms: 0,
+            proposed_delay_ms: None,
+            circadian_mult: 1.0,
+            burst_pos: 1,
+            backoff_level: 0,
+            budget_used: 1,
+            budget_max: 20,
+            origin_used: 1,
+            origin_max: 20,
+            dry_run: false,
+        })
+        .unwrap();
+    audit
+        .append_timeout(&TimeoutAudit {
+            origin: "http://api.s19.invalid:18080".into(),
+            origin_class: OriginClass::Connect,
+            phase: TimeoutPhase::Response,
+            timeout_secs: 1,
+            backoff_level: 2,
+        })
+        .unwrap();
+    drop(audit);
+
+    let seeded = read_all(&run_path.join("audit.jsonl")).unwrap();
+    assert_eq!(
+        seeded[1].timeout.as_ref().unwrap().origin,
+        "http://api.[REDACTED:target]:18080"
+    );
+
+    // Prove no binding-table replay across processes: IP literal refuses with zero wire delta.
+    let before_ip = fetch_s19_count();
+    let ip_out = Command::new(bin())
+        .args(["connect", &run_dir, "http://127.0.0.1:18080/s19/host"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(!ip_out.status.success());
+    assert_eq!(fetch_s19_count() - before_ip, 0);
+    let ip_stderr = String::from_utf8_lossy(&ip_out.stderr);
+    assert!(
+        ip_stderr.contains("S19_UNBOUND_IP"),
+        "expected S19_UNBOUND_IP (no binding replay, no InvalidAudit), got: {ip_stderr}"
+    );
+    assert!(!ip_stderr.contains("invalid audit record"), "{ip_stderr}");
+
+    // Real hostname connect recovers prior pacing/backoff and performs fresh DNS resolution.
+    let before_host = fetch_s19_count();
+    let host_out = Command::new(bin())
+        .args(["connect", &run_dir, "http://api.s19.invalid:18080/s19/host"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        host_out.status.success(),
+        "genesis connect failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&host_out.stdout),
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert_eq!(fetch_s19_count() - before_host, 1);
+
+    let events = read_all(&run_path.join("audit.jsonl")).unwrap();
+    let dns_events = assert_dns_effects_correlate_with_state(run_path);
+    assert_eq!(dns_events.len(), 1, "expected fresh DNS resolution");
+    assert!(
+        dns_events[0]
+            .detail
+            .contains("logical_name=api.s19.invalid")
+    );
+
+    let pacing_records: Vec<&genesis::audit::PacingAudit> =
+        events.iter().filter_map(|e| e.pacing.as_ref()).collect();
+    assert_eq!(pacing_records.len(), 2, "pacing_records={pacing_records:?}");
+    let new_pacing = pacing_records[1];
+    assert_eq!(new_pacing.origin, "http://api.[REDACTED:target]:18080");
+    assert_eq!(new_pacing.backoff_level, 2);
+    assert_eq!(new_pacing.origin_used, 2);
+
+    assert!(events.iter().any(|e| {
+        e.kind == AuditKind::Effect
+            && e.detail
+                .contains("connect origin=http://api.s19.invalid:18080")
+            && e.detail.contains("status=200")
+            && e.detail.contains("s19-dmz-host-marker")
+    }));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

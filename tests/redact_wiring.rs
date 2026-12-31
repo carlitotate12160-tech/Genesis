@@ -136,6 +136,10 @@ impl CommandRunner for SecretRunner {
 struct FakeConnector;
 
 impl ConnectRunner for FakeConnector {
+    fn origin_policy(&self) -> Option<&genesis::origin::OriginPolicy> {
+        None
+    }
+
     fn connect(
         &self,
         url: &str,
@@ -304,6 +308,10 @@ struct CookieConnector {
 }
 
 impl ConnectRunner for CookieConnector {
+    fn origin_policy(&self) -> Option<&genesis::origin::OriginPolicy> {
+        None
+    }
+
     fn connect(
         &self,
         url: &str,

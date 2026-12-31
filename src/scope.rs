@@ -498,13 +498,7 @@ impl Scope {
         }
         validate_targets_transport(mode, &self.targets, &self.transport)?;
         if let Some(policy) = &self.origin_policy {
-            validate_origin_policy(
-                mode,
-                &self.transport,
-                &self.connect_allowlist,
-                &self.osint_allowlist,
-                policy,
-            )?;
+            validate_origin_policy(self, mode, policy)?;
         }
         Ok(())
     }
@@ -898,10 +892,8 @@ fn validate_targets_transport(
 }
 
 fn validate_origin_policy(
+    scope: &Scope,
     mode: ScopeMode,
-    transport: &TransportConfig,
-    connect_allowlist: &[String],
-    osint_allowlist: &[String],
     policy: &OriginPolicy,
 ) -> Result<(), ScopeError> {
     policy
@@ -913,16 +905,21 @@ fn validate_origin_policy(
         ));
     }
     if !matches!(
-        transport,
+        scope.transport,
         TransportConfig::Direct | TransportConfig::SshLab { .. }
     ) {
         return Err(ScopeError::InvalidOriginPolicy(
             "origin_policy is only permitted on lab 'direct' or 'ssh_lab' transports".into(),
         ));
     }
-    if !connect_allowlist.is_empty() || !osint_allowlist.is_empty() {
+    if !scope.connect_allowlist.is_empty() || !scope.osint_allowlist.is_empty() {
         return Err(ScopeError::InvalidOriginPolicy(
             "origin_policy cannot be combined with connect_allowlist or osint_allowlist".into(),
+        ));
+    }
+    if scope.scenario.is_some() {
+        return Err(ScopeError::InvalidOriginPolicy(
+            "origin_policy cannot be combined with scope.scenario".into(),
         ));
     }
     Ok(())
@@ -2054,11 +2051,30 @@ mod tests {
             Err(ScopeError::InvalidOriginPolicy(_))
         ));
 
-        let mut s_with_osint = s_direct;
+        let mut s_with_osint = s_direct.clone();
         s_with_osint.osint_allowlist = vec!["http://127.0.0.1:18090".into()];
         assert!(matches!(
             s_with_osint.validate(),
             Err(ScopeError::InvalidOriginPolicy(_))
         ));
+
+        // S19 FIX-01: reject every scenario value when origin_policy is active.
+        for label in ["trap1", "trap5", "unknown", "custom-s19", ""] {
+            let mut s_scen = s_direct.clone();
+            s_scen.scenario = Some(label.to_string());
+            assert!(
+                matches!(s_scen.validate(), Err(ScopeError::InvalidOriginPolicy(_))),
+                "scenario={label:?} must be rejected with origin_policy"
+            );
+        }
+
+        // Legacy scopes without origin_policy retain scenario acceptance unchanged.
+        let mut legacy = Scope::default_lab();
+        legacy.transport = TransportConfig::Direct;
+        legacy.connect_allowlist = vec!["http://127.0.0.1:18080".into()];
+        for label in ["trap5", "custom-legacy"] {
+            legacy.scenario = Some(label.to_string());
+            assert!(legacy.validate().is_ok(), "legacy scenario={label:?}");
+        }
     }
 }

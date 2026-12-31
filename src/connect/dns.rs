@@ -54,6 +54,7 @@ pub struct DnsRecordObservation {
     pub record_type: DnsRecordType,
     pub value: String,
     pub ttl: u32,
+    pub observed_at_unix: u64,
 }
 
 /// Completed structured IPv4 DNS resolution returned to `connect.rs` for
@@ -113,6 +114,21 @@ pub fn resolve_ipv4(
     policy: &OriginPolicy,
     timeout: Duration,
 ) -> Result<DnsResolution, DnsError> {
+    resolve_ipv4_with_now(logical_hostname, policy, timeout, &crate::scope::now_unix)
+}
+
+/// Resolve `logical_hostname` using an injected unix-seconds clock seam (`now`)
+/// so every contributing CNAME/A record is stamped at receipt time.
+///
+/// # Errors
+/// Returns `DnsError` on policy, transport, timeout, codec, rcode, TTL, or
+/// third-party CNAME/NS violations.
+pub fn resolve_ipv4_with_now(
+    logical_hostname: &str,
+    policy: &OriginPolicy,
+    timeout: Duration,
+    now: &dyn Fn() -> u64,
+) -> Result<DnsResolution, DnsError> {
     let resolver = policy.resolver_addr()?;
     let norm_logical = policy.matches_hostname(logical_hostname)?;
     let deadline = Instant::now() + timeout;
@@ -130,6 +146,7 @@ pub fn resolve_ipv4(
     loop {
         let msg = query_once(resolver, &current_name, deadline, timeout_secs)?;
         validate_response_sections(&msg, policy)?;
+        let msg_observed_at = now();
 
         let mut advanced_in_packet = false;
         loop {
@@ -152,6 +169,7 @@ pub fn resolve_ipv4(
                     record_type: DnsRecordType::Cname,
                     value: norm_target.clone(),
                     ttl,
+                    observed_at_unix: msg_observed_at,
                 });
                 effective_ttl = effective_ttl.min(ttl);
                 current_name = norm_target;
@@ -170,6 +188,7 @@ pub fn resolve_ipv4(
                 record_type: DnsRecordType::A,
                 value: ip.to_string(),
                 ttl,
+                observed_at_unix: msg_observed_at,
             });
             effective_ttl = effective_ttl.min(ttl);
             return Ok(DnsResolution {
@@ -270,6 +289,7 @@ fn exchange_udp(ctx: &DnsQueryCtx<'_>, wire_query: &[u8]) -> Result<Message, Dns
     let (n, peer) = sock
         .recv_from(&mut buf)
         .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
+    let _ = remaining_or_timeout(ctx)?;
     if peer != SocketAddr::V4(ctx.resolver) {
         return Err(DnsError::Malformed(
             "DNS UDP response arrived from unexpected source address".into(),
@@ -280,42 +300,104 @@ fn exchange_udp(ctx: &DnsQueryCtx<'_>, wire_query: &[u8]) -> Result<Message, Dns
             "DNS UDP response exceeded maximum packet size".into(),
         ));
     }
-    decode_and_validate_message(&buf[..n], ctx.txid, ctx.qname)
+    let msg = decode_and_validate_message(&buf[..n], ctx.txid, ctx.qname)?;
+    let _ = remaining_or_timeout(ctx)?;
+    Ok(msg)
+}
+
+trait DeadlineWrite: Write {
+    fn set_deadline_write_timeout(&mut self, rem: Duration) -> std::io::Result<()>;
+}
+
+impl DeadlineWrite for TcpStream {
+    fn set_deadline_write_timeout(&mut self, rem: Duration) -> std::io::Result<()> {
+        self.set_write_timeout(Some(rem))
+    }
+}
+
+fn tcp_write_all_with_deadline<W: DeadlineWrite>(
+    stream: &mut W,
+    ctx: &DnsQueryCtx<'_>,
+    buf: &[u8],
+) -> Result<(), DnsError> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let rem = remaining_or_timeout(ctx)?;
+        stream.set_deadline_write_timeout(rem)?;
+        match stream.write(&buf[written..]) {
+            Ok(0) => {
+                return Err(DnsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "DNS TCP write returned 0 bytes",
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(map_timeout_io(e, ctx.resolver, ctx.timeout_secs)),
+        }
+    }
+    let rem = remaining_or_timeout(ctx)?;
+    stream.set_deadline_write_timeout(rem)?;
+    stream
+        .flush()
+        .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
+    let _ = remaining_or_timeout(ctx)?;
+    Ok(())
+}
+
+fn tcp_read_exact_with_deadline(
+    stream: &mut TcpStream,
+    ctx: &DnsQueryCtx<'_>,
+    buf: &mut [u8],
+) -> Result<(), DnsError> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let rem = remaining_or_timeout(ctx)?;
+        stream.set_read_timeout(Some(rem))?;
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => {
+                return Err(DnsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "DNS TCP stream closed before completing response",
+                )));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(map_timeout_io(e, ctx.resolver, ctx.timeout_secs)),
+        }
+    }
+    Ok(())
 }
 
 fn exchange_tcp(ctx: &DnsQueryCtx<'_>, wire_query: &[u8]) -> Result<Message, DnsError> {
     let rem = remaining_or_timeout(ctx)?;
     let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(ctx.resolver), rem)
         .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
-    let rem = remaining_or_timeout(ctx)?;
-    stream.set_write_timeout(Some(rem))?;
-    stream.set_read_timeout(Some(rem))?;
 
     let qlen = u16::try_from(wire_query.len())
         .map_err(|_| DnsError::Malformed("DNS query exceeds u16 length".into()))?;
-    stream
-        .write_all(&qlen.to_be_bytes())
-        .and_then(|()| stream.write_all(wire_query))
-        .and_then(|()| stream.flush())
-        .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
+    let mut framed = Vec::with_capacity(2 + wire_query.len());
+    framed.extend_from_slice(&qlen.to_be_bytes());
+    framed.extend_from_slice(wire_query);
+    tcp_write_all_with_deadline(&mut stream, ctx, &framed)?;
 
     let mut len_buf = [0u8; 2];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
+    tcp_read_exact_with_deadline(&mut stream, ctx, &mut len_buf)?;
+    let _ = remaining_or_timeout(ctx)?;
     let resp_len = usize::from(u16::from_be_bytes(len_buf));
     if resp_len == 0 || resp_len > MAX_TCP_RESPONSE_BYTES {
         return Err(DnsError::Malformed(format!(
             "DNS TCP response length {resp_len} out of bounds"
         )));
     }
-    let rem = remaining_or_timeout(ctx)?;
-    stream.set_read_timeout(Some(rem))?;
+
     let mut payload = vec![0u8; resp_len];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|e| map_timeout_io(e, ctx.resolver, ctx.timeout_secs))?;
-    decode_and_validate_message(&payload, ctx.txid, ctx.qname)
+    tcp_read_exact_with_deadline(&mut stream, ctx, &mut payload)?;
+    let _ = remaining_or_timeout(ctx)?;
+
+    let msg = decode_and_validate_message(&payload, ctx.txid, ctx.qname)?;
+    let _ = remaining_or_timeout(ctx)?;
+    Ok(msg)
 }
 
 fn map_timeout_io(err: std::io::Error, resolver: SocketAddrV4, timeout_secs: u64) -> DnsError {
@@ -674,5 +756,274 @@ mod tests {
         .unwrap_err();
         h_tmo.join().unwrap();
         assert!(matches!(err, DnsError::Timeout { .. }), "{err:?}");
+    }
+
+    fn aaaa_rec(owner: &str, ip: std::net::Ipv6Addr, ttl: u32) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(format!("{owner}.")).unwrap(),
+            ttl,
+            RData::AAAA(hickory_proto::rr::rdata::AAAA(ip)),
+        )
+    }
+
+    fn spawn_tc_plus_tcp<F>(tcp_handler: F) -> (u16, thread::JoinHandle<()>, thread::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let h_udp = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                let resp = build_resp(&buf[..n], ResponseCode::NoError, true, vec![], vec![]);
+                let _ = udp.send_to(&resp, peer);
+            }
+        });
+        let h_tcp = thread::spawn(move || {
+            if let Ok((stream, _)) = tcp.accept() {
+                tcp_handler(stream);
+            }
+        });
+        (port, h_udp, h_tcp)
+    }
+
+    struct SlowDripWriter {
+        timeouts_seen: Vec<Duration>,
+    }
+
+    impl Write for SlowDripWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            thread::sleep(Duration::from_millis(40));
+            Ok(buf.len().min(1))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl DeadlineWrite for SlowDripWriter {
+        fn set_deadline_write_timeout(&mut self, rem: Duration) -> std::io::Result<()> {
+            self.timeouts_seen.push(rem);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tcp_slow_drip_length_payload_and_write_enforce_total_deadline() {
+        // 1. Slow-drip length prefix: 1 byte immediately, 2nd byte after deadline.
+        let (port_len, udp_len, tcp_len) = spawn_tc_plus_tcp(|mut s| {
+            let mut lb = [0u8; 2];
+            if s.read_exact(&mut lb).is_ok() {
+                let len = usize::from(u16::from_be_bytes(lb));
+                let mut req = vec![0u8; len];
+                let _ = s.read_exact(&mut req);
+                let _ = s.write_all(&[0x00]);
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(350));
+                let _ = s.write_all(&[0x20]);
+            }
+        });
+        let started = Instant::now();
+        let err = resolve_ipv4(
+            "api.s19.invalid",
+            &policy_for(port_len),
+            Duration::from_millis(160),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, DnsError::Timeout { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "length drip exceeded deadline bound: {elapsed:?}"
+        );
+        udp_len.join().unwrap();
+        tcp_len.join().unwrap();
+
+        // 2. Slow-drip payload: valid length, then 1 byte every 35ms across a 140ms deadline.
+        let (port_pay, udp_pay, tcp_pay) = spawn_tc_plus_tcp(|mut s| {
+            let mut lb = [0u8; 2];
+            if s.read_exact(&mut lb).is_ok() {
+                let len = usize::from(u16::from_be_bytes(lb));
+                let mut req = vec![0u8; len];
+                if s.read_exact(&mut req).is_ok() {
+                    let resp = build_resp(
+                        &req,
+                        ResponseCode::NoError,
+                        false,
+                        vec![a_rec("api.s19.invalid", Ipv4Addr::LOCALHOST, 60)],
+                        vec![],
+                    );
+                    let rlen = u16::try_from(resp.len()).unwrap();
+                    let _ = s.write_all(&rlen.to_be_bytes());
+                    let _ = s.flush();
+                    for b in resp {
+                        thread::sleep(Duration::from_millis(35));
+                        if s.write_all(&[b]).is_err() {
+                            break;
+                        }
+                        let _ = s.flush();
+                    }
+                }
+            }
+        });
+        let started = Instant::now();
+        let err = resolve_ipv4(
+            "api.s19.invalid",
+            &policy_for(port_pay),
+            Duration::from_millis(140),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, DnsError::Timeout { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "payload drip exceeded deadline bound: {elapsed:?}"
+        );
+        udp_pay.join().unwrap();
+        tcp_pay.join().unwrap();
+
+        // 3. Slow-drip TCP write: 1 byte per 40ms under a 120ms total deadline must time out
+        //    instead of resetting per-write timeouts.
+        let resolver: SocketAddrV4 = "127.0.0.1:15353".parse().unwrap();
+        let ctx = DnsQueryCtx {
+            resolver,
+            txid: 1,
+            qname: "api.s19.invalid",
+            deadline: Instant::now() + Duration::from_millis(120),
+            timeout_secs: 1,
+        };
+        let mut slow_writer = SlowDripWriter {
+            timeouts_seen: Vec::new(),
+        };
+        let started = Instant::now();
+        let err = tcp_write_all_with_deadline(&mut slow_writer, &ctx, &[0x41u8; 16]).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, DnsError::Timeout { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "write drip exceeded deadline bound: {elapsed:?}"
+        );
+        assert!(slow_writer.timeouts_seen.len() >= 2);
+        assert!(
+            slow_writer.timeouts_seen.last().unwrap() < slow_writer.timeouts_seen.first().unwrap(),
+            "remaining write timeout must shrink monotonically: {:?}",
+            slow_writer.timeouts_seen
+        );
+    }
+
+    #[test]
+    fn answer_selection_accepts_a_with_additional_glue_and_rejects_aaaa_only() {
+        // 1. Usable A in answers succeeds even with AAAA and CNAME in authorities/additionals.
+        let (port, h) = spawn_udp_dns(1, |req| {
+            let req_msg = Message::from_bytes(req).unwrap();
+            let mut resp = Message::response(req_msg.metadata.id, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.add_queries(req_msg.queries);
+            resp.add_answers(vec![a_rec("api.s19.invalid", Ipv4Addr::LOCALHOST, 60)]);
+            resp.add_authorities(vec![
+                ns_rec("s19.invalid", "ns1.s19.invalid", 60),
+                cname_rec("unused.outside.invalid", "other.outside.invalid", 60),
+            ]);
+            resp.add_additionals(vec![
+                aaaa_rec("ns1.s19.invalid", std::net::Ipv6Addr::LOCALHOST, 60),
+                aaaa_rec("glue.outside.invalid", "2001:db8::1".parse().unwrap(), 60),
+            ]);
+            Some(resp.to_bytes().unwrap())
+        });
+        let res =
+            resolve_ipv4("api.s19.invalid", &policy_for(port), Duration::from_secs(2)).unwrap();
+        h.join().unwrap();
+        assert_eq!(res.resolved_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(res.records.len(), 1);
+        assert_eq!(res.records[0].record_type, DnsRecordType::A);
+
+        // 2. AAAA-only answer never supplies an address.
+        let (port2, h2) = spawn_udp_dns(1, |req| {
+            Some(build_resp(
+                req,
+                ResponseCode::NoError,
+                false,
+                vec![aaaa_rec(
+                    "api.s19.invalid",
+                    std::net::Ipv6Addr::LOCALHOST,
+                    60,
+                )],
+                vec![],
+            ))
+        });
+        let err = resolve_ipv4(
+            "api.s19.invalid",
+            &policy_for(port2),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        h2.join().unwrap();
+        assert!(matches!(err, DnsError::NoAddressRecord { .. }), "{err:?}");
+
+        // 3. A record only in additionals (not in answers) never supplies an address.
+        let (port3, h3) = spawn_udp_dns(1, |req| {
+            let req_msg = Message::from_bytes(req).unwrap();
+            let mut resp = Message::response(req_msg.metadata.id, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.add_queries(req_msg.queries);
+            resp.add_additionals(vec![a_rec("api.s19.invalid", Ipv4Addr::LOCALHOST, 60)]);
+            Some(resp.to_bytes().unwrap())
+        });
+        let err = resolve_ipv4(
+            "api.s19.invalid",
+            &policy_for(port3),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        h3.join().unwrap();
+        assert!(matches!(err, DnsError::NoAddressRecord { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn per_record_receipt_timestamps_track_each_cname_chain_hop() {
+        use std::cell::Cell;
+
+        let (port, h) = spawn_udp_dns(2, |req| {
+            let req_msg = Message::from_bytes(req).unwrap();
+            let qname = req_msg.queries[0].name().to_ascii();
+            if qname.starts_with("alias.s19.invalid") {
+                Some(build_resp(
+                    req,
+                    ResponseCode::NoError,
+                    false,
+                    vec![cname_rec("alias.s19.invalid", "api.s19.invalid", 1)],
+                    vec![],
+                ))
+            } else {
+                Some(build_resp(
+                    req,
+                    ResponseCode::NoError,
+                    false,
+                    vec![a_rec("api.s19.invalid", Ipv4Addr::LOCALHOST, 60)],
+                    vec![],
+                ))
+            }
+        });
+        let tick = Cell::new(1_000u64);
+        let now = || {
+            let v = tick.get();
+            tick.set(v + 5);
+            v
+        };
+        let res = resolve_ipv4_with_now(
+            "alias.s19.invalid",
+            &policy_for(port),
+            Duration::from_secs(2),
+            &now,
+        )
+        .unwrap();
+        h.join().unwrap();
+        assert_eq!(res.records.len(), 2);
+        assert_eq!(res.records[0].record_type, DnsRecordType::Cname);
+        assert_eq!(res.records[0].observed_at_unix, 1_000);
+        assert_eq!(res.records[1].record_type, DnsRecordType::A);
+        assert_eq!(res.records[1].observed_at_unix, 1_005);
     }
 }

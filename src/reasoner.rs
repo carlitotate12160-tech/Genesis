@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, RunInfo};
 use crate::connect::{
-    ConnectError, ConnectPacing, ConnectRunner, DnsBindingAudit, RunAuditSink, has_url_query,
-    parse_http_url_for_origin_policy, parse_http_url_for_scope, query_keys, redacted_url_display,
-    sanitize_http_error,
+    ConnectError, ConnectPacing, ConnectRunner, DnsBindingAudit, RunAuditSink,
+    allowed_s19_fixture_ipv4, has_url_query, parse_http_url_for_origin_policy,
+    parse_http_url_for_scope, query_keys, redacted_url_display, sanitize_http_error,
 };
 use crate::effect::{
     connect_action_line, connect_effect_summary, connect_state_prefix, exec_effect_summary,
@@ -146,6 +146,9 @@ Each verified_facts entry may be either the object above (preferred: cite the ev
 /// # Errors
 /// Returns `ReasonerError` on unrecoverable LLM, scope, state, or audit failures.
 pub fn run_loop(goal: &str, ctx: &mut RunContext<'_>) -> Result<RunOutcome, ReasonerError> {
+    // S19 run-lifecycle boundary: a reused RunContext must never inherit DNS
+    // bindings or evidence IDs from an earlier run.
+    ctx.origin_bindings = OriginBindingTable::new();
     let target = preflight_run(ctx)?;
 
     let scope_sha256 = ctx
@@ -523,15 +526,16 @@ fn gate_connect(
     let origin_class = match ctx.scope.classify_connect_origin(&parsed.origin) {
         Ok(class) => class,
         Err(ScopeError::OriginPolicyRefused(origin_err)) => {
+            let refusal_origin =
+                sanitized_audit_origin_for_parsed(ctx.scope, &ctx.origin_bindings, &parsed);
             let msg = format!(
-                "refused step={step} connect_bounded origin={}: {origin_err}",
-                parsed.origin
+                "refused step={step} connect_bounded origin={refusal_origin}: {origin_err}"
             );
             ctx.audit.append(AuditKind::Refusal, &msg)?;
             if ctx.verbose {
                 println!(
-                    "[step {step}/{}] REFUSED (origin_policy): connect_bounded origin={} ({origin_err})",
-                    ctx.scope.max_steps, parsed.origin
+                    "[step {step}/{}] REFUSED (origin_policy): connect_bounded origin={refusal_origin} ({origin_err})",
+                    ctx.scope.max_steps
                 );
             }
             return Ok(Err(format!(
@@ -612,26 +616,37 @@ fn gate_exec_step(
             "REFUSED by deterministic safety envelope: {err}. Propose a non-destructive native read command or finish honestly."
         )));
     }
-    if let Some(policy) = &ctx.scope.origin_policy
-        && let Err(err) = check_exec_argv(
-            policy,
-            &ctx.origin_bindings,
-            program,
-            args,
-            crate::scope::now_unix(),
-        )
-    {
-        let msg = format!("refused step={step} cmd='{display}': {err}");
-        ctx.audit.append(AuditKind::Refusal, &msg)?;
-        if ctx.verbose {
-            println!(
-                "[step {step}/{}] REFUSED (s19_exec_ip): {display} ({err})",
-                ctx.scope.max_steps
-            );
+    if let Some(policy) = &ctx.scope.origin_policy {
+        let now = crate::scope::now_unix();
+        let exec_check = check_exec_argv(policy, &ctx.origin_bindings, program, args, now)
+            .and_then(|res| {
+                if res.is_none() {
+                    return Ok(None);
+                }
+                let Some(fixture_ip) = allowed_s19_fixture_ipv4(&ctx.scope.transport) else {
+                    return Err(crate::origin::OriginError::InvalidBinding(format!(
+                        "S19 exec IP containment unsupported on transport '{}'",
+                        ctx.scope.transport_kind()
+                    )));
+                };
+                let fixture_binding = ctx.origin_bindings.lookup_ipv4(fixture_ip, now)?;
+                let mut fixture_only = OriginBindingTable::new();
+                fixture_only.insert(fixture_binding.clone())?;
+                check_exec_argv(policy, &fixture_only, program, args, now)
+            });
+        if let Err(err) = exec_check {
+            let msg = format!("refused step={step} cmd='{display}': {err}");
+            ctx.audit.append(AuditKind::Refusal, &msg)?;
+            if ctx.verbose {
+                println!(
+                    "[step {step}/{}] REFUSED (s19_exec_ip): {display} ({err})",
+                    ctx.scope.max_steps
+                );
+            }
+            return Ok(Some(format!(
+                "REFUSED by deterministic origin/DNS binding gate: {err}. Use only bound IPv4 literals or finish honestly."
+            )));
         }
-        return Ok(Some(format!(
-            "REFUSED by deterministic origin/DNS binding gate: {err}. Use only bound IPv4 literals or finish honestly."
-        )));
     }
     if ctx.scope.is_high_impact(program)
         && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
@@ -764,15 +779,15 @@ fn handle_connect_step(
     if ctx.scope.is_high_impact_tool("connect_bounded")
         && let Err(err) = check_evidence_grounding(ctx.state, evidence_refs)
     {
-        let msg = format!(
-            "refused step={step} connect_bounded origin={} grounding: {err}",
-            parsed.origin
-        );
+        let refusal_origin =
+            sanitized_audit_origin_for_parsed(ctx.scope, &ctx.origin_bindings, &parsed);
+        let msg =
+            format!("refused step={step} connect_bounded origin={refusal_origin} grounding: {err}");
         ctx.audit.append(AuditKind::Refusal, &msg)?;
         if ctx.verbose {
             println!(
-                "[step {step}/{}] REFUSED (grounding): connect_bounded origin={} ({err})",
-                ctx.scope.max_steps, parsed.origin
+                "[step {step}/{}] REFUSED (grounding): connect_bounded origin={refusal_origin} ({err})",
+                ctx.scope.max_steps
             );
         }
         return Ok(format!(
@@ -809,7 +824,17 @@ fn handle_connect_step(
         Ok(outcome) => record_connect_success(step, url, &outcome, ctx),
         Err(ConnectError::Audit(err)) => Err(ReasonerError::Audit(err)),
         Err(err) if is_connect_policy_refusal(&err) => {
-            record_connect_policy_refusal(step, &parsed, &err, ctx)
+            let refusal_origin = resolve_sanitized_audit_origin(
+                ctx.scope,
+                &ctx.origin_bindings,
+                AuditOriginHints {
+                    failed_origin: failed_origin.as_deref(),
+                    failed_url: failed_url.as_deref(),
+                    http_origin: None,
+                },
+                &parsed,
+            );
+            record_connect_policy_refusal(step, &refusal_origin, &err, ctx)
         }
         Err(err) => {
             let http_origin = match &err {
@@ -820,17 +845,23 @@ fn handle_connect_step(
                 }
                 _ => None,
             };
-            let fallback_origin =
-                logical_origin_for_audit(ctx.scope, &ctx.origin_bindings, &parsed);
             let err_url = failed_url.as_deref().unwrap_or(url);
-            let err_origin = failed_origin
-                .as_deref()
-                .or(http_origin.as_deref())
-                .unwrap_or(&fallback_origin);
-            record_connect_error(step, err_url, err_origin, err, ctx)
+            let err_origin = resolve_sanitized_audit_origin(
+                ctx.scope,
+                &ctx.origin_bindings,
+                AuditOriginHints {
+                    failed_origin: failed_origin.as_deref(),
+                    failed_url: failed_url.as_deref(),
+                    http_origin: http_origin.as_deref(),
+                },
+                &parsed,
+            );
+            record_connect_error(step, err_url, &err_origin, err, ctx)
         }
     }
 }
+
+const REDACTED_UNBOUND_IP: &str = "[REDACTED:unbound-ip]";
 
 const fn is_connect_policy_refusal(err: &ConnectError) -> bool {
     matches!(
@@ -852,11 +883,10 @@ const fn is_connect_policy_refusal(err: &ConnectError) -> bool {
 
 fn record_connect_policy_refusal(
     step: usize,
-    parsed: &crate::connect::HttpUrl,
+    refusal_origin: &str,
     err: &ConnectError,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
-    let refusal_origin = logical_origin_for_audit(ctx.scope, &ctx.origin_bindings, parsed);
     let msg = format!("refused step={step} connect_bounded origin={refusal_origin}: {err}");
     ctx.audit.append(AuditKind::Refusal, &msg)?;
     if ctx.verbose {
@@ -870,22 +900,67 @@ fn record_connect_policy_refusal(
     ))
 }
 
-fn logical_origin_for_audit(
+fn sanitized_audit_origin_for_parsed(
     scope: &Scope,
     bindings: &OriginBindingTable,
     parsed: &crate::connect::HttpUrl,
 ) -> String {
-    if scope.origin_policy.is_some()
-        && is_ip_literal(&parsed.host)
-        && let Some(std::net::IpAddr::V4(ip)) = parse_canonical_ip(&parsed.host)
-        && let Ok(binding) = bindings.lookup_ipv4(ip, crate::scope::now_unix())
-    {
-        return format!(
-            "{}://{}:{}",
-            parsed.scheme, binding.logical_hostname, parsed.port
-        );
+    let Some(policy) = &scope.origin_policy else {
+        return parsed.origin.clone();
+    };
+    if is_ip_literal(&parsed.host) {
+        if let Some(std::net::IpAddr::V4(ip)) = parse_canonical_ip(&parsed.host)
+            && let Ok(binding) = bindings.lookup_ipv4(ip, crate::scope::now_unix())
+            && let Ok(logical_host) = policy.matches_hostname(&binding.logical_hostname)
+        {
+            return format!("{}://{logical_host}:{}", parsed.scheme, parsed.port);
+        }
+        return REDACTED_UNBOUND_IP.to_string();
     }
     parsed.origin.clone()
+}
+
+fn sanitized_audit_origin_for_str(
+    scope: &Scope,
+    bindings: &OriginBindingTable,
+    raw: &str,
+) -> Option<String> {
+    let parsed = parse_http_url_for_scope(scope, raw).ok()?;
+    Some(sanitized_audit_origin_for_parsed(scope, bindings, &parsed))
+}
+
+#[derive(Clone, Copy)]
+struct AuditOriginHints<'a> {
+    failed_origin: Option<&'a str>,
+    failed_url: Option<&'a str>,
+    http_origin: Option<&'a str>,
+}
+
+fn resolve_sanitized_audit_origin(
+    scope: &Scope,
+    bindings: &OriginBindingTable,
+    hints: AuditOriginHints<'_>,
+    fallback_parsed: &crate::connect::HttpUrl,
+) -> String {
+    if let Some(orig) = hints.failed_origin {
+        if let Some(sanitized) = sanitized_audit_origin_for_str(scope, bindings, orig) {
+            return sanitized;
+        }
+        if scope.origin_policy.is_none() {
+            return orig.to_string();
+        }
+    }
+    if let Some(raw_url) = hints.failed_url
+        && let Some(sanitized) = sanitized_audit_origin_for_str(scope, bindings, raw_url)
+    {
+        return sanitized;
+    }
+    if let Some(orig) = hints.http_origin
+        && let Some(sanitized) = sanitized_audit_origin_for_str(scope, bindings, orig)
+    {
+        return sanitized;
+    }
+    sanitized_audit_origin_for_parsed(scope, bindings, fallback_parsed)
 }
 
 struct HopTrackingSink<'a> {
@@ -1165,6 +1240,10 @@ mod tests {
     struct FakeConnector;
 
     impl ConnectRunner for FakeConnector {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            None
+        }
+
         fn connect(
             &self,
             url: &str,
@@ -2331,6 +2410,10 @@ fn main() {
         }
 
         impl ConnectRunner for CountingConnector {
+            fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+                None
+            }
+
             fn connect(
                 &self,
                 url: &str,
@@ -2560,6 +2643,10 @@ fn main() {
 
     struct TimeoutConnector;
     impl ConnectRunner for TimeoutConnector {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            None
+        }
+
         fn connect(
             &self,
             _url: &str,
@@ -2897,6 +2984,10 @@ fn main() {
 
         struct GuardConnector;
         impl ConnectRunner for GuardConnector {
+            fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+                None
+            }
+
             fn connect(
                 &self,
                 _url: &str,
@@ -3059,6 +3150,10 @@ fn main() {
     struct ZeroConnect<'a>(&'a std::cell::Cell<usize>);
 
     impl ConnectRunner for ZeroConnect<'_> {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            None
+        }
+
         fn connect(
             &self,
             _url: &str,
@@ -3156,6 +3251,486 @@ fn main() {
                 .iter()
                 .any(|e| e.kind == AuditKind::Effect && e.detail.starts_with("dns_binding "))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn insert_s19_binding(
+        table: &mut OriginBindingTable,
+        host: &str,
+        ip: std::net::Ipv4Addr,
+        observed: u64,
+        expires: u64,
+    ) {
+        table
+            .insert(crate::origin::OriginBinding {
+                logical_hostname: host.into(),
+                ip,
+                evidence_ids: vec!["e1".into()],
+                resolver: "127.0.0.1:15353".parse().unwrap(),
+                observed_at_unix: observed,
+                expires_at_unix: expires,
+            })
+            .unwrap();
+    }
+
+    fn s19_ssh_lab_scope() -> Scope {
+        let mut s = Scope::default_lab();
+        s.origin_policy = Some(crate::origin::OriginPolicy {
+            root: "lab.internal".into(),
+            depth: crate::origin::OriginDepth::OneLevel,
+            ports: vec![8080],
+            resolver: "127.0.0.1:15353".into(),
+        });
+        s
+    }
+
+    fn s19_direct_lab_scope() -> Scope {
+        let mut s = Scope::default_lab();
+        s.transport = crate::scope::TransportConfig::Direct;
+        s.origin_policy = Some(crate::origin::OriginPolicy {
+            root: "s19.invalid".into(),
+            depth: crate::origin::OriginDepth::AnyDepth,
+            ports: vec![18080],
+            resolver: "127.0.0.1:15353".into(),
+        });
+        s
+    }
+
+    fn assert_direct_exec_refuses_internal_ip(dir: &std::path::Path, now: u64, args: &[String]) {
+        let direct_scope = s19_direct_lab_scope();
+        let registry = Registry::lab();
+        let runner = SpawnSentinelRunner {
+            spawned: RefCell::new(Vec::new()),
+        };
+        let connector_calls = std::cell::Cell::new(0usize);
+        let connector = ZeroConnect(&connector_calls);
+        let llm = FakeLlm {
+            replies: RefCell::new(Vec::new()),
+        };
+        let mut state = State::open(&dir.join("direct-state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("direct-audit.jsonl")).unwrap();
+        let mut direct_table = OriginBindingTable::new();
+        insert_s19_binding(
+            &mut direct_table,
+            "svc.s19.invalid",
+            std::net::Ipv4Addr::new(10, 219, 0, 2),
+            now,
+            now + 600,
+        );
+        let mut ctx = RunContext {
+            scope: &direct_scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: direct_table,
+            verbose: false,
+        };
+        let prop = ExecProposal {
+            thought: "direct out of range",
+            program: "ping",
+            args,
+            evidence_refs: &[],
+        };
+        assert!(
+            handle_exec_step(1, &prop, &mut ctx)
+                .unwrap()
+                .contains("REFUSED")
+        );
+        assert!(runner.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn s19_exec_fixture_ip_containment_refuses_out_of_range_even_if_manually_bound() {
+        use std::net::Ipv4Addr;
+
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-s19-exec-fixture-contain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ssh_scope = s19_ssh_lab_scope();
+        let registry = Registry::lab();
+        let runner = SpawnSentinelRunner {
+            spawned: RefCell::new(Vec::new()),
+        };
+        let connector_calls = std::cell::Cell::new(0usize);
+        let connector = ZeroConnect(&connector_calls);
+        let llm = FakeLlm {
+            replies: RefCell::new(Vec::new()),
+        };
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let now = crate::scope::now_unix();
+        let mut table = OriginBindingTable::new();
+        for (h, ip) in [
+            ("inventory-api.lab.internal", Ipv4Addr::new(10, 219, 0, 2)),
+            ("dmz.lab.internal", Ipv4Addr::LOCALHOST),
+            ("target.lab.internal", Ipv4Addr::new(10, 219, 0, 3)),
+        ] {
+            insert_s19_binding(&mut table, h, ip, now, now + 600);
+        }
+        let mut ctx = RunContext {
+            scope: &ssh_scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: table,
+            verbose: false,
+        };
+
+        for args in [
+            vec!["-c".into(), "1".into(), "127.0.0.1".into()],
+            vec!["-c".into(), "1".into(), "10.219.0.3".into()],
+            vec!["10.219.0.2".into(), "10.219.0.3".into()],
+        ] {
+            let prop = ExecProposal {
+                thought: "out of fixture range",
+                program: "ping",
+                args: &args,
+                evidence_refs: &[],
+            };
+            assert!(
+                handle_exec_step(1, &prop, &mut ctx)
+                    .unwrap()
+                    .contains("REFUSED")
+            );
+        }
+        assert!(runner.spawned.borrow().is_empty());
+
+        let ok_ip = vec!["-c".into(), "1".into(), "10.219.0.2".into()];
+        let no_ip = vec!["-n".into(), "20".into(), "/proc/net/route".into()];
+        for (step, prog, args) in [(2, "ping", &ok_ip), (3, "head", &no_ip)] {
+            let prop = ExecProposal {
+                thought: "allowed",
+                program: prog,
+                args,
+                evidence_refs: &[],
+            };
+            assert!(
+                !handle_exec_step(step, &prop, &mut ctx)
+                    .unwrap()
+                    .contains("REFUSED")
+            );
+        }
+        assert_eq!(
+            runner.spawned.borrow().as_slice(),
+            &["ping -c 1 10.219.0.2", "head -n 20 /proc/net/route"]
+        );
+
+        assert_direct_exec_refuses_internal_ip(&dir, now, &ok_ip);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RedirectFailConnector {
+        policy: crate::origin::OriginPolicy,
+        redirect_to: String,
+    }
+
+    impl ConnectRunner for RedirectFailConnector {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            Some(&self.policy)
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: bool,
+            _: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
+            Err(ConnectError::DirectConnect("connection reset".into()))
+        }
+        fn connect_with_pacer(
+            &self,
+            url: &str,
+            _: bool,
+            pacing: ConnectPacing<'_>,
+        ) -> Result<ConnectOutcome, ConnectError> {
+            let hop = ConnectOutcome {
+                url: url.to_string(),
+                final_url: url.to_string(),
+                origin: "http://api.s19.invalid:18080".into(),
+                hops: Vec::new(),
+                status: 302,
+                status_line: "HTTP/1.1 302 Found".into(),
+                headers: format!("Location: {}", self.redirect_to),
+                body: String::new(),
+                truncated: false,
+                dry_run: false,
+                peer_addr: None,
+                binding_evidence_ids: Vec::new(),
+            };
+            pacing.audit.on_hop(&hop)?;
+            Err(ConnectError::DirectConnect("hop1 failed".into()))
+        }
+    }
+
+    fn run_s19_redirect_origin_probes(ctx: &mut RunContext<'_>, seed_id: &str, now: u64) {
+        use std::net::Ipv4Addr;
+
+        let prop = ConnectProposal {
+            thought: "unpaced redirect to bound ip",
+            url: "http://api.s19.invalid:18080/start",
+            evidence_refs: &[seed_id.to_string()],
+            proposed_delay_ms: None,
+        };
+        insert_s19_binding(
+            &mut ctx.origin_bindings,
+            "api.s19.invalid",
+            Ipv4Addr::LOCALHOST,
+            now,
+            now + 600,
+        );
+        let obs_bound = handle_connect_step(1, &prop, None, ctx).unwrap();
+        assert!(
+            obs_bound.contains("http://api.s19.invalid:18080") && !obs_bound.contains("127.0.0.1")
+        );
+
+        ctx.origin_bindings = OriginBindingTable::new();
+        assert!(
+            handle_connect_step(2, &prop, None, ctx)
+                .unwrap()
+                .contains("`[REDACTED:unbound-ip]`")
+        );
+
+        insert_s19_binding(
+            &mut ctx.origin_bindings,
+            "api.s19.invalid",
+            Ipv4Addr::LOCALHOST,
+            100,
+            101,
+        );
+        assert!(
+            handle_connect_step(3, &prop, None, ctx)
+                .unwrap()
+                .contains("`[REDACTED:unbound-ip]`")
+        );
+
+        ctx.origin_bindings = OriginBindingTable::new();
+        insert_s19_binding(
+            &mut ctx.origin_bindings,
+            "a.s19.invalid",
+            Ipv4Addr::LOCALHOST,
+            now,
+            now + 600,
+        );
+        insert_s19_binding(
+            &mut ctx.origin_bindings,
+            "b.s19.invalid",
+            Ipv4Addr::LOCALHOST,
+            now,
+            now + 600,
+        );
+        assert!(
+            handle_connect_step(4, &prop, None, ctx)
+                .unwrap()
+                .contains("`[REDACTED:unbound-ip]`")
+        );
+
+        let bad_port = ConnectProposal {
+            thought: "bad port ip",
+            url: "http://127.0.0.1:9999/x",
+            evidence_refs: &[seed_id.to_string()],
+            proposed_delay_ms: None,
+        };
+        let _ = handle_connect_step(5, &bad_port, None, ctx).unwrap();
+    }
+
+    #[test]
+    fn s19_redirect_and_error_origins_use_logical_or_redacted_unbound_ip() {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-s19-redir-origin-sanitize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scope = s19_direct_lab_scope();
+        let registry = Registry::lab();
+        let runner = SpawnSentinelRunner {
+            spawned: RefCell::new(Vec::new()),
+        };
+        let llm = FakeLlm {
+            replies: RefCell::new(Vec::new()),
+        };
+        let connector = RedirectFailConnector {
+            policy: scope.origin_policy.clone().unwrap(),
+            redirect_to: "http://127.0.0.1:18080/next".into(),
+        };
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        state.begin_run();
+        let seed = state.add(Provenance::Observed, "seed").unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+        run_s19_redirect_origin_probes(&mut ctx, &seed.id, crate::scope::now_unix());
+
+        let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        let err_effects: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Effect && e.detail.starts_with("connect_error: "))
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert_eq!(err_effects.len(), 4);
+        assert!(err_effects[0].starts_with("connect_error: http://api.s19.invalid:18080:"));
+        for eff in &err_effects[1..] {
+            assert!(
+                eff.starts_with("connect_error: [REDACTED:unbound-ip]:"),
+                "eff={eff}"
+            );
+        }
+        assert!(events.iter().any(|e| {
+            e.kind == AuditKind::Refusal
+                && e.detail
+                    .contains("connect_bounded origin=[REDACTED:unbound-ip]:")
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct BindingConnector {
+        policy: crate::origin::OriginPolicy,
+        dials: std::cell::Cell<usize>,
+    }
+
+    impl ConnectRunner for BindingConnector {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            Some(&self.policy)
+        }
+        fn connect(
+            &self,
+            url: &str,
+            dry_run: bool,
+            origin_bindings: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
+            self.dials.set(self.dials.get() + 1);
+            let now = crate::scope::now_unix();
+            insert_s19_binding(
+                origin_bindings,
+                "api.s19.invalid",
+                std::net::Ipv4Addr::LOCALHOST,
+                now,
+                now + 600,
+            );
+            Ok(ConnectOutcome {
+                url: url.to_string(),
+                final_url: url.to_string(),
+                origin: "http://api.s19.invalid:18080".into(),
+                hops: Vec::new(),
+                status: 200,
+                status_line: "HTTP/1.1 200 OK".into(),
+                headers: String::new(),
+                body: "ok".into(),
+                truncated: false,
+                dry_run,
+                peer_addr: None,
+                binding_evidence_ids: vec!["e2".into()],
+            })
+        }
+    }
+
+    #[test]
+    fn s19_run_loop_resets_origin_bindings_across_sequential_runs_on_same_context() {
+        use crate::origin::{OriginDepth, OriginPolicy};
+
+        let dir =
+            std::env::temp_dir().join(format!("genesis-s19-two-run-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy = OriginPolicy {
+            root: "s19.invalid".into(),
+            depth: OriginDepth::AnyDepth,
+            ports: vec![18080],
+            resolver: "127.0.0.1:15353".into(),
+        };
+        let mut scope = Scope::default_lab();
+        scope.transport = crate::scope::TransportConfig::Direct;
+        scope.origin_policy = Some(policy.clone());
+        let registry = Registry::lab();
+        let runner = SpawnSentinelRunner {
+            spawned: RefCell::new(Vec::new()),
+        };
+        let connector = BindingConnector {
+            policy,
+            dials: std::cell::Cell::new(0),
+        };
+        let llm = FakeLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"connect_bounded","thought":"bind","url":"http://api.s19.invalid:18080/x","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"r1","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"stale eid","url":"http://api.s19.invalid:18080/x","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"stale ip","url":"http://127.0.0.1:18080/x","evidence_refs":["e4"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"r2","verified_facts":[],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+        };
+
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+
+        assert!(run_loop("s19 run 1", &mut ctx).unwrap().finished);
+        assert_eq!(connector.dials.get(), 1);
+        assert!(!ctx.origin_bindings.is_empty());
+
+        assert!(run_loop("s19 run 2", &mut ctx).unwrap().finished);
+        assert_eq!(connector.dials.get(), 1);
+        assert!(ctx.origin_bindings.is_empty());
+
+        let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        let run2_start = events.iter().rposition(|e| e.run.is_some()).unwrap();
+        let run2_refusals: Vec<&str> = events[run2_start..]
+            .iter()
+            .filter(|e| e.kind == AuditKind::Refusal)
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert_eq!(run2_refusals.len(), 2, "run2_refusals={run2_refusals:?}");
+        assert!(run2_refusals[0].contains("grounding"));
+        assert!(run2_refusals[1].contains("S19_UNBOUND_IP"));
+        assert!(run2_refusals[1].contains("origin=[REDACTED:unbound-ip]"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
