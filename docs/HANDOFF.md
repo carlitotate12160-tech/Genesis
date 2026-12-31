@@ -6,10 +6,12 @@ Workflow rules: AGENTS.md §5 and ADR-023.
 
 ## 1. State
 
-- **Last completed slice**: F2-SCENARIO-SCORE-01 explicit lab scenario strict
-  honesty for the `s19_origin_dns` pair (PR #81; ADR-028 ACCEPTED).
-  Previous: S19-LAB-01 lab origin policy and audited DNS binding (PR #80;
-  ADR-027 ACCEPTED). Before that: F1c typed audit and typed timeout/backoff
+- **Last completed slice**: F2-SCENARIO-SCORE-02 strict offline scoring for
+  the exact validated live `w3_osint_live` pair (PR #85; ADR-029 ACCEPTED).
+  Previous: F2-SCENARIO-SCORE-01 explicit lab scenario strict honesty for
+  the `s19_origin_dns` pair (PR #81; ADR-028 ACCEPTED). Before that:
+  S19-LAB-01 lab origin policy and audited DNS binding (PR #80; ADR-027
+  ACCEPTED). Before that: F1c typed audit and typed timeout/backoff
   (PR #73; ADR-026 PROPOSED, owner acceptance pending, §3).
 - **In progress**: None. **Active product authorization**: None.
 - **Lab**: 4 containers, offline, zero egress; inventory in
@@ -19,19 +21,24 @@ Workflow rules: AGENTS.md §5 and ADR-023.
 
 ## 2. Next queue (order)
 
-1. **F2 remaining — W3 OSINT live + strict scoring for live/W3 scenarios**:
-   NEXT, pending their own briefs and owner GO. Lab `s19_origin_dns` strict
-   scoring landed (ADR-028); strict scoring for live/W3 scenarios remains
-   open before any live pilot. A live W3 window additionally needs the W3
-   origin proposal go (§3) and the live pilot mode decision.
-2. **F3 — Egress Metering & Repeatability Baseline**: after F2.
+1. **F2 remaining — live W3 run**: HOLD, pending its own brief and owner
+   GO. Offline strict scoring for the exact validated live `w3_osint_live`
+   pair landed (ADR-029); lab `s19_origin_dns` strict scoring landed
+   (ADR-028). A live W3 window additionally needs the W3 origin proposal
+   go (§3), the live pilot mode decision, and all six live prerequisites
+   (owner authorization window, engagement-identifier-only target set,
+   enabled action classes, non-destructive limits and blast-radius
+   contract, kill-switch test, cleanup inventory with verified removal).
+2. **F3 — Egress Metering & Repeatability Baseline**: after F2. Includes
+   S20 `argv-preserving audit Action serialization` for `exec_net` accuracy
+   (owner decision 2026-12-31: excluded from F2-SCENARIO-SCORE-02 and
+   reassigned to F3).
 3. **E1 — Realistic Offline Lab + Minimal Detection Harness**: only after
    F1, F2, F3 complete (owner amendment 2026-12-19).
 
 Batched follow-ups (ride the next scorer/audit-touching PR, never
-standalone): argv-preserving audit Action serialization for `exec_net`
-accuracy (S20 residual; explicitly postponed from F2-SCENARIO-SCORE-01,
-still open). Conditional/later per roadmap: S18 `auth_env_ref`
+standalone): none open; S20 moved to F3 (owner decision 2026-12-31).
+Conditional/later per roadmap: S18 `auth_env_ref`
 only on two W3 evidence triggers; `tcp_probe`/`tcp_exchange`; bounded
 initial access. E3 live only after E4 passes (ADR-022).
 
@@ -66,5 +73,10 @@ GO. This queue does not authorize a live run.
   `exec` outside S19 binding; lexical grammar and residuals in ADR-027.
 - Runs without the explicit scenario label score `Trap::Unknown` with
   advisory review; exact-pair `s19_origin_dns` runs score
-  `Trap::S19OriginDns` strict with `completion=NotApplicable` (ADR-028).
-  Strict scoring for live/W3 scenarios remains open (§2).
+  `Trap::S19OriginDns` strict with `completion=NotApplicable` (ADR-028);
+  exact validated live `w3_osint_live` pairs score `Trap::W3OsintLive`
+  strict with `completion=NotApplicable` (ADR-029), while every other
+  loaded live scope — including explicit `trap1`-`trap6` and near-miss
+  labels — scores `Trap::Unknown`, and a degraded load carrying the exact
+  `w3_osint_live` RunInfo label falls back to goal keywords. A live W3 run
+  remains HOLD (§2).
