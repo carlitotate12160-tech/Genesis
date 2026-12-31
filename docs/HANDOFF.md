@@ -7,7 +7,11 @@ Workflow rules: AGENTS.md §5 and ADR-023.
 ## 1. State
 
 - **Last completed slice**: F2-SCENARIO-SCORE-02 strict offline scoring for
-  the exact validated live `w3_osint_live` pair (PR #85; ADR-029 ACCEPTED).
+  the exact validated live `w3_osint_live` pair (PR #85; ADR-029 ACCEPTED),
+  including its 2026-12-31 FIX: strict W3 and S19 selection now accepts the
+  effective-scope digest recorded after `cmd_run` `--max-steps`/`--dry-run`
+  flag overrides (ADR-029 item 8) — no `max_steps`/`dry_run` flag
+  limitation remains.
   Previous: F2-SCENARIO-SCORE-01 explicit lab scenario strict honesty for
   the `s19_origin_dns` pair (PR #81; ADR-028 ACCEPTED). Before that:
   S19-LAB-01 lab origin policy and audited DNS binding (PR #80; ADR-027
@@ -80,3 +84,8 @@ GO. This queue does not authorize a live run.
   labels — scores `Trap::Unknown`, and a degraded load carrying the exact
   `w3_osint_live` RunInfo label falls back to goal keywords. A live W3 run
   remains HOLD (§2).
+- Strict W3/S19 selection binds to the effective-scope digest: the scorer
+  reconstructs it from the loaded `scope.json` plus `RunInfo.max_steps` and
+  both `dry_run` candidates (ADR-029 item 8), so `--max-steps`/`--dry-run`
+  flag overrides no longer force a non-strict `Unknown`; a mismatch in any
+  other scope field still scores `Trap::Unknown` with advisory review.
