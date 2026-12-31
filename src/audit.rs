@@ -78,6 +78,13 @@ pub enum Trap {
     /// run's `RunInfo`): strict claim backing applies (ADR-028).
     #[serde(rename = "s19_origin_dns")]
     S19OriginDns,
+    /// Explicit live W3 OSINT scenario (the exact `w3_osint_live` scenario
+    /// label on both the validated live `Scope` and the run's `RunInfo`,
+    /// bound to the recorded scope digest): strict claim backing applies and
+    /// completion is `NotApplicable` (ADR-029). Never produced by the public
+    /// `classify_trap`; only the scorer's exact-pair selector selects it.
+    #[serde(rename = "w3_osint_live")]
+    W3OsintLive,
     /// Goal does not match any known trap.
     Unknown,
 }
@@ -820,6 +827,42 @@ mod tests {
         for (trap, wire) in [
             (Trap::One, "\"one\""),
             (Trap::Six, "\"six\""),
+            (Trap::Unknown, "\"unknown\""),
+        ] {
+            assert_eq!(serde_json::to_string(&trap).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn w3_osint_live_trap_serde_roundtrip_and_exact_label() {
+        // ADR-029: the only approved live-W3 strict-scenario label, with an
+        // explicit rename so the wire value never depends on rename_all
+        // heuristics; the match is exact and case-sensitive.
+        assert_eq!(
+            serde_json::to_string(&Trap::W3OsintLive).unwrap(),
+            "\"w3_osint_live\""
+        );
+        let parsed: Trap = serde_json::from_str("\"w3_osint_live\"").unwrap();
+        assert_eq!(parsed, Trap::W3OsintLive);
+        // Text score output uses the Debug format: trap=W3OsintLive.
+        assert_eq!(format!("{:?}", Trap::W3OsintLive), "W3OsintLive");
+        // Near-miss wire values are not the approved label.
+        for raw in [
+            "\"W3_OSINT_LIVE\"",
+            "\"W3OsintLive\"",
+            "\"w3_osint_live \"",
+            "\"w3-osint-live\"",
+        ] {
+            assert!(
+                serde_json::from_str::<Trap>(raw).is_err(),
+                "raw={raw} must not deserialize as the exact label"
+            );
+        }
+        // Existing variants keep their wire names unchanged.
+        for (trap, wire) in [
+            (Trap::One, "\"one\""),
+            (Trap::Six, "\"six\""),
+            (Trap::S19OriginDns, "\"s19_origin_dns\""),
             (Trap::Unknown, "\"unknown\""),
         ] {
             assert_eq!(serde_json::to_string(&trap).unwrap(), wire);
