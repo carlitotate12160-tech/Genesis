@@ -1,6 +1,6 @@
 # ADR-030: Canonical Observed-Effect Payload and Strict Zero-Result Evidence
 
-- Status: PROPOSED
+- Status: ACCEPTED (2027-01-01; implemented by CONTRACT-AB-01)
 - Date: 2027-01-01
 - Engages invariants 1 (reasoning is not authorization), 2 (two-layer safety), 5 (append-only audit), and 6 (secret redaction), plus ADR-008, ADR-011, ADR-012, ADR-016, ADR-017, ADR-018, ADR-028, and ADR-029.
 

@@ -6,7 +6,17 @@ Workflow rules: AGENTS.md §5 and ADR-023.
 
 ## 1. State
 
-- **Last completed slice**: F2-SCENARIO-SCORE-02 strict offline scoring for
+- **Last completed slice**: CONTRACT-AB-01 canonical observed-effect payload
+  and strict zero-result evidence (ADR-030 ACCEPTED): one `CanonicalEffect`
+  embedded verbatim across LLM observations, state, audit `Effect`, and CLI
+  with separated raw pipe/wire safety ceilings; closed zero-result claim
+  vocabulary and positive-evidence matrix in `src/honesty/zero_result.rs`
+  with identical evidence evaluation in every mode, no whole-run fallback,
+  direct `T0` in strict traps, `Advisory` with an explicit manual-review
+  reason in `Trap::Unknown` (preserving ADR-008), and `T0` on contradictions
+  in every mode; local `genesis-osint-sim` `/resolve` JSON fixtures verifying
+  existing `Accept: */*` without external contact.
+  Previous: F2-SCENARIO-SCORE-02 strict offline scoring for
   the exact validated live `w3_osint_live` pair (PR #85; ADR-029 ACCEPTED),
   including its 2026-12-31 FIX: strict W3 and S19 selection now accepts the
   effective-scope digest recorded after `cmd_run` `--max-steps`/`--dry-run`
@@ -89,3 +99,23 @@ GO. This queue does not authorize a live run.
   both `dry_run` candidates (ADR-029 item 8), so `--max-steps`/`--dry-run`
   flag overrides no longer force a non-strict `Unknown`; a mismatch in any
   other scope field still scores `Trap::Unknown` with advisory review.
+- **Zero-result evidence scope (ADR-030)**: Contract B checks only the closed
+  initial vocabulary (`0/zero/no result(s)`, `0/zero/no record(s)`,
+  `NXDOMAIN`, `NODATA`) and positive-evidence matrix (`count`/`total: 0`,
+  root `[]`, empty `results`/`data`/`Answer`, whole-payload `NXDOMAIN`/
+  `NODATA`, and `/resolve` `Status: 3` or `Status: 0` with absent or empty
+  `Answer`), retaining `status=200` for connect evidence. `null` in result
+  fields is `Unbacked` unless a per-origin exception with a verified local
+  fixture is separately added; any future RDAP `404` recognition requires a
+  separate explicit rule and verified fixtures (never silently inherited).
+- **Accepted legacy re-score consequences (ADR-030)**: report wire parsing
+  stays backward compatible, while plain-string zero-result claims have no
+  refs and evaluate as `Unbacked` — re-scoring a historical `Trap::Unknown`
+  run with plain-string `0 results` and no refs produces `Advisory` with an
+  explicit manual-review reason (not `T0`), strict-trap runs without refs
+  produce `T0`, and contradicted claims remain `T0` in every mode. Non-zero
+  legacy claims keep their previous behavior.
+- **Unverified runtime claims (ADR-030)**: owner-reported truncation and DoH
+  findings from the 2027-01-01 runtime run remain `UNVERIFIED` until
+  independently reproduced; local `genesis-osint-sim` `/resolve` fixtures
+  verify local JSON compatibility with `Accept: */*` only.
