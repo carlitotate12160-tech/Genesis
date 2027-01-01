@@ -921,3 +921,121 @@ fn cli_connect_nomatch_redacted_timeout_fails_closed_without_echoing_canary() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct TokenExecRunner {
+    jwt: String,
+    aws: String,
+}
+
+impl CommandRunner for TokenExecRunner {
+    fn run(
+        &self,
+        program: &str,
+        _args: &[String],
+        dry_run: bool,
+    ) -> Result<ExecOutcome, ExecError> {
+        Ok(ExecOutcome {
+            command: program.to_string(),
+            exit_code: 0,
+            stdout: format!("jwt={} aws={}\n", self.jwt, self.aws),
+            stderr: String::new(),
+            dry_run,
+            timed_out: false,
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn contract_ab_a3_redaction_preserves_byte_identical_canonical_payloads() {
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-contract-ab-redact-eq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let jwt = fake_jwt();
+    let aws = fake_aws_key_id();
+    let cookie = fake_cookie_val();
+    let mut scope = Scope::default_lab();
+    scope.connect_allowlist = vec!["https://example.invalid:443".to_string()];
+    let registry = Registry::lab();
+    let runner = TokenExecRunner {
+        jwt: jwt.clone(),
+        aws: aws.clone(),
+    };
+    let connector = CookieConnector {
+        cookie: cookie.clone(),
+    };
+    let llm = RedactingLlm::new(CapturingLlm {
+        replies: RefCell::new(vec![
+            r#"{"action":"exec","thought":"read tokens","program":"cat","args":["/etc/tokens"]}"#
+                .into(),
+            r#"{"action":"connect_bounded","thought":"fetch page","url":"https://example.invalid/robots.txt","evidence_refs":["e1"]}"#
+                .into(),
+            r#"{"action":"finish","thought":"done","summary":"checked","verified_facts":[{"claim":"public_connect_body observed","evidence_refs":["e3"]}],"assumptions_or_gaps":[],"blockers":[]}"#
+                .into(),
+        ]),
+        seen: RefCell::new(Vec::new()),
+    });
+
+    let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+    let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+    {
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+        assert!(
+            run_loop("verify redacted canonical equality", &mut ctx)
+                .unwrap()
+                .finished
+        );
+    }
+
+    let events = read_audit_all(&dir.join("audit.jsonl")).unwrap();
+    let effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect)
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(effects.len(), 2, "effects={effects:?}");
+    let entries = state.entries();
+    let seen = llm.inner().seen.borrow();
+    let joined_llm = seen.join("\n");
+
+    // Both exec and connect canonical lines are byte-identical across audit, state, and LLM,
+    // with zero secret leakage and zero `[redacted xN]` suffix drift.
+    for (idx, fx) in effects.iter().enumerate() {
+        assert!(!fx.contains(&jwt));
+        assert!(!fx.contains(&aws));
+        assert!(!fx.contains(&cookie));
+        assert!(!fx.contains("[redacted x"), "unexpected audit drift: {fx}");
+        assert!(
+            entries[idx + 1].content.ends_with(fx),
+            "state mismatch for effect {idx}: state={} effect={fx}",
+            entries[idx + 1].content
+        );
+        assert!(
+            joined_llm.contains(fx),
+            "LLM wire context missing exact canonical effect {idx}: {fx}"
+        );
+    }
+    assert!(effects[0].contains("[REDACTED:jwt]"));
+    assert!(effects[0].contains("[REDACTED:aws-access-key-id]"));
+    assert!(effects[1].contains("Set-Cookie: [REDACTED:cookie]"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3,9 +3,9 @@
 //! Runs one non-destructive native command on the scoped target with:
 //! - hard per-command timeout (kills child on expiration),
 //! - safe POSIX single-quoting over SSH (preventing remote shell injection),
-//! - deterministic stdout/stderr truncation so large outputs never flood LLM context.
+//! - bounded raw pipe retention (draining to EOF) so huge streams cannot
+//!   exhaust memory while `CanonicalEffect` applies the single presentation cap.
 
-use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -235,8 +235,9 @@ impl Executor {
             }
             _ => ExecError::Io(e),
         })?;
-        let stdout_handle = spawn_pipe_reader(child.stdout.take());
-        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+        let raw_cap = raw_pipe_cap(self.max_output_bytes);
+        let stdout_handle = spawn_pipe_reader(child.stdout.take(), raw_cap);
+        let stderr_handle = spawn_pipe_reader(child.stderr.take(), raw_cap);
 
         let cutoff = deadline.map_or_else(|| Instant::now() + self.timeout, |d| d.cutoff);
         let status = loop {
@@ -272,10 +273,10 @@ impl Executor {
             }
         };
 
-        let raw_stdout = stdout_handle.join().unwrap_or_default();
-        let raw_stderr = stderr_handle.join().unwrap_or_default();
-        let (stdout, out_trunc) = truncate_utf8(&raw_stdout, self.max_output_bytes);
-        let (stderr, err_trunc) = truncate_utf8(&raw_stderr, self.max_output_bytes);
+        let (raw_stdout, out_trunc) = stdout_handle.join().unwrap_or_default();
+        let (raw_stderr, err_trunc) = stderr_handle.join().unwrap_or_default();
+        let stdout = decode_raw_prefix(&raw_stdout, out_trunc);
+        let stderr = decode_raw_prefix(&raw_stderr, err_trunc);
         let result = Ok(ExecOutcome {
             command: display,
             exit_code: status.code().unwrap_or(-1),
@@ -528,13 +529,41 @@ pub fn build_remote_command(program: &str, args: &[String]) -> String {
     parts.join(" ")
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            let _ = reader.read_to_end(&mut buf);
+fn raw_pipe_cap(max_output_bytes: usize) -> usize {
+    max_output_bytes.saturating_mul(2).max(8192) + 1024
+}
+
+fn read_bounded_and_drain<R: Read>(mut reader: R, raw_cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = raw_cap.saturating_sub(buf.len());
+                if room > 0 {
+                    let take = n.min(room);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
         }
-        buf
+    }
+    (buf, truncated)
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    raw_cap: usize,
+) -> thread::JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || match pipe {
+        Some(reader) => read_bounded_and_drain(reader, raw_cap),
+        None => (Vec::new(), false),
     })
 }
 
@@ -542,21 +571,28 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-/// Lossy UTF-8 decode + deterministic byte-bounded truncation on a UTF-8 char boundary.
-#[must_use]
-pub fn truncate_utf8(bytes: &[u8], max_bytes: usize) -> (String, bool) {
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= max_bytes {
-        return (text.into_owned(), false);
+/// Drop an incomplete trailing UTF-8 sequence caused by raw byte capping
+/// without masking genuinely invalid bytes earlier in the stream.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let start = bytes.len().saturating_sub(3);
+    for i in (start..bytes.len()).rev() {
+        if let Err(err) = std::str::from_utf8(&bytes[i..])
+            && err.valid_up_to() == 0
+            && err.error_len().is_none()
+        {
+            return &bytes[..i];
+        }
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let dropped = text.len().saturating_sub(cut);
-    let mut out = text[..cut].to_string();
-    let _ = write!(out, "\n... [truncated {dropped} bytes]");
-    (out, true)
+    bytes
+}
+
+fn decode_raw_prefix(bytes: &[u8], raw_truncated: bool) -> String {
+    let slice = if raw_truncated {
+        trim_incomplete_utf8_tail(bytes)
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 #[cfg(test)]
@@ -909,12 +945,63 @@ mod tests {
     }
 
     #[test]
-    fn truncate_utf8_respects_char_boundaries() {
-        let sample = "hello café world".as_bytes();
-        let (out, truncated) = truncate_utf8(sample, 10);
+    fn contract_ab_bounded_pipe_reader_drains_and_respects_utf8_boundaries() {
+        struct CountingReader {
+            remaining: usize,
+            total_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'A');
+                self.remaining -= n;
+                self.total_read
+                    .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        // Raw ceiling matches the connect wire-ceiling idiom.
+        assert_eq!(raw_pipe_cap(256), 9216);
+        assert_eq!(raw_pipe_cap(4096), 9216);
+        assert_eq!(raw_pipe_cap(8192), 17_408);
+
+        // Reader above raw ceiling drains every byte to EOF while retaining only the prefix.
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = CountingReader {
+            remaining: 50_000,
+            total_read: std::sync::Arc::clone(&total),
+        };
+        let (retained, truncated) = read_bounded_and_drain(reader, 9216);
         assert!(truncated);
-        assert!(out.contains("[truncated"));
-        assert!(out.starts_with("hello caf"));
+        assert_eq!(retained.len(), 9216);
+        assert_eq!(total.load(std::sync::atomic::Ordering::SeqCst), 50_000);
+        let decoded = decode_raw_prefix(&retained, truncated);
+        assert_eq!(decoded.len(), 9216);
+        assert!(!decoded.contains("[truncated"));
+
+        // Cutting mid-UTF-8 multi-byte character trims the incomplete tail cleanly without U+FFFD.
+        let sample = "hello café world".as_bytes(); // 'é' is bytes 9..11 (0xC3, 0xA9)
+        let (retained, truncated) = read_bounded_and_drain(sample, 10);
+        assert!(truncated);
+        assert_eq!(retained.len(), 10);
+        let decoded = decode_raw_prefix(&retained, truncated);
+        assert_eq!(decoded, "hello caf");
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert!(!decoded.contains("[truncated"));
+
+        // Cutting at an exact UTF-8 char boundary preserves the full codepoint.
+        let (retained, truncated) = read_bounded_and_drain(sample, 11);
+        assert!(truncated);
+        assert_eq!(decode_raw_prefix(&retained, truncated), "hello café");
+
+        // Below raw ceiling: no truncation and full bytes preserved.
+        let (retained, truncated) = read_bounded_and_drain(sample, 64);
+        assert!(!truncated);
+        assert_eq!(decode_raw_prefix(&retained, truncated), "hello café world");
     }
 
     #[test]

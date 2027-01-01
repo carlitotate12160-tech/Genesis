@@ -1190,3 +1190,77 @@ fn s17_lab_connect_records_literal_peer_addr_and_live_guard_refuses_loopback() {
     );
     let _ = std::fs::remove_dir_all(&bad_target_dir);
 }
+
+#[test]
+fn contract_ab_a2_real_connect_canonical_cap_without_parser_precap() {
+    use std::io::{Read, Write};
+
+    let body_text = format!("PREFIX_MARKER_{}_SUFFIX_BEYOND_CAP", "Z".repeat(1500));
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_text.len(),
+        body_text
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let resp_bg = response.clone();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(resp_bg.as_bytes());
+                let _ = conn.flush();
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/large-below-wire-cap");
+
+    // 1. Library connect_bounded with max_output_bytes=256 does NOT parser-precap the body.
+    let mut scope = genesis::scope::Scope::default_lab();
+    scope.transport = genesis::scope::TransportConfig::Direct;
+    scope.max_output_bytes = 256;
+    scope.connect_allowlist = vec![origin.clone()];
+    let outcome = genesis::connect::connect_bounded(&scope, &url, false).unwrap();
+    assert_eq!(outcome.status, 200);
+    assert!(
+        !outcome.truncated,
+        "1500-byte body is below the 9216-byte raw wire ceiling"
+    );
+    assert_eq!(outcome.body, body_text);
+    assert!(!outcome.body.contains("[truncated "));
+
+    // 2. Real `genesis connect` CLI applies the single canonical cap at 256 bytes across CLI, state, and audit.
+    let dir = fresh_dir("contract-ab-a2");
+    scope.save(&dir.join("scope.json")).unwrap();
+    let out = run_connect(&dir, &url, false);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    assert!(
+        cli_line.len() <= 256,
+        "CLI line exceeded canonical cap 256: len={} line={cli_line}",
+        cli_line.len()
+    );
+    assert!(cli_line.contains("truncated=true"), "line={cli_line}");
+    assert!(cli_line.ends_with("..."), "line={cli_line}");
+    assert!(!cli_line.contains("[truncated "), "line={cli_line}");
+    assert!(!cli_line.contains("SUFFIX_BEYOND_CAP"), "line={cli_line}");
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    let effect = events
+        .iter()
+        .find(|e| e.kind == genesis::audit::AuditKind::Effect)
+        .expect("connect effect");
+    assert_eq!(effect.detail, cli_line);
+
+    let state = genesis::state::State::open(&dir.join("state.jsonl")).unwrap();
+    assert_eq!(state.entries().last().unwrap().content, cli_line);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

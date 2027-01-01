@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::audit::{AuditError, AuditKind, AuditLog, TimeoutAudit, TimeoutPhase};
 use crate::effect::{
-    connect_action_line_with_keys, connect_effect_summary, connect_state_prefix_with_keys,
+    CanonicalEffect, connect_action_line_with_keys, connect_state_prefix_with_keys,
 };
 use crate::http::{
     HttpError, build_request, is_redirect, parse_response_for_connect, resolve_location,
@@ -384,17 +384,18 @@ impl ConnectAuditSink for RunAuditSink<'_> {
             .map(<[String]>::to_vec)
             .or_else(|| has_url_query(&hop.url).then(|| query_keys(&hop.url)));
         let action_line = connect_action_line_with_keys(strip_url_query(&hop.url), keys.as_deref());
-        let effect = connect_effect_summary(hop, self.max_output_bytes);
+        let effect = CanonicalEffect::from_connect(hop, self.max_output_bytes);
         let state_line = format!(
-            "{} {effect}",
-            connect_state_prefix_with_keys(&redacted_url_display(&hop.url), keys.as_deref())
+            "{} {}",
+            connect_state_prefix_with_keys(&redacted_url_display(&hop.url), keys.as_deref()),
+            effect.as_str()
         );
         self.audit.append(AuditKind::Action, &action_line)?;
         let entry = self
             .state
             .add(Provenance::Observed, &state_line)
             .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
-        self.audit.append_effect(&effect, Some(&entry.id))?;
+        self.audit.append_effect(effect.as_str(), Some(&entry.id))?;
         Ok(())
     }
 }
@@ -1242,9 +1243,8 @@ fn dispatch_and_parse_hop(
         }
         Err(other) => return Err(other),
     };
-    let (parsed, redirect_location) =
-        parse_response_for_connect(current, &wire.raw, scope.max_output_bytes, wire.eof)
-            .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
+    let (parsed, redirect_location) = parse_response_for_connect(current, &wire.raw, wire.eof)
+        .map_err(|he| sanitize_http_error(he, Some(&current.origin)))?;
     if let Some(p) = pacer {
         p.record_response_status(&current.origin, parsed.0);
     }
@@ -3786,5 +3786,66 @@ mod tests {
         assert!(matches!(err, ConnectError::ResponseTimeout(2)));
         assert_eq!(pacer.backoff_level("http://api.s19.invalid:18080"), 2);
         assert_eq!(pacer.backoff_level("http://127.0.0.1:18080"), 0);
+    }
+
+    #[test]
+    fn contract_ab_a4_build_request_keeps_accept_any_and_hop_uses_canonical() {
+        let u = parse_http_url(
+            "http://127.0.0.1:18090/resolve?name=nodata.lab-example.invalid&type=TXT",
+        )
+        .unwrap();
+        let req = build_request(&u);
+        assert!(
+            req.contains("Accept: */*\r\n"),
+            "build_request must preserve Accept: */* unchanged: {req}"
+        );
+        assert!(
+            req.starts_with("GET /resolve?name=nodata.lab-example.invalid&type=TXT HTTP/1.1\r\n"),
+            "req: {req}"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("genesis-contract-ab-hop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+        let hop = ConnectOutcome {
+            url: "http://127.0.0.1:18090/start?[query-redacted]".to_string(),
+            final_url: "http://127.0.0.1:18090/start?[query-redacted]".to_string(),
+            origin: "http://127.0.0.1:18090".to_string(),
+            hops: Vec::new(),
+            status: 302,
+            status_line: "HTTP/1.1 302 Found".to_string(),
+            headers: "Location: http://127.0.0.1:18090/next".to_string(),
+            body: "B".repeat(500),
+            truncated: false,
+            dry_run: false,
+            peer_addr: None,
+            binding_evidence_ids: Vec::new(),
+        };
+        let expected = CanonicalEffect::from_connect(&hop, 256);
+        assert!(expected.is_truncated());
+        assert!(expected.as_str().len() <= 256);
+        {
+            let mut sink = RunAuditSink {
+                audit: &mut audit,
+                state: &mut state,
+                max_output_bytes: 256,
+            };
+            sink.on_hop_query(&hop, Some(&["q".to_string()])).unwrap();
+        }
+        let events = crate::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        let effect = events.iter().find(|e| e.kind == AuditKind::Effect).unwrap();
+        assert_eq!(effect.detail, expected.as_str());
+        assert!(
+            state
+                .entries()
+                .last()
+                .unwrap()
+                .content
+                .ends_with(expected.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

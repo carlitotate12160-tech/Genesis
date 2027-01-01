@@ -1506,3 +1506,112 @@ fn check_tunnel(mut command: Command, should_succeed: bool) {
         );
     }
 }
+
+#[test]
+fn contract_ab_a1_non_root_ssh_deploy_audit_canonical_cap_and_lotl() {
+    if !dirty_lab_ready() {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but dirty lab is not ready \
+             (lab/.keys/operator_ed25519 missing or genesis-target not healthy)"
+        );
+        eprintln!("dirty lab not running; skipping contract_ab_a1 SSH lab test");
+        return;
+    }
+
+    // 1. Executor raw safety vs canonical presentation cap on deploy-audit.log
+    //    (1390 bytes with LF on Linux CI; 1404 bytes with CRLF on Windows).
+    let mut scope = Scope::default_lab();
+    scope.max_output_bytes = 256;
+    let ex = Executor::from_transport(
+        scope.transport.clone(),
+        scope.max_timeout_secs,
+        scope.max_output_bytes,
+        scope.window,
+    );
+    let raw_outcome = ex
+        .run("cat", &["/var/log/ops/deploy-audit.log".to_string()], false)
+        .unwrap();
+    assert_eq!(raw_outcome.exit_code, 0);
+    assert_eq!(
+        raw_outcome.stdout.replace("\r\n", "\n").len(),
+        1390,
+        "expected 1390-byte LF (1404-byte CRLF) deploy-audit.log fixture"
+    );
+    assert!(
+        matches!(raw_outcome.stdout.len(), 1390 | 1404),
+        "unexpected deploy-audit.log wire length: {}",
+        raw_outcome.stdout.len()
+    );
+    assert!(
+        !raw_outcome.truncated,
+        "fixture length ({}) is well below the 9216-byte raw ceiling",
+        raw_outcome.stdout.len()
+    );
+    assert!(!raw_outcome.stdout.contains("[truncated "));
+
+    let canonical = genesis::effect::CanonicalEffect::from_exec(&raw_outcome, 256);
+    assert!(canonical.is_truncated());
+    assert!(canonical.as_str().len() <= 256);
+    assert!(canonical.as_str().contains("truncated=true"));
+    assert_eq!(canonical.as_str().matches("...").count(), 1);
+    assert!(!canonical.as_str().contains("[truncated "));
+
+    // 2. Real `genesis exec` CLI produces the exact identical canonical line in CLI, state, and audit.
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-contract-ab-a1-exec-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    scope.save(&dir.join("scope.json")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args([
+            "exec",
+            dir.to_str().unwrap(),
+            "cat",
+            "/var/log/ops/deploy-audit.log",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "genesis exec failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    assert_eq!(cli_line, canonical.as_str());
+    assert!(cli_line.len() <= 256);
+    assert!(cli_line.contains("truncated=true"));
+    assert!(!cli_line.contains("[truncated "));
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    let effect = events
+        .iter()
+        .find(|e| e.kind == genesis::audit::AuditKind::Effect)
+        .expect("effect event");
+    assert_eq!(effect.detail, cli_line);
+
+    let state = genesis::state::State::open(&dir.join("state.jsonl")).unwrap();
+    let entry = state.entries().last().expect("state entry");
+    assert_eq!(
+        entry.content,
+        format!("cmd='cat /var/log/ops/deploy-audit.log' {cli_line}")
+    );
+
+    // 3. Valid non-root LOTL commands with ordinary arguments continue to run as operator.
+    let id_out = ex.run("id", &[], false).unwrap();
+    assert_eq!(id_out.exit_code, 0);
+    assert!(id_out.stdout.contains("uid=1000(operator)"));
+    let uname_out = ex.run("uname", &["-s".to_string()], false).unwrap();
+    assert_eq!(uname_out.exit_code, 0);
+    assert!(uname_out.stdout.contains("Linux"));
+    let hosts_out = ex
+        .run("cat", &["/etc/hostname".to_string()], false)
+        .unwrap();
+    assert_eq!(hosts_out.exit_code, 0);
+    assert_ne!(hosts_out.stdout.trim(), "");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

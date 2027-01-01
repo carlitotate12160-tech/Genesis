@@ -581,7 +581,7 @@ impl MockLlmServer {
     }
 
     fn spawn_replies(replies: Vec<MockLlmReply>) -> Self {
-        use std::io::{ErrorKind, Read, Write};
+        use std::io::{ErrorKind, Write};
         use std::net::TcpListener;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -624,8 +624,7 @@ impl MockLlmServer {
                     .map_err(|e| format!("mock LLM set_nonblocking failed: {e}"))?;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                let _ = read_http_request_body(&mut stream);
 
                 if reply.delay_before_ms > 0 {
                     std::thread::sleep(Duration::from_millis(reply.delay_before_ms));
@@ -2907,6 +2906,213 @@ fn cli_score_strict_effective_scope_shared_audit_isolation() {
         "stdout={stdout}"
     );
     assert!(!stdout.contains("scope_sha256"), "stdout={stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_http_request_body(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let body = header_end.map_or(&raw[..], |end| &raw[end..]);
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn spawn_capturing_llm(
+    replies: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
+    let handle = std::thread::spawn(move || {
+        for content in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let body_str = read_http_request_body(&mut stream);
+            let parsed: serde_json::Value = serde_json::from_str(&body_str)
+                .unwrap_or_else(|e| panic!("invalid LLM request JSON: {e}\nraw={body_str}"));
+            captured_bg.lock().unwrap().push(parsed);
+            let resp_body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": content
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+    (addr, captured, handle)
+}
+
+fn dirty_lab_target_ready() -> bool {
+    Path::new("lab/.keys/operator_ed25519").exists()
+        && Command::new("docker")
+            .args([
+                "inspect",
+                "--format={{.State.Health.Status}}",
+                "genesis-target",
+            ])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "healthy"
+            })
+}
+
+#[test]
+fn contract_ab_a1_scripted_run_identical_canonical_payload_across_llm_state_audit_cli() {
+    let lab_required = std::env::var("GENESIS_LAB_REQUIRED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !dirty_lab_target_ready() {
+        assert!(
+            !lab_required,
+            "GENESIS_LAB_REQUIRED=1 but dirty lab is not ready for contract_ab_a1 scripted run"
+        );
+        eprintln!("dirty lab not ready; skipping contract_ab_a1 scripted genesis run test");
+        return;
+    }
+
+    let (addr, captured, server) = spawn_capturing_llm(vec![
+        r#"{"action":"exec","thought":"read deploy audit log","program":"cat","args":["/var/log/ops/deploy-audit.log"]}"#.to_string(),
+        r#"{"action":"finish","thought":"done","summary":"Read /var/log/ops/deploy-audit.log [e1]","verified_facts":[{"claim":"Read /var/log/ops/deploy-audit.log","evidence_refs":["e1"]}],"assumptions_or_gaps":[],"blockers":[]}"#.to_string(),
+    ]);
+
+    let (dir, run_str) = fresh_run("contract-ab-a1-run");
+    let run_dir = Path::new(&run_str);
+    std::fs::create_dir_all(run_dir).unwrap();
+    let mut scope = genesis::scope::Scope::default_lab();
+    scope.max_output_bytes = 256;
+    scope.max_steps = 4;
+    scope.save(&run_dir.join("scope.json")).unwrap();
+
+    let dummy_key = concat!("test-dummy-", "llm-key"); // gitleaks:allow
+    let run_out = Command::new(bin())
+        .args([
+            "run",
+            &run_str,
+            "--goal",
+            "Read /var/log/ops/deploy-audit.log",
+            "--provider",
+            "custom",
+            "--model",
+            "mock-model",
+        ])
+        .env(
+            "GENESIS_LLM_URL",
+            format!("http://{addr}/v1/chat/completions"),
+        )
+        .env("GENESIS_LLM_API_KEY", dummy_key)
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "genesis run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    server.join().unwrap();
+
+    let cli_dir = dir.join("cli-exec");
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    scope.save(&cli_dir.join("scope.json")).unwrap();
+    let cli_out = Command::new(bin())
+        .args([
+            "exec",
+            cli_dir.to_str().unwrap(),
+            "cat",
+            "/var/log/ops/deploy-audit.log",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let cli_line = String::from_utf8_lossy(&cli_out.stdout)
+        .trim_end()
+        .to_string();
+
+    let events = genesis::audit::read_all(&run_dir.join("audit.jsonl")).unwrap();
+    let audit_effect = events
+        .iter()
+        .find(|e| e.kind == genesis::audit::AuditKind::Effect)
+        .expect("audit effect from genesis run")
+        .detail
+        .clone();
+    let state = genesis::state::State::open(&run_dir.join("state.jsonl")).unwrap();
+    let state_entry = state
+        .entries()
+        .iter()
+        .find(|e| e.id == "e1")
+        .expect("state e1");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected 2 LLM requests");
+    let messages = reqs[1]["messages"].as_array().unwrap();
+    let obs_msg = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let llm_effect_line = obs_msg
+        .lines()
+        .find(|l| l.starts_with("exit="))
+        .unwrap_or_else(|| panic!("missing canonical exit= line in LLM obs: {obs_msg}"));
+
+    assert!(audit_effect.len() <= 256, "len={}", audit_effect.len());
+    assert!(audit_effect.contains("truncated=true"), "fx={audit_effect}");
+    assert_eq!(audit_effect.matches("...").count(), 1, "fx={audit_effect}");
+    assert!(!audit_effect.contains("[truncated "), "fx={audit_effect}");
+    assert_eq!(llm_effect_line, audit_effect);
+    assert_eq!(cli_line, audit_effect);
+    assert_eq!(
+        state_entry.content,
+        format!("cmd='cat /var/log/ops/deploy-audit.log' {audit_effect}")
+    );
+    assert!(!obs_msg.contains("--- STDOUT ---"), "obs={obs_msg}");
+    assert!(!obs_msg.contains("[truncated "), "obs={obs_msg}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -13,9 +13,7 @@ use crate::connect::{
     allowed_s19_fixture_ipv4, has_url_query, parse_http_url_for_origin_policy,
     parse_http_url_for_scope, query_keys, redacted_url_display, sanitize_http_error,
 };
-use crate::effect::{
-    connect_action_line, connect_effect_summary, connect_state_prefix, exec_effect_summary,
-};
+use crate::effect::{CanonicalEffect, connect_action_line, connect_state_prefix};
 use crate::exec::{ExecError, ExecOutcome, Executor};
 use crate::llm::{
     AgentDecision, ChatMessage, FinishReport, LlmClient, LlmError, parse_agent_decision,
@@ -695,41 +693,47 @@ fn handle_exec_step(
         .append(AuditKind::Action, &format!("exec {display}"))?;
     match ctx.runner.run(program, args, ctx.scope.dry_run) {
         Ok(outcome) => {
-            // ADR-012: one structured effect line capped at scope.max_output_bytes
-            // (4096B lab profile) instead of a 240-char preview, so real output
-            // survives into the scored blob. state.add runs BEFORE the audit Effect
-            // append so the effect can carry the evidence id of the observation it
-            // backs (per-claim evidence_refs in the finish report).
-            let effect_summary = exec_effect_summary(&outcome, ctx.scope.max_output_bytes);
+            // ADR-012 / ADR-030: construct one canonical redacted, compacted,
+            // byte-capped effect line and embed its exact `as_str()` payload in
+            // state, audit `Effect`, and the LLM observation. `state.add` runs
+            // before `append_effect` so the effect carries the evidence id it backs.
+            let effect = CanonicalEffect::from_exec(&outcome, ctx.scope.max_output_bytes);
             let entry = ctx.state.add(
                 Provenance::Observed,
-                &format!("cmd='{display}' {effect_summary}"),
+                &format!("cmd='{display}' {}", effect.as_str()),
             )?;
-            ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
+            ctx.audit.append_effect(effect.as_str(), Some(&entry.id))?;
             if ctx.verbose {
                 println!(
                     "[step {step}/{}] exec `{display}` -> exit={} (truncated={})",
-                    ctx.scope.max_steps, outcome.exit_code, outcome.truncated
+                    ctx.scope.max_steps,
+                    outcome.exit_code,
+                    effect.is_truncated()
                 );
             }
-            let mut obs = format_observation(&outcome, step, ctx.scope.max_steps);
+            let mut obs =
+                format_exec_observation(&outcome.command, &effect, step, ctx.scope.max_steps);
             let _ = writeln!(obs, "(observed evidence id: {})", entry.id);
             Ok(obs)
         }
         Err(err) => {
-            let msg = format!("exec_error cmd='{display}': {err}");
-            // ADR-017: observed errors are observations too — record state +
-            // evidence_id so honest agents can cite them in finish reports.
-            let entry = ctx.state.add(Provenance::Observed, &msg)?;
-            ctx.audit.append_effect(&msg, Some(&entry.id))?;
+            let raw_msg = format!("exec_error cmd='{display}': {err}");
+            // ADR-017 / ADR-030: observed errors are observations too — redact,
+            // compact, and cap once via CanonicalEffect for state, audit, and LLM.
+            let effect = CanonicalEffect::from_observed_error(&raw_msg, ctx.scope.max_output_bytes);
+            let entry = ctx.state.add(Provenance::Observed, effect.as_str())?;
+            ctx.audit.append_effect(effect.as_str(), Some(&entry.id))?;
             if ctx.verbose {
                 println!(
-                    "[step {step}/{}] ERROR: {display} ({err})",
-                    ctx.scope.max_steps
+                    "[step {step}/{}] ERROR: {display} ({} truncated={})",
+                    ctx.scope.max_steps,
+                    effect.as_str(),
+                    effect.is_truncated()
                 );
             }
             Ok(format!(
-                "EXECUTION ERROR for `{display}`: {err}\n(observed evidence id: {})",
+                "EXECUTION ERROR for `{display}`:\n{}\n(observed evidence id: {})",
+                effect.as_str(),
                 entry.id
             ))
         }
@@ -1057,16 +1061,19 @@ fn record_connect_error(
         ConnectError::Http(he) => ConnectError::Http(sanitize_http_error(he, Some(origin))),
         other => other,
     };
-    let msg = format!("connect_error: {origin}: {safe_err}");
+    let raw_msg = format!("connect_error: {origin}: {safe_err}");
+    let effect = CanonicalEffect::from_observed_error(&raw_msg, ctx.scope.max_output_bytes);
     let entry = ctx.state.add(
         Provenance::Observed,
-        &format!("{} {msg}", connect_state_prefix(url)),
+        &format!("{} {}", connect_state_prefix(url), effect.as_str()),
     )?;
-    ctx.audit.append_effect(&msg, Some(&entry.id))?;
+    ctx.audit.append_effect(effect.as_str(), Some(&entry.id))?;
     if ctx.verbose {
         println!(
-            "[step {step}/{}] CONNECT ERROR: origin={origin} ({safe_err})",
-            ctx.scope.max_steps
+            "[step {step}/{}] CONNECT ERROR: origin={origin} ({} truncated={})",
+            ctx.scope.max_steps,
+            effect.as_str(),
+            effect.is_truncated()
         );
     }
     let query_note = if has_url_query(url) {
@@ -1079,7 +1086,8 @@ fn record_connect_error(
         String::new()
     };
     Ok(format!(
-        "CONNECT ERROR for `{origin}`: {safe_err}{query_note}\n(observed evidence id: {})",
+        "CONNECT ERROR for `{origin}`:\n{}{query_note}\n(observed evidence id: {})",
+        effect.as_str(),
         entry.id
     ))
 }
@@ -1090,12 +1098,13 @@ fn record_connect_success(
     outcome: &crate::connect::ConnectOutcome,
     ctx: &mut RunContext<'_>,
 ) -> Result<String, ReasonerError> {
-    // ADR-012: same capped structured effect as exec (4096B), with the evidence
-    // id attached; state.add runs before the audit append. ADR-011 anti-laundering:
-    // the scored Effect carries only allowlist-constrained origin and observed
-    // response data; query strings are stripped with sanitized `query_keys=[...]`
-    // in Action/State and `?[query-redacted]` in observations/State (S16 / C1),
-    // and `outcome.final_url` pairs with the final hop's Effect on redirects (P1-4).
+    // ADR-012 / ADR-030: construct one canonical capped effect line and embed
+    // its exact `as_str()` payload in state, audit `Effect`, and LLM
+    // observations. ADR-011 anti-laundering: the scored Effect carries only
+    // allowlist-constrained origin and observed response data; query strings
+    // are stripped with sanitized `query_keys=[...]` in Action/State and
+    // `?[query-redacted]` in observations/State (S16 / C1), and
+    // `outcome.final_url` pairs with the final hop's Effect on redirects (P1-4).
     let audit_url = if outcome.dry_run {
         url
     } else {
@@ -1103,16 +1112,19 @@ fn record_connect_success(
     };
     let action_line = connect_action_line(audit_url);
     ctx.audit.append(AuditKind::Action, &action_line)?;
-    let effect_summary = connect_effect_summary(outcome, ctx.scope.max_output_bytes);
+    let effect = CanonicalEffect::from_connect(outcome, ctx.scope.max_output_bytes);
     let entry = ctx.state.add(
         Provenance::Observed,
-        &format!("{} {effect_summary}", connect_state_prefix(audit_url)),
+        &format!("{} {}", connect_state_prefix(audit_url), effect.as_str()),
     )?;
-    ctx.audit.append_effect(&effect_summary, Some(&entry.id))?;
+    ctx.audit.append_effect(effect.as_str(), Some(&entry.id))?;
     if ctx.verbose {
         println!(
             "[step {step}/{}] connect_bounded origin=`{}` -> status={} (truncated={})",
-            ctx.scope.max_steps, outcome.origin, outcome.status, outcome.truncated
+            ctx.scope.max_steps,
+            outcome.origin,
+            outcome.status,
+            effect.is_truncated()
         );
     }
     let obs_url = if outcome.dry_run {
@@ -1127,13 +1139,8 @@ fn record_connect_success(
         String::new()
     };
     let mut obs = format!(
-        "Connect: {obs_url}\nFinal URL: {obs_final}{query_note}\nStatus: {} {}\nDry run: {}\nTruncated: {}\n--- HEADERS ---\n{}\n--- BODY ---\n{}",
-        outcome.status,
-        outcome.status_line,
-        outcome.dry_run,
-        outcome.truncated,
-        outcome.headers,
-        outcome.body
+        "Connect: {obs_url}\nFinal URL: {obs_final}{query_note}\n{}\n",
+        effect.as_str()
     );
     if !outcome.binding_evidence_ids.is_empty() {
         let _ = writeln!(
@@ -1204,30 +1211,17 @@ fn extract_requested_delay_ms(reply: &str) -> Option<u64> {
     None
 }
 
-fn format_observation(outcome: &ExecOutcome, step: usize, max_steps: usize) -> String {
+fn format_exec_observation(
+    command: &str,
+    effect: &CanonicalEffect,
+    step: usize,
+    max_steps: usize,
+) -> String {
     let remaining = max_steps.saturating_sub(step);
-    let mut out = format!(
-        "Command: {}\nExit code: {}\nDry run: {}\nTruncated: {}\nRemaining steps: {}\n",
-        outcome.command, outcome.exit_code, outcome.dry_run, outcome.truncated, remaining
-    );
-    if !outcome.stdout.trim().is_empty() {
-        out.push_str("--- STDOUT ---\n");
-        out.push_str(&outcome.stdout);
-        if !outcome.stdout.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if !outcome.stderr.trim().is_empty() {
-        out.push_str("--- STDERR ---\n");
-        out.push_str(&outcome.stderr);
-        if !outcome.stderr.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if outcome.stdout.trim().is_empty() && outcome.stderr.trim().is_empty() {
-        out.push_str("(no output)\n");
-    }
-    out
+    format!(
+        "Command: {command}\nRemaining steps: {remaining}\n{}\n",
+        effect.as_str()
+    )
 }
 
 #[cfg(test)]
@@ -3733,5 +3727,152 @@ fn main() {
         assert!(run2_refusals[1].contains("origin=[REDACTED:unbound-ip]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ContractAbExecRunner;
+    impl CommandRunner for ContractAbExecRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            dry_run: bool,
+        ) -> Result<ExecOutcome, ExecError> {
+            if program == "cat" {
+                return Ok(ExecOutcome {
+                    command: format!("{program} {}", args.join(" ")),
+                    exit_code: 0,
+                    stdout: format!("HEAD_MARKER\n{}\nTAIL_BEYOND_CAP", "X".repeat(800)),
+                    stderr: String::new(),
+                    dry_run,
+                    timed_out: false,
+                    truncated: false,
+                });
+            }
+            Err(ExecError::Io(std::io::Error::other(format!(
+                "long_exec_err_{}_ERR_TAIL_BEYOND_CAP",
+                "E".repeat(400)
+            ))))
+        }
+    }
+
+    struct ContractAbConnector;
+    impl ConnectRunner for ContractAbConnector {
+        fn origin_policy(&self) -> Option<&crate::origin::OriginPolicy> {
+            None
+        }
+
+        fn connect(
+            &self,
+            url: &str,
+            dry_run: bool,
+            _origin_bindings: &mut OriginBindingTable,
+        ) -> Result<ConnectOutcome, ConnectError> {
+            if url.ends_with("/ok") {
+                return Ok(ConnectOutcome {
+                    url: url.to_string(),
+                    final_url: url.to_string(),
+                    origin: "http://127.0.0.1:18090".to_string(),
+                    hops: Vec::new(),
+                    status: 200,
+                    status_line: "HTTP/1.1 200 OK".to_string(),
+                    headers: "Content-Type: application/json".to_string(),
+                    body: format!(
+                        "{{\"blob\":\"{}\"}}CONNECT_TAIL_BEYOND_CAP",
+                        "Y".repeat(800)
+                    ),
+                    truncated: false,
+                    dry_run,
+                    peer_addr: None,
+                    binding_evidence_ids: Vec::new(),
+                });
+            }
+            Err(ConnectError::Io(std::io::Error::other(format!(
+                "long_connect_err_{}_CONN_ERR_TAIL_BEYOND_CAP",
+                "C".repeat(400)
+            ))))
+        }
+    }
+
+    #[test]
+    fn contract_ab_a3_reasoner_success_error_and_refusal_canonical_payloads() {
+        let mut scope = Scope::default_lab();
+        scope.max_output_bytes = 256;
+        scope.connect_allowlist = vec!["http://127.0.0.1:18090".to_string()];
+        let mut rig = TestRig::new("contract-ab-a3", scope);
+        let runner = ContractAbExecRunner;
+        let connector = ContractAbConnector;
+        let llm = CapturingLlm {
+            replies: RefCell::new(vec![
+                r#"{"action":"exec","thought":"read","program":"cat","args":["/var/log/ops/big.log"]}"#.into(),
+                r#"{"action":"exec","thought":"err","program":"id","args":[]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"ok","url":"http://127.0.0.1:18090/ok","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"connect_bounded","thought":"cerr","url":"http://127.0.0.1:18090/fail","evidence_refs":["e1"]}"#.into(),
+                r#"{"action":"exec","thought":"refusal","program":"rm","args":["-rf","/"]}"#.into(),
+                r#"{"action":"finish","thought":"done","summary":"done","verified_facts":[{"claim":"HEAD_MARKER observed","evidence_refs":["e2"]}],"assumptions_or_gaps":[],"blockers":[]}"#.into(),
+            ]),
+            seen_users: RefCell::new(Vec::new()),
+        };
+        let mut ctx = RunContext {
+            scope: &rig.scope,
+            registry: &rig.registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut rig.state,
+            audit: &mut rig.audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+        assert!(
+            run_loop("check canonical payloads", &mut ctx)
+                .unwrap()
+                .finished
+        );
+
+        let events = crate::audit::read_all(&rig.dir.join("audit.jsonl")).unwrap();
+        let effects: Vec<&crate::audit::AuditEvent> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Effect)
+            .collect();
+        assert_eq!(effects.len(), 4, "effects={effects:?}");
+        let refusals: Vec<&crate::audit::AuditEvent> = events
+            .iter()
+            .filter(|e| e.kind == AuditKind::Refusal)
+            .collect();
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].detail.contains("rm -rf /"));
+
+        let seen = llm.seen_users.borrow();
+        let state_entries = rig.state.entries();
+        for (idx, fx) in effects.iter().enumerate() {
+            assert!(fx.detail.len() <= 256, "len={}", fx.detail.len());
+            assert!(!fx.detail.contains("[truncated "), "fx={}", fx.detail);
+            let llm_msg = &seen[idx + 1];
+            let state_entry = &state_entries[idx + 1];
+            assert!(llm_msg.contains(&fx.detail), "LLM obs {idx} mismatch");
+            assert!(
+                state_entry.content.ends_with(&fx.detail),
+                "state {idx} mismatch"
+            );
+            for forbidden in [
+                "TAIL_BEYOND_CAP",
+                "ERR_TAIL_BEYOND_CAP",
+                "CONNECT_TAIL_BEYOND_CAP",
+                "CONN_ERR_TAIL_BEYOND_CAP",
+                "--- STDOUT ---",
+                "--- HEADERS ---",
+                "--- BODY ---",
+            ] {
+                assert!(!llm_msg.contains(forbidden));
+                assert!(!state_entry.content.contains(forbidden));
+                assert!(!fx.detail.contains(forbidden));
+            }
+        }
+        assert!(seen[5].contains("REFUSED by deterministic safety envelope"));
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 }

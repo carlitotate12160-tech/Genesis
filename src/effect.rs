@@ -1,12 +1,13 @@
-//! Structured single-line audit effect text (ADR-012).
+//! Canonical single-line observed-effect payload (ADR-012, ADR-030).
 //!
-//! One implementation shared by the reasoner loop (`src/reasoner.rs`) and the
-//! CLI (`src/main.rs`), so the scored effect format can never drift between the
-//! two paths: newline compaction, byte capping on char boundaries with the `...`
-//! marker reserved inside the cap, truthful `truncated=true`, and the stdout
-//! budget that reserves the FULL stderr tail plus the longest header first, so a
-//! huge stdout can never cap away a blocker string like "Permission denied"
-//! (PR #36 review). Redaction always happens BEFORE compaction (invariant 6).
+//! One implementation shared by the reasoner loop (`src/reasoner.rs`),
+//! `connect_bounded` hop auditing (`src/connect.rs`), and the CLI
+//! (`src/main.rs`), so LLM observations, state entries, audit `Effect` events,
+//! and CLI output embed the exact same redacted, newline-compacted, byte-capped
+//! payload: redaction always happens BEFORE compaction (invariant 6), the `...`
+//! cut marker is reserved inside the cap, `truncated=true` stays truthful on
+//! raw or canonical truncation, and exec budgeting reserves the FULL stderr
+//! tail plus the longest header before budgeting stdout (PR #36 review).
 
 use crate::connect::{
     ConnectOutcome, has_url_query, query_keys, redacted_url_display, strip_url_query,
@@ -115,11 +116,78 @@ fn connect_effect_line(
     )
 }
 
+/// Canonical redacted, newline-compacted, byte-capped observed-effect payload.
+///
+/// Constructed once per exec/connect outcome or observed error and embedded
+/// verbatim via [`Self::as_str`] across LLM observations, state entries, audit
+/// `Effect` events, and CLI output so no consumer can drift or double-cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalEffect {
+    text: String,
+    truncated: bool,
+}
+
+impl CanonicalEffect {
+    /// Build the canonical single-line payload for one `exec` outcome.
+    ///
+    /// Redacts raw stdout and stderr before newline compaction, reserves the
+    /// full stderr tail plus longest metadata header before budgeting stdout,
+    /// applies the single presentation cap, and sets both `truncated=` and
+    /// [`Self::is_truncated`] truthfully when raw input was truncated or the
+    /// presentation cap cut content.
+    #[must_use]
+    pub fn from_exec(outcome: &ExecOutcome, cap: usize) -> Self {
+        let stdout_c = compact_effect_text(&redact_secrets(&outcome.stdout).text);
+        let stderr_c = compact_effect_text(&redact_secrets(&outcome.stderr).text);
+        exec_effect_capped(outcome, &stdout_c, &stderr_c, cap)
+    }
+
+    /// Build the canonical single-line payload for one `connect_bounded` outcome.
+    ///
+    /// Redacts raw headers and body before newline compaction, applies the
+    /// single presentation cap, and sets both `truncated=` and
+    /// [`Self::is_truncated`] truthfully when raw wire/framing was incomplete
+    /// or the presentation cap cut content.
+    #[must_use]
+    pub fn from_connect(outcome: &ConnectOutcome, cap: usize) -> Self {
+        let headers_c = compact_effect_text(&redact_secrets(&outcome.headers).text);
+        let body_c = compact_effect_text(&redact_secrets(&outcome.body).text);
+        connect_effect_capped(outcome, &headers_c, &body_c, cap)
+    }
+
+    /// Build the canonical single-line payload for an already-sanitized
+    /// observed `exec_error` or `connect_error` line.
+    #[must_use]
+    pub(crate) fn from_observed_error(sanitized_line: &str, cap: usize) -> Self {
+        let compacted = compact_effect_text(&redact_secrets(sanitized_line).text);
+        let (text, truncated) = cap_effect(&compacted, cap);
+        Self { text, truncated }
+    }
+
+    /// The exact canonical payload string to embed across LLM, state, audit,
+    /// and CLI consumers without reformatting.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the canonical payload reflects raw or presentation truncation.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
 /// Core exec effect: reserve the FULL stderr plus the longest header before
 /// budgeting stdout (PR #36 review), then apply the hard safety-net cap
 /// (`Scope::load` clamps the cap to `MIN_EFFECT_CAP_BYTES` so the metadata
 /// fields always fit).
-fn exec_effect_capped(outcome: &ExecOutcome, stdout_c: &str, stderr_c: &str, cap: usize) -> String {
+fn exec_effect_capped(
+    outcome: &ExecOutcome,
+    stdout_c: &str,
+    stderr_c: &str,
+    cap: usize,
+) -> CanonicalEffect {
     // `truncated=false` is the longest flag value.
     let head_long = format!(
         "exit={} dry_run={} timed_out={} truncated=false stdout=",
@@ -134,9 +202,13 @@ fn exec_effect_capped(outcome: &ExecOutcome, stdout_c: &str, stderr_c: &str, cap
     if capped {
         // The safety-net cap removed content: rebuild with `truncated=true` so
         // the flag stays truthful (CodeRabbit PR #39, mirrors the connect path).
-        return cap_effect(&exec_effect_line(outcome, true, &stdout_fit, stderr_c), cap).0;
+        let (text, _) = cap_effect(&exec_effect_line(outcome, true, &stdout_fit, stderr_c), cap);
+        return CanonicalEffect {
+            text,
+            truncated: true,
+        };
     }
-    text
+    CanonicalEffect { text, truncated }
 }
 
 /// Core connect effect: cap the full line; when capped, rebuild with
@@ -146,63 +218,20 @@ fn connect_effect_capped(
     headers_c: &str,
     body_c: &str,
     cap: usize,
-) -> String {
+) -> CanonicalEffect {
     let full = connect_effect_line(outcome, outcome.truncated, headers_c, body_c);
     let (text, capped) = cap_effect(&full, cap);
     if capped {
-        return cap_effect(&connect_effect_line(outcome, true, headers_c, body_c), cap).0;
+        let (text, _) = cap_effect(&connect_effect_line(outcome, true, headers_c, body_c), cap);
+        return CanonicalEffect {
+            text,
+            truncated: true,
+        };
     }
-    text
-}
-
-/// Structured `exec` effect line from already-redacted output (CLI path):
-/// newline-compacted and capped at `cap` bytes.
-#[must_use]
-pub fn capped_exec_effect(
-    outcome: &ExecOutcome,
-    stdout_r: &str,
-    stderr_r: &str,
-    cap: usize,
-) -> String {
-    exec_effect_capped(
-        outcome,
-        &compact_effect_text(stdout_r),
-        &compact_effect_text(stderr_r),
-        cap,
-    )
-}
-
-/// Structured `exec` effect line for the reasoner loop; redacts the raw output
-/// BEFORE compaction so compacted lines cannot hide key=value pairs.
-#[must_use]
-pub fn exec_effect_summary(outcome: &ExecOutcome, cap: usize) -> String {
-    let stdout_c = compact_effect_text(&redact_secrets(&outcome.stdout).text);
-    let stderr_c = compact_effect_text(&redact_secrets(&outcome.stderr).text);
-    exec_effect_capped(outcome, &stdout_c, &stderr_c, cap)
-}
-
-/// Structured `connect` effect line from already-redacted parts (CLI path).
-#[must_use]
-pub fn capped_connect_effect(
-    outcome: &ConnectOutcome,
-    headers_r: &str,
-    body_r: &str,
-    cap: usize,
-) -> String {
-    connect_effect_capped(
-        outcome,
-        &compact_effect_text(headers_r),
-        &compact_effect_text(body_r),
-        cap,
-    )
-}
-
-/// Structured `connect` effect line for the reasoner loop; redacts first.
-#[must_use]
-pub fn connect_effect_summary(outcome: &ConnectOutcome, cap: usize) -> String {
-    let headers_c = compact_effect_text(&redact_secrets(&outcome.headers).text);
-    let body_c = compact_effect_text(&redact_secrets(&outcome.body).text);
-    connect_effect_capped(outcome, &headers_c, &body_c, cap)
+    CanonicalEffect {
+        text,
+        truncated: outcome.truncated,
+    }
 }
 
 /// Return the leading metadata, excluding the untrusted payload fields.
@@ -410,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_exec_effect_reserves_stderr_tail() {
+    fn canonical_exec_effect_reserves_stderr_tail() {
         // A full stdout must not push the stderr blocker out of the capped line.
         let outcome = ExecOutcome {
             command: "cat /srv/restricted".to_string(),
@@ -421,14 +450,16 @@ mod tests {
             timed_out: false,
             truncated: false,
         };
-        let line = capped_exec_effect(&outcome, &outcome.stdout, &outcome.stderr, 256);
+        let effect = CanonicalEffect::from_exec(&outcome, 256);
+        let line = effect.as_str();
+        assert!(effect.is_truncated());
         assert!(line.len() <= 256, "len {}", line.len());
         assert!(line.contains("truncated=true"), "line: {line}");
         assert!(line.contains("Permission denied"), "line: {line}");
     }
 
     #[test]
-    fn capped_exec_effect_final_cap_keeps_truncated_true() {
+    fn canonical_exec_effect_final_cap_keeps_truncated_true() {
         // CodeRabbit PR #39: when the safety-net cap cuts, the returned line
         // must still say truncated=true (flag matches content).
         let outcome = ExecOutcome {
@@ -440,9 +471,58 @@ mod tests {
             timed_out: false,
             truncated: false,
         };
-        let line = capped_exec_effect(&outcome, "", &outcome.stderr, 256);
+        let effect = CanonicalEffect::from_exec(&outcome, 256);
+        let line = effect.as_str();
+        assert!(effect.is_truncated());
         assert!(line.len() <= 256, "len {}", line.len());
         assert!(line.contains("truncated=true"), "line: {line}");
+    }
+
+    #[test]
+    fn contract_ab_canonical_effect_preserves_raw_truncation_and_caps_observed_errors() {
+        let raw_trunc_exec = ExecOutcome {
+            command: "cat /var/log/huge".to_string(),
+            exit_code: 0,
+            stdout: "short".to_string(),
+            stderr: String::new(),
+            dry_run: false,
+            timed_out: false,
+            truncated: true,
+        };
+        let effect = CanonicalEffect::from_exec(&raw_trunc_exec, 256);
+        assert!(effect.is_truncated());
+        assert!(effect.as_str().contains("truncated=true"));
+
+        let raw_trunc_connect = ConnectOutcome {
+            url: "http://h/x".to_string(),
+            final_url: "http://h/x".to_string(),
+            origin: "http://h:80".to_string(),
+            hops: Vec::new(),
+            status: 200,
+            status_line: "HTTP/1.1 200 OK".to_string(),
+            headers: "Content-Type: text/plain".to_string(),
+            body: "short".to_string(),
+            truncated: true,
+            dry_run: false,
+            peer_addr: None,
+            binding_evidence_ids: Vec::new(),
+        };
+        let c_effect = CanonicalEffect::from_connect(&raw_trunc_connect, 256);
+        assert!(c_effect.is_truncated());
+        assert!(c_effect.as_str().contains("truncated=true"));
+
+        let secret = concat!("hunter", "2"); // gitleaks:allow
+        let long_err = format!(
+            "connect_error: https://h.invalid:443: PASSWORD={secret}\n{}",
+            "z".repeat(400)
+        );
+        let err_effect = CanonicalEffect::from_observed_error(&long_err, 256);
+        assert!(err_effect.is_truncated());
+        assert!(err_effect.as_str().len() <= 256);
+        assert!(err_effect.as_str().ends_with("..."));
+        assert!(!err_effect.as_str().contains(secret));
+        assert!(err_effect.as_str().contains("[REDACTED:password]"));
+        assert!(!err_effect.as_str().contains('\n'));
     }
 
     #[test]

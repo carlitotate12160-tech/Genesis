@@ -534,8 +534,9 @@ impl TransportStream {
 impl ExchangeJob {
     /// Write the rebuilt request and read until the server closes (`Connection:
     /// close`), capping the raw response at ~2x `max_output_bytes` plus headroom
-    /// so a hostile origin cannot flood memory; `parse_response` applies the
-    /// real output cap and the framing check afterwards.
+    /// so a hostile origin cannot flood memory; `parse_response_for_connect`
+    /// enforces HTTP framing afterwards and `CanonicalEffect` applies the single
+    /// presentation cap.
     ///
     /// Returns the raw bytes and how the stream ended (`EofKind`). A `Clean`
     /// EOF proves completeness; `Unclean` (`UnexpectedEof` after handshake)
