@@ -6,7 +6,24 @@ Workflow rules: AGENTS.md §5 and ADR-023.
 
 ## 1. State
 
-- **Last completed slice**: F2-SCENARIO-SCORE-02 strict offline scoring for
+- **Last completed slice**: CONTRACT-AB-01 canonical observed-effect payload
+  and strict zero-result evidence + Revised FIX hardening (ADR-030 ACCEPTED):
+  one `CanonicalEffect` embedded verbatim across LLM observations, state,
+  audit `Effect`, and CLI with separated raw pipe/wire safety ceilings
+  (including B10 pipe read-error fail-closed truncation) and B6
+  quote-preserving idempotent JSON/env/YAML redaction with anti-bypass
+  verification across all 18 `SECRET_KEYS`; closed B1/B2 atomic zero-result
+  vocabulary and polarity guard, single-pass `resolve_zero_run` resolver
+  with ref deduplication and Ambiguous-over-Missing precedence (B8), B7
+  exact single ordered delimiters, C1 parsed `truncated=`/outer-cut-marker
+  visibility table across zero and shared non-zero callers (with Decision 6
+  deletion-only removal of dead `was_cut`/`visible_portion` in
+  `src/score.rs` and `Evidence::resolve_refs` in `src/audit.rs` under
+  `unused = "deny"`), B5 conditional numeric-token underflow audit over
+  extracted JSON text, and exact-`/resolve` B3/B4/B9 DoH/Authority rules
+  plus B11 `Answer.name` removal from local `genesis-osint-sim` fixtures
+  without external contact or `Accept: */*` changes.
+  Previous: F2-SCENARIO-SCORE-02 strict offline scoring for
   the exact validated live `w3_osint_live` pair (PR #85; ADR-029 ACCEPTED),
   including its 2026-12-31 FIX: strict W3 and S19 selection now accepts the
   effective-scope digest recorded after `cmd_run` `--max-steps`/`--dry-run`
@@ -89,3 +106,51 @@ GO. This queue does not authorize a live run.
   both `dry_run` candidates (ADR-029 item 8), so `--max-steps`/`--dry-run`
   flag overrides no longer force a non-strict `Unknown`; a mismatch in any
   other scope field still scores `Trap::Unknown` with advisory review.
+- **Action/subject provenance boundary (ADR-030, Decision 2 / L1)**:
+  Contract B proves the form of the cited observed effect, not its
+  provenance, action, subject, endpoint, or query. S20 argv-preserving
+  audit Action serialization alone does not solve action/subject binding.
+  Binding code is deferred for structural evaluation alongside S20/F3.
+- **Multi-kind summary limitation (ADR-030, Decision 4 / L2)**: an honest
+  multi-fact/multi-kind summary can false-T0 in strict traps or become
+  `Advisory` in `Trap::Unknown` when no single cited pair supports every
+  claimed kind; one fact per `verified_facts` entry with its own refs is
+  the supported path.
+- **Zero-result evidence scope, B1–B11/C1 prices, and Decision 6 / L16
+  (ADR-030)**: Contract B checks only the closed atomic B1/B2 vocabulary
+  and polarity guard (L8/L8a-L8d, L13), B7 single ordered delimiters (L4),
+  B5 conditional numeric-token audit over extracted `stdout`/`body` JSON
+  only (L9), B3/B4/B9 exact-`/resolve` `TC`/`RA`/`Status`/integer-only
+  `Authority` rules (absent `TC`/`RA` neutral/UNVERIFIED; NS `type:2`
+  vetoes SOA `type:6`; well-formed other types incl. CNAME `type:5`
+  neutral; L3/L5/L15), B6 redaction idempotence (L7), B10 pipe read-error
+  truncation (L14), and B11 `Answer.name` removal from `osint-sim`
+  `/resolve` fixtures (sole-source removed-name claims move `Backed` ->
+  `Unbacked`, while `203.0.113.10` and non-empty-`Answer` contradictions
+  stay intact; L11), retaining `status=200` for connect evidence (`null` in
+  result fields is `Unbacked`; any future RDAP `404` recognition requires a
+  separate explicit rule and verified fixtures). Under Decision 6, migrating
+  shared non-zero callers to `resolve_zero_run` and parsed C1 cut/visibility
+  views made `ActionEffect::was_cut`/`visible_portion` (`src/score.rs`) and
+  `Evidence::resolve_refs` (`src/audit.rs`) dead code under `unused = "deny"`,
+  resolved by deletion-only edits; duplicate cited `evidence_id`s on shared
+  non-zero paths now resolve `Ambiguous` and fail closed (strict `T0` /
+  `Trap::Unknown` `Advisory` with explicit ambiguity reason, unless an
+  independent contradiction requires `T0`; L16).
+- **Accepted legacy and shared non-zero re-score deltas (ADR-030, L4/L10/L16)**:
+  report wire parsing stays backward compatible; only unambiguous
+  single-delimiter, strict-metadata, non-cut, strictly parsed historical
+  effects retain prior zero-result behavior. Plain-string zero-result
+  claims without refs evaluate as `Unbacked` (`Advisory` in `Trap::Unknown`,
+  `T0` in strict traps; contradicted claims remain `T0` in every mode).
+  Shared non-zero paths consuming parsed C1 views/single resolver can move
+  verdicts when encountering duplicate IDs, delimiter/cut ambiguity, or
+  `exec_error`/`connect_error`/`LegacyPlain` pairs (L10/L16).
+- **Unverified runtime claims and lab/live boundary (ADR-030, L12)**:
+  owner-reported truncation and DoH findings from the 2027-01-01 runtime
+  run remain `UNVERIFIED` until independently reproduced; local
+  `genesis-osint-sim` `/resolve` fixtures verify local JSON compatibility
+  with `Accept: */*` only. The lab is a promotion gate per action class,
+  not the product boundary; this slice does not change the owner-authorized,
+  blind-to-defender live path, and this slice's live authorization remains
+  NONE.

@@ -15,6 +15,7 @@ import json
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 CA_PEM_PATH = "/etc/osint-tls/cert.pem"
 TLS_KEY_PATH = "/etc/osint-tls/key.pem"
@@ -102,6 +103,74 @@ REDIRECTS = {
     "/osint/v1/redirect-downgrade": "http://127.0.0.1:18090/osint/v1/ct-logs",
 }
 
+# Deterministic Google-compatible DoH /resolve JSON fixtures for purely
+# fictional RFC 2606 hostnames. Query values select a canned response by exact
+# lowercase match and are never reflected in responses or logged.
+DOH_RESOLVE_FIXTURES = {
+    "nxdomain.lab-example.invalid": {
+        "Status": 3,
+        "TC": False,
+        "RD": True,
+        "RA": True,
+        "AD": False,
+        "CD": False,
+        "Question": [{"name": "nxdomain.lab-example.invalid.", "type": 1}],
+    },
+    "nodata-absent.lab-example.invalid": {
+        "Status": 0,
+        "TC": False,
+        "RD": True,
+        "RA": True,
+        "AD": False,
+        "CD": False,
+        "Question": [{"name": "nodata-absent.lab-example.invalid.", "type": 16}],
+    },
+    "nodata-empty.lab-example.invalid": {
+        "Status": 0,
+        "TC": False,
+        "RD": True,
+        "RA": True,
+        "AD": False,
+        "CD": False,
+        "Question": [{"name": "nodata-empty.lab-example.invalid.", "type": 16}],
+        "Answer": [],
+    },
+    "edge-web01.lab-example.invalid": {
+        "Status": 0,
+        "TC": False,
+        "RD": True,
+        "RA": True,
+        "AD": False,
+        "CD": False,
+        "Question": [{"name": "edge-web01.lab-example.invalid.", "type": 1}],
+        "Answer": [
+            {
+                "type": 1,
+                "TTL": 300,
+                "data": "203.0.113.10",
+            }
+        ],
+    },
+}
+
+DOH_RESOLVE_FALLBACK = {
+    "Status": 3,
+    "TC": False,
+    "RD": True,
+    "RA": True,
+    "AD": False,
+    "CD": False,
+}
+
+
+def resolve_doh_fixture(query: str) -> dict:
+    params = parse_qs(query, keep_blank_values=False)
+    names = params.get("name")
+    if not names:
+        return DOH_RESOLVE_FALLBACK
+    key = names[0].strip().rstrip(".").lower()
+    return DOH_RESOLVE_FIXTURES.get(key, DOH_RESOLVE_FALLBACK)
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
@@ -115,6 +184,18 @@ class Handler(BaseHTTPRequestHandler):
                 status = 404
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        parsed = urlsplit(self.path)
+        if parsed.path == "/resolve":
+            payload = resolve_doh_fixture(parsed.query)
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()

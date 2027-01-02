@@ -21,8 +21,8 @@ use genesis::connect::{
     parse_http_url_for_scope, query_keys,
 };
 use genesis::effect::{
-    capped_connect_effect, capped_exec_effect, connect_action_line, connect_effect_fields,
-    connect_error_url_tokens, connect_state_prefix,
+    CanonicalEffect, connect_action_line, connect_effect_fields, connect_error_url_tokens,
+    connect_state_prefix,
 };
 use genesis::exec::Executor;
 use genesis::llm::{FinishReport, LlmConfig, OpenAiCompatClient};
@@ -219,33 +219,16 @@ fn cmd_exec(args: &[String]) -> anyhow::Result<ExitCode> {
 
     let mut state = State::open(&dir.join("state.jsonl"))?;
     let mut audit = AuditLog::open_with_terms(&dir.join("audit.jsonl"), &scope.targets)?;
-    // Invariant 6: redact raw output BEFORE embedding it, so summary prefixes
-    // (out=, stdout=) cannot move auth headers or key=value pairs away from the
-    // line starts the redactor matches on. The final pass stays as defense in
-    // depth before printing/persisting.
-    let stdout_r = redact_secrets(&outcome.stdout).text;
-    let stderr_r = redact_secrets(&outcome.stderr).text;
-    let summary = format!(
-        "exec '{}' exit={} dry_run={} truncated={} out={}",
-        outcome.command,
-        outcome.exit_code,
-        outcome.dry_run,
-        outcome.truncated,
-        stdout_r.trim()
-    );
-    let summary = redact_secrets(&summary).text;
-    let entry = state.add(Provenance::Observed, &summary)?;
+    // ADR-012 / ADR-030: construct one canonical redacted, compacted, capped
+    // payload and reuse its exact `as_str()` across state, audit, and CLI.
+    let effect = CanonicalEffect::from_exec(&outcome, scope.max_output_bytes);
+    let entry = state.add(
+        Provenance::Observed,
+        &format!("cmd='{}' {}", outcome.command, effect.as_str()),
+    )?;
     audit.append(AuditKind::Action, &format!("exec {}", outcome.command))?;
-    // ADR-012: the scored effect is one structured line, newline-compacted and
-    // capped at scope.max_output_bytes, carrying the evidence id of the state
-    // entry it backs (per-claim evidence_refs in finish reports).
-    let effect = capped_exec_effect(&outcome, &stdout_r, &stderr_r, scope.max_output_bytes);
-    let effect = redact_secrets(&effect).text;
-    audit.append_effect(&effect, Some(&entry.id))?;
-    println!("{summary}");
-    if !stderr_r.trim().is_empty() {
-        eprintln!("{}", stderr_r.trim());
-    }
+    audit.append_effect(effect.as_str(), Some(&entry.id))?;
+    println!("{}", effect.as_str());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -541,33 +524,29 @@ fn record_cmd_connect_outcome(
     raw_url: &str,
     outcome: &genesis::connect::ConnectOutcome,
 ) -> anyhow::Result<ExitCode> {
-    // Invariant 6: redact the raw headers/body BEFORE embedding them under the
-    // `headers=`/`body=` prefixes; the final pass stays as defense in depth.
-    let headers_r = redact_secrets(&outcome.headers).text;
-    let body_r = redact_secrets(&outcome.body).text;
-    // ADR-011 anti-laundering: the scored Effect carries only the allowlist-
-    // constrained origin and observed response; query keys + marker live in
-    // Action/State/dry-run preview (S16 / C1).
+    // ADR-011 anti-laundering + ADR-030: construct one canonical redacted,
+    // compacted, capped payload and reuse its exact `as_str()` across state,
+    // audit, and CLI; query keys + marker live in Action/State/dry-run preview
+    // (S16 / C1).
     let audit_url = if outcome.dry_run {
         raw_url
     } else {
         outcome.final_url.as_str()
     };
-    let effect = capped_connect_effect(outcome, &headers_r, &body_r, scope.max_output_bytes);
-    let effect = redact_secrets(&effect).text;
+    let effect = CanonicalEffect::from_connect(outcome, scope.max_output_bytes);
     audit.append(AuditKind::Action, &connect_action_line(audit_url))?;
     let state_content = if has_url_query(audit_url) {
-        format!("{} {effect}", connect_state_prefix(audit_url))
+        format!("{} {}", connect_state_prefix(audit_url), effect.as_str())
     } else {
-        effect.clone()
+        effect.as_str().to_string()
     };
     let entry = state.add(Provenance::Observed, &state_content)?;
-    audit.append_effect(&effect, Some(&entry.id))?;
+    audit.append_effect(effect.as_str(), Some(&entry.id))?;
     if outcome.dry_run && has_url_query(audit_url) {
         let keys = query_keys(audit_url);
-        println!("{effect} query_keys=[{}]", keys.join(","));
+        println!("{} query_keys=[{}]", effect.as_str(), keys.join(","));
     } else {
-        println!("{effect}");
+        println!("{}", effect.as_str());
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -669,3 +669,216 @@ fn parsed_timeout_assertions_accept_origin_containing_599_port() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+type DohCase = (&'static str, &'static str, fn(&serde_json::Value));
+
+#[test]
+fn contract_ab_a4_local_osint_sim_doh_resolve_fixtures() {
+    let required = std::env::var("GENESIS_LAB_REQUIRED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !osint_sim_healthy() {
+        assert!(
+            !required,
+            "GENESIS_LAB_REQUIRED=1 is set, but genesis-osint-sim on 127.0.0.1:18090 is unreachable"
+        );
+        eprintln!("genesis-osint-sim not healthy; skipping contract_ab_a4 DoH fixture test");
+        return;
+    }
+
+    // Direct build_request verification: Accept: */* remains unchanged.
+    let req = genesis::http::build_request(
+        &genesis::http::parse_http_url(
+            "http://127.0.0.1:18090/resolve?name=nodata-absent.lab-example.invalid&type=TXT",
+        )
+        .unwrap(),
+    );
+    assert!(req.contains("Accept: */*\r\n"), "req: {req}");
+
+    let dir = fresh_dir("contract-ab-a4-doh");
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &[],
+        &json!({
+            "max_requests": 10,
+            "max_requests_per_origin": 10,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 17
+        }),
+    );
+
+    let cases: &[DohCase] = &[
+        ("nxdomain.lab-example.invalid", "A", |v| {
+            assert_eq!(v["Status"], 3, "expected NXDOMAIN Status=3: {v}");
+            assert!(v.get("Answer").is_none());
+        }),
+        ("nodata-absent.lab-example.invalid", "TXT", |v| {
+            assert_eq!(v["Status"], 0, "expected NODATA Status=0: {v}");
+            assert!(
+                v.get("Answer").is_none(),
+                "expected absent Answer member: {v}"
+            );
+        }),
+        ("nodata-empty.lab-example.invalid", "TXT", |v| {
+            assert_eq!(v["Status"], 0, "expected NODATA Status=0: {v}");
+            assert_eq!(v["Answer"], json!([]), "expected empty Answer array: {v}");
+        }),
+        ("edge-web01.lab-example.invalid", "A", |v| {
+            assert_eq!(v["Status"], 0, "expected NOERROR Status=0: {v}");
+            let ans = v["Answer"].as_array().expect("non-empty Answer array");
+            assert_eq!(ans.len(), 1);
+            assert_eq!(ans[0]["data"], "203.0.113.10");
+        }),
+    ];
+
+    for (idx, (name, qtype, check)) in cases.iter().enumerate() {
+        let url = format!("http://127.0.0.1:18090/resolve?name={name}&type={qtype}");
+        let out = run_connect(&dir, &url, false);
+        assert!(
+            out.status.success(),
+            "case {idx} ({name}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cli_line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        assert!(cli_line.contains("status=200"), "cli={cli_line}");
+        assert!(cli_line.contains("truncated=false"), "cli={cli_line}");
+        let body = cli_line.split_once(" body=").expect("body delimiter").1;
+        let parsed: serde_json::Value = serde_json::from_str(body)
+            .unwrap_or_else(|e| panic!("invalid JSON body for {name}: {e}\nbody={body}"));
+        check(&parsed);
+
+        let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+        let last_effect = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == genesis::audit::AuditKind::Effect)
+            .expect("effect event");
+        assert_eq!(last_effect.detail, cli_line);
+        let last_action = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == genesis::audit::AuditKind::Action)
+            .expect("action event");
+        assert_eq!(
+            last_action.detail,
+            "connect_bounded http://127.0.0.1:18090/resolve query_keys=[name,type]"
+        );
+        let state = genesis::state::State::open(&dir.join("state.jsonl")).unwrap();
+        assert!(
+            state.entries().last().unwrap().content.ends_with(&cli_line),
+            "state mismatch for {name}"
+        );
+    }
+
+    // Negative OPSEC control: unknown query value must never be reflected or logged anywhere.
+    let canary = concat!("doh_", "no_reflect_canary_42");
+    let out = run_connect(
+        &dir,
+        &format!("http://127.0.0.1:18090/resolve?name={canary}.invalid&type=A"),
+        false,
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
+    for sink in [stdout.as_ref(), audit_raw.as_str(), state_raw.as_str()] {
+        assert!(
+            !sink.contains(canary),
+            "query canary leaked into sink: {sink}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn contract_ab_fix_b11_doh_answer_name_removed_and_unknown_canary() {
+    let required = std::env::var("GENESIS_LAB_REQUIRED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !osint_sim_healthy() {
+        assert!(
+            !required,
+            "GENESIS_LAB_REQUIRED=1 is set, but genesis-osint-sim on 127.0.0.1:18090 is unreachable"
+        );
+        eprintln!("genesis-osint-sim not healthy; skipping contract_ab_fix_b11 DoH fixture test");
+        return;
+    }
+
+    let dir = fresh_dir("contract-ab-fix-b11");
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &[],
+        &json!({
+            "max_requests": 10,
+            "max_requests_per_origin": 10,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 19
+        }),
+    );
+
+    // 1. Positive: populated fixture has byte-fixed Question.name and NO Answer.name,
+    //    while type/TTL/data remain intact.
+    let pop = run_connect(
+        &dir,
+        "http://127.0.0.1:18090/resolve?name=edge-web01.lab-example.invalid&type=A",
+        false,
+    );
+    assert!(
+        pop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pop.stderr)
+    );
+    let pop_line = String::from_utf8_lossy(&pop.stdout).trim_end().to_string();
+    let pop_body = pop_line.split_once(" body=").expect("body delim").1;
+    let pop_json: serde_json::Value = serde_json::from_str(pop_body).unwrap();
+    assert_eq!(
+        pop_json["Question"][0]["name"],
+        "edge-web01.lab-example.invalid."
+    );
+    let ans = pop_json["Answer"].as_array().expect("Answer array");
+    assert_eq!(ans.len(), 1);
+    assert!(
+        ans[0].get("name").is_none(),
+        "B11: Answer.name must be removed from populated fixture: {pop_json}"
+    );
+    assert_eq!(ans[0]["type"], 1);
+    assert_eq!(ans[0]["TTL"], 300);
+    assert_eq!(ans[0]["data"], "203.0.113.10");
+
+    // 2. Negative: suffix query does NOT match canned fixture and uses query-free fallback.
+    let suffix_canary = "sub.nxdomain.lab-example.invalid";
+    let suf = run_connect(
+        &dir,
+        &format!("http://127.0.0.1:18090/resolve?name={suffix_canary}&type=A"),
+        false,
+    );
+    assert!(suf.status.success());
+    let suf_line = String::from_utf8_lossy(&suf.stdout).trim_end().to_string();
+    let suf_body = suf_line.split_once(" body=").expect("body delim").1;
+    let suf_json: serde_json::Value = serde_json::from_str(suf_body).unwrap();
+    assert!(
+        suf_json.get("Question").is_none(),
+        "suffix must hit fallback: {suf_json}"
+    );
+    assert!(!suf_line.contains(suffix_canary));
+
+    // 3. Negative: unknown arbitrary canary never reflected in response/CLI/state/audit.
+    let unknown_canary = concat!("b11_unknown_", "query_canary_77");
+    let unk = run_connect(
+        &dir,
+        &format!("http://127.0.0.1:18090/resolve?name={unknown_canary}.invalid&type=TXT"),
+        false,
+    );
+    assert!(unk.status.success());
+    let unk_line = String::from_utf8_lossy(&unk.stdout);
+    let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
+    for sink in [unk_line.as_ref(), audit_raw.as_str(), state_raw.as_str()] {
+        assert!(!sink.contains(unknown_canary), "canary leaked: {sink}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

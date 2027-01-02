@@ -8,8 +8,6 @@
 //! `src/connect.rs`; this module only turns validated URLs into requests and
 //! raw response bytes into structured parts.
 
-use crate::exec::truncate_utf8;
-
 pub use crate::url::{HttpError, HttpUrl, parse_http_url};
 
 /// Maximum redirect hops, even between allowlisted origins (no infinite loops).
@@ -172,13 +170,15 @@ fn decode_chunked_prefix(mut input: &[u8]) -> Option<(Vec<u8>, bool)> {
 pub(crate) type ParsedResponse = (u16, String, String, String, bool);
 
 /// Parse one raw HTTP/1.1 response and also return any complete `Location`
-/// header extracted from the untruncated head before `truncate_utf8` caps
-/// display headers at `max_bytes`, so redirect orchestration never follows a
-/// display-truncated path.
+/// header extracted from the untruncated head.
+///
+/// Performs no display-level truncation: `CanonicalEffect` owns the single
+/// presentation cap, while the returned `truncated` flag reports raw wire or
+/// framing incompleteness only (`EofKind::CapStop` or close-delimited unclean
+/// EOF).
 pub(crate) fn parse_response_for_connect(
     url: &HttpUrl,
     raw: &[u8],
-    max_bytes: usize,
     eof: EofKind,
 ) -> Result<(ParsedResponse, Option<String>), HttpError> {
     let Some(pos) = find_subslice(raw, b"\r\n\r\n") else {
@@ -261,16 +261,10 @@ pub(crate) fn parse_response_for_connect(
     } else {
         None
     };
-    let (headers, h_trunc) = truncate_utf8(headers_raw.as_bytes(), max_bytes);
-    let (body, b_trunc) = truncate_utf8(body_bytes, max_bytes);
+    let headers = headers_raw;
+    let body = String::from_utf8_lossy(body_bytes).into_owned();
     Ok((
-        (
-            status,
-            status_line,
-            headers,
-            body,
-            h_trunc || b_trunc || framing_unverified,
-        ),
+        (status, status_line, headers, body, framing_unverified),
         redirect_location,
     ))
 }
@@ -356,11 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_response_splits_head_and_body_and_truncates() {
+    fn parse_response_splits_head_and_body_without_display_truncation() {
         let u = parse_http_url("http://h.internal/x").unwrap();
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
         let (status, status_line, headers, body, trunc) =
-            parse_response_for_connect(&u, raw, 4096, EofKind::Clean)
+            parse_response_for_connect(&u, raw, EofKind::Clean)
                 .map(|(parsed, _)| parsed)
                 .unwrap();
         assert_eq!(status, 200);
@@ -369,18 +363,20 @@ mod tests {
         assert_eq!(body, "hi");
         assert!(!trunc);
         assert!(
-            parse_response_for_connect(&u, b"garbage", 4096, EofKind::Clean)
+            parse_response_for_connect(&u, b"garbage", EofKind::Clean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
+        // Clean complete response larger than 4096 bytes is NOT display-truncated by the parser.
         let long = vec![b'a'; 9000];
         let mut raw2 = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         raw2.extend_from_slice(&long);
-        let (_, _, _, body, trunc) = parse_response_for_connect(&u, &raw2, 4096, EofKind::Clean)
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, &raw2, EofKind::Clean)
             .map(|(parsed, _)| parsed)
             .unwrap();
-        assert!(trunc);
-        assert!(body.len() <= 4200);
+        assert!(!trunc);
+        assert_eq!(body.len(), 9000);
+        assert!(!body.contains("[truncated"));
     }
 
     #[test]
@@ -389,18 +385,18 @@ mod tests {
         // Content-Length unmet before EOF is an error, clean EOF or not.
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npong";
         assert!(
-            parse_response_for_connect(&u, short, 4096, EofKind::Clean)
+            parse_response_for_connect(&u, short, EofKind::Clean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
         assert!(
-            parse_response_for_connect(&u, short, 4096, EofKind::Unclean)
+            parse_response_for_connect(&u, short, EofKind::Unclean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
         // Content-Length met: complete even on an UNCLEAN eof (no close_notify).
         let full = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
-        let (_, _, _, body, trunc) = parse_response_for_connect(&u, full, 4096, EofKind::Unclean)
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, full, EofKind::Unclean)
             .map(|(parsed, _)| parsed)
             .unwrap();
         assert_eq!(body, "pong");
@@ -408,16 +404,14 @@ mod tests {
         // Close-delimited (no Content-Length): clean EOF proves completeness,
         // unclean EOF must be reported truncated, never silently complete.
         let close_delim = b"HTTP/1.1 200 OK\r\n\r\npong";
-        let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, close_delim, 4096, EofKind::Clean)
-                .map(|(parsed, _)| parsed)
-                .unwrap();
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, close_delim, EofKind::Clean)
+            .map(|(parsed, _)| parsed)
+            .unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
-        let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, close_delim, 4096, EofKind::Unclean)
-                .map(|(parsed, _)| parsed)
-                .unwrap();
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, close_delim, EofKind::Unclean)
+            .map(|(parsed, _)| parsed)
+            .unwrap();
         assert_eq!(body, "pong");
         assert!(
             trunc,
@@ -426,25 +420,24 @@ mod tests {
         // Chunked: decoded when complete, error when the stream ends mid-chunk.
         let chunked =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n";
-        let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, chunked, 4096, EofKind::Unclean)
-                .map(|(parsed, _)| parsed)
-                .unwrap();
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, chunked, EofKind::Unclean)
+            .map(|(parsed, _)| parsed)
+            .unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
-        let (_, _, _, body, trunc) = parse_response_for_connect(&u, chunked, 4096, EofKind::Clean)
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, chunked, EofKind::Clean)
             .map(|(parsed, _)| parsed)
             .unwrap();
         assert_eq!(body, "pong");
         assert!(!trunc);
         let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npo";
         assert!(
-            parse_response_for_connect(&u, cut, 4096, EofKind::Unclean)
+            parse_response_for_connect(&u, cut, EofKind::Unclean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
         assert!(
-            parse_response_for_connect(&u, cut, 4096, EofKind::Clean)
+            parse_response_for_connect(&u, cut, EofKind::Clean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
@@ -452,7 +445,7 @@ mod tests {
         // `size + 2` overflow / out-of-range slicing.
         let evil = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
         assert!(
-            parse_response_for_connect(&u, evil, 4096, EofKind::Unclean)
+            parse_response_for_connect(&u, evil, EofKind::Unclean)
                 .map(|(parsed, _)| parsed)
                 .is_err()
         );
@@ -467,7 +460,7 @@ mod tests {
         let chunked_mid_payload =
             b"HTTP/1.1 200 OK\r\nX-Custom: keep\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n4\r\nwo";
         let (status, status_line, headers, body, trunc) =
-            parse_response_for_connect(&u, chunked_mid_payload, 4096, EofKind::CapStop)
+            parse_response_for_connect(&u, chunked_mid_payload, EofKind::CapStop)
                 .map(|(parsed, _)| parsed)
                 .unwrap();
         assert_eq!(status, 200);
@@ -476,17 +469,9 @@ mod tests {
         assert_eq!(body, "hellowo");
         assert!(trunc);
 
-        // Output cap still applies after chunked decode.
-        let (_, _, _, capped_body, trunc) =
-            parse_response_for_connect(&u, chunked_mid_payload, 5, EofKind::CapStop)
-                .map(|(parsed, _)| parsed)
-                .unwrap();
-        assert_eq!(capped_body, "hello\n... [truncated 2 bytes]");
-        assert!(trunc);
-
         // 2. CapStop before `\r\n\r\n` separator -> still BadResponse.
         let no_sep = b"HTTP/1.1 200 OK\r\nX-Huge: aaaaa";
-        let err = parse_response_for_connect(&u, no_sep, 4096, EofKind::CapStop)
+        let err = parse_response_for_connect(&u, no_sep, EofKind::CapStop)
             .map(|(parsed, _)| parsed)
             .unwrap_err();
         assert!(
@@ -497,7 +482,7 @@ mod tests {
         // 3. CapStop + Content-Length (both unmet and met) -> Ok with prefix, truncated=true.
         let cl_unmet = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nprefix";
         let (status, _, _, body, trunc) =
-            parse_response_for_connect(&u, cl_unmet, 4096, EofKind::CapStop)
+            parse_response_for_connect(&u, cl_unmet, EofKind::CapStop)
                 .map(|(parsed, _)| parsed)
                 .unwrap();
         assert_eq!(status, 200);
@@ -505,7 +490,7 @@ mod tests {
         assert!(trunc);
 
         let cl_met = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nprefix";
-        let (_, _, _, body, trunc) = parse_response_for_connect(&u, cl_met, 4096, EofKind::CapStop)
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, cl_met, EofKind::CapStop)
             .map(|(parsed, _)| parsed)
             .unwrap();
         assert_eq!(body, "pre");
@@ -513,10 +498,9 @@ mod tests {
 
         // 4. CapStop + close-delimited -> Ok, truncated=true.
         let close_delim = b"HTTP/1.1 200 OK\r\n\r\nclose-prefix";
-        let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, close_delim, 4096, EofKind::CapStop)
-                .map(|(parsed, _)| parsed)
-                .unwrap();
+        let (_, _, _, body, trunc) = parse_response_for_connect(&u, close_delim, EofKind::CapStop)
+            .map(|(parsed, _)| parsed)
+            .unwrap();
         assert_eq!(body, "close-prefix");
         assert!(trunc);
 
@@ -524,7 +508,7 @@ mod tests {
         let huge_usize_max =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\npo";
         let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, huge_usize_max, 4096, EofKind::CapStop)
+            parse_response_for_connect(&u, huge_usize_max, EofKind::CapStop)
                 .map(|(parsed, _)| parsed)
                 .unwrap();
         assert_eq!(body, "po");
@@ -533,7 +517,7 @@ mod tests {
         let huge_overflow =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nabcd";
         let (_, _, _, body, trunc) =
-            parse_response_for_connect(&u, huge_overflow, 4096, EofKind::CapStop)
+            parse_response_for_connect(&u, huge_overflow, EofKind::CapStop)
                 .map(|(parsed, _)| parsed)
                 .unwrap();
         assert_eq!(body, "abcd");
@@ -554,7 +538,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\u{00A0}".as_bytes(),
         ] {
             assert!(
-                parse_response_for_connect(&u, corrupt, 4096, EofKind::CapStop)
+                parse_response_for_connect(&u, corrupt, EofKind::CapStop)
                     .map(|(parsed, _)| parsed)
                     .is_err(),
                 "expected BadResponse for corrupt chunked prefix: {:?}",
@@ -618,7 +602,7 @@ mod tests {
         let canary = concat!("qval_", "canary_f1");
         let u = parse_http_url("http://127.0.0.1:18090/probe").unwrap();
         let raw = format!("HTTP/1.1 ERR https://host.invalid/x?q={canary}\r\n\r\n");
-        let err = parse_response_for_connect(&u, raw.as_bytes(), 4096, EofKind::Clean)
+        let err = parse_response_for_connect(&u, raw.as_bytes(), EofKind::Clean)
             .map(|(parsed, _)| parsed)
             .unwrap_err();
         let msg = err.to_string();

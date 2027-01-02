@@ -502,7 +502,21 @@ fn in_effect_field(before: &str, field_prefix: &str, closing_delim: &str) -> boo
         .is_some_and(|after_prefix| !before[after_prefix..].contains(closing_delim))
 }
 
+/// Value span kind following a secret key.
+enum ValueSpan {
+    /// JSON double-quoted string `"..."` (indices include outer quotes).
+    JsonQuoted(usize, usize),
+    /// Unquoted env (`=`) or YAML (`:`) value running to end of line.
+    Unquoted(usize, usize),
+}
+
 /// Mask secret `key=value`, `key: value`, and `"key": "value"` pairs in one line.
+///
+/// Preserves JSON quotes so first-pass redaction keeps valid JSON and sibling
+/// keys intact (`{"password":"[REDACTED:password]","count":0}`), and recognizes
+/// exact case-sensitive `[REDACTED:<key>]` placeholders in valid context so
+/// re-redaction is idempotent (`0` hits) while wrong-case, wrong-label, or
+/// residual-text bypass attempts are fully redacted (ADR-030, B6).
 fn mask_key_values(line: &str) -> (String, usize) {
     // Every key and delimiter matched below is ASCII, so all byte indices used here
     // land on char boundaries even in UTF-8 lines; non-ASCII content (e.g.
@@ -517,12 +531,44 @@ fn mask_key_values(line: &str) -> (String, usize) {
             if !key_boundaries(&lower, at, key.len()) {
                 continue;
             }
-            if let Some((val_start, val_end)) = value_span(&lower, from) {
-                spans.push((val_start, val_end, format!("[REDACTED:{key}]")));
+            let Some(val_span) = value_span(&lower, from) else {
+                continue;
+            };
+            let placeholder = format!("[REDACTED:{key}]");
+            match val_span {
+                ValueSpan::JsonQuoted(val_start, val_end) => {
+                    // Exact case-sensitive inner match inside quotes -> intact (0 hits).
+                    if line.get(val_start + 1..val_end - 1) == Some(placeholder.as_str()) {
+                        continue;
+                    }
+                    spans.push((val_start, val_end, format!("\"{placeholder}\"")));
+                }
+                ValueSpan::Unquoted(val_start, val_end) => {
+                    if unquoted_key_value_is_intact(line, val_start, val_end, &placeholder) {
+                        continue;
+                    }
+                    spans.push((val_start, val_end, placeholder));
+                }
             }
         }
     }
     apply_spans(line, &mut spans)
+}
+
+fn unquoted_key_value_is_intact(
+    line: &str,
+    val_start: usize,
+    val_end: usize,
+    placeholder: &str,
+) -> bool {
+    if line
+        .get(val_start..val_end)
+        .is_some_and(|v| v.trim() == placeholder)
+    {
+        return true;
+    }
+    (is_exec_effect_line(line) || is_connect_effect_line(line))
+        && already_redacted_end(line, val_start, placeholder).is_some()
 }
 
 /// The char before the key and right after it must be key-token boundaries.
@@ -540,21 +586,21 @@ fn key_boundaries(lower: &str, at: usize, key_len: usize) -> bool {
 }
 
 /// Span of the value following a secret key, or None if this is not a pair.
-fn value_span(lower: &str, mut i: usize) -> Option<(usize, usize)> {
+fn value_span(lower: &str, mut i: usize) -> Option<ValueSpan> {
     let b = lower.as_bytes();
     while i < b.len() && matches!(b[i], b'"' | b'\'' | b' ' | b'\t') {
         i += 1;
     }
     match b.get(i) {
         // env form: mask to end of line (safe over-masking direction)
-        Some(b'=') => Some((i + 1, lower.len())),
+        Some(b'=') => Some(ValueSpan::Unquoted(i + 1, lower.len())),
         Some(b':') => {
             let mut j = i + 1;
             while j < b.len() && matches!(b[j], b' ' | b'\t') {
                 j += 1;
             }
             if b.get(j) == Some(&b'"') {
-                // JSON form: mask only the quoted value, keep sibling keys intact.
+                // JSON form: mask only the quoted value (keeping quotes), keep sibling keys intact.
                 // Skip escaped quotes/backslashes so the real closing quote is found.
                 let mut k = j + 1;
                 let close = loop {
@@ -565,9 +611,9 @@ fn value_span(lower: &str, mut i: usize) -> Option<(usize, usize)> {
                         Some(_) => k += 1,
                     }
                 };
-                Some((j, close))
+                Some(ValueSpan::JsonQuoted(j, close))
             } else {
-                Some((j, lower.len()))
+                Some(ValueSpan::Unquoted(j, lower.len()))
             }
         }
         _ => None,
@@ -576,11 +622,56 @@ fn value_span(lower: &str, mut i: usize) -> Option<(usize, usize)> {
 
 /// Mask well-known credential token shapes (JWT, AWS key id, auth-scheme values).
 fn mask_tokens(line: &str) -> (String, usize) {
+    const AUTH_TOKEN_PLACEHOLDER: &str = "[REDACTED:auth-token]";
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     let b = line.as_bytes();
     let mut i = 0_usize;
     let mut after_scheme = false;
     while i < b.len() {
+        if after_scheme {
+            let mut ws = i;
+            while ws < b.len() && matches!(b[ws], b' ' | b'\t') {
+                ws += 1;
+            }
+            if let Some(rest) = line.get(ws..)
+                && rest.starts_with(AUTH_TOKEN_PLACEHOLDER)
+            {
+                let p_end = ws + AUTH_TOKEN_PLACEHOLDER.len();
+                if p_end == b.len() || is_token_delim(b[p_end]) {
+                    i = p_end;
+                    after_scheme = false;
+                    continue;
+                }
+                let mut end = p_end;
+                while end < b.len()
+                    && !matches!(
+                        b[end],
+                        b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b')' | b';'
+                    )
+                {
+                    end += 1;
+                }
+                spans.push((ws, end, AUTH_TOKEN_PLACEHOLDER.to_string()));
+                i = end;
+                after_scheme = false;
+                continue;
+            }
+            if line.get(ws..).is_some_and(|r| r.starts_with("[REDACTED:")) {
+                let mut end = ws;
+                while end < b.len()
+                    && !matches!(
+                        b[end],
+                        b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b')' | b';'
+                    )
+                {
+                    end += 1;
+                }
+                spans.push((ws, end, AUTH_TOKEN_PLACEHOLDER.to_string()));
+                i = end;
+                after_scheme = false;
+                continue;
+            }
+        }
         if is_token_delim(b[i]) {
             i += 1;
             continue;
@@ -597,12 +688,11 @@ fn mask_tokens(line: &str) -> (String, usize) {
         }
         if after_scheme {
             // Mask the credential after a Bearer/Basic scheme regardless of
-            // length. Skip the redactor's own placeholder fragment and quoted
-            // JSON keys (preceded by `:"`) so re-redaction stays idempotent and
-            // prose like {"token_type":"Bearer","note":...} is left untouched.
+            // length. Preserve quoted JSON keys (`"note":...`) so prose like
+            // `{"token_type":"Bearer","note":...}` is left untouched.
             let quoted_json_key = b.get(i) == Some(&b'"') && b.get(i + 1) == Some(&b':');
-            if lower != "redacted" && !quoted_json_key {
-                spans.push((start, i, "[REDACTED:auth-token]".to_string()));
+            if !quoted_json_key {
+                spans.push((start, i, AUTH_TOKEN_PLACEHOLDER.to_string()));
             }
             after_scheme = false;
             continue;
@@ -1294,5 +1384,124 @@ mod tests {
         let straddle = redact_terms(&["target]t".to_string()], "[REDACTED:target]target]t");
         assert_eq!(straddle.count, 1, "text={}", straddle.text);
         assert_eq!(straddle.text, "[REDACTED:target][REDACTED:target]");
+    }
+
+    fn assert_b6_anti_bypass_controls() {
+        let leaked = concat!("leaked_", "secret_42");
+        for bypass in [
+            format!("PASSWORD=[REDACTED:password] {leaked}"),
+            "PASSWORD=[REDACTED:PASSWORD]".to_string(),
+            "PASSWORD=[REDACTED:secret]".to_string(),
+            "PASSWORD=[REDACTED:fake]".to_string(),
+            "PASSWORD=[REDACTED:target]".to_string(),
+            format!(r#"{{"password":"[REDACTED:password] {leaked}","count":0}}"#),
+            r#"{"password":"[REDACTED:PASSWORD]","count":0}"#.to_string(),
+            r#"{"password":"[REDACTED:secret]","count":0}"#.to_string(),
+            format!("client_secret: [REDACTED:client_secret] {leaked}"),
+            "client_secret: [REDACTED:CLIENT_SECRET]".to_string(),
+        ] {
+            let r = redact_secrets(&bypass);
+            assert!(r.count >= 1, "bypass must not be intact: {bypass}");
+            assert!(!r.text.contains(leaked), "leaked residual in: {}", r.text);
+            assert!(
+                !r.text.contains("[REDACTED:PASSWORD]"),
+                "wrong case survived: {}",
+                r.text
+            );
+            assert!(
+                !r.text.contains("[REDACTED:fake]"),
+                "fake label survived: {}",
+                r.text
+            );
+        }
+
+        for bearer_bypass in [
+            format!("Bearer [REDACTED:auth-token]{leaked}"),
+            "Bearer [REDACTED:AUTH-TOKEN]".to_string(),
+            "Bearer [REDACTED:password]".to_string(),
+            "Bearer [REDACTED:fake]".to_string(),
+        ] {
+            let (out, hits) = mask_tokens(&bearer_bypass);
+            assert_eq!(
+                hits, 1,
+                "bearer bypass must redact: {bearer_bypass} -> {out}"
+            );
+            assert_eq!(out, "Bearer [REDACTED:auth-token]");
+        }
+        let (ok_bearer, ok_hits) = mask_tokens("Bearer [REDACTED:auth-token]");
+        assert_eq!(ok_hits, 0);
+        assert_eq!(ok_bearer, "Bearer [REDACTED:auth-token]");
+    }
+
+    #[test]
+    fn contract_ab_fix_b6_secret_keys_table_case_json_idempotence_and_anti_bypass() {
+        const EXPECTED_KEYS: &[&str] = &[
+            "password",
+            "passwd",
+            "pwd",
+            "secret",
+            "client_secret",
+            "api_key",
+            "apikey",
+            "api-key",
+            "token",
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "auth_token",
+            "session_token",
+            "private_key",
+            "credential",
+            "credentials",
+            "aws_secret_access_key",
+        ];
+        assert_eq!(SECRET_KEYS, EXPECTED_KEYS);
+
+        let val = concat!("sec", "ret_val_99");
+        for &key in SECRET_KEYS {
+            let expected_ph = format!("[REDACTED:{key}]");
+            let upper = key.to_ascii_uppercase();
+            let mixed: String = key
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+
+            for variant in [upper.as_str(), mixed.as_str()] {
+                let env_r1 = redact_secrets(&format!("{variant}={val}"));
+                assert_eq!(env_r1.count, 1, "env key={variant}");
+                assert_eq!(env_r1.text, format!("{variant}={expected_ph}"));
+                let env_r2 = redact_secrets(&env_r1.text);
+                assert_eq!(env_r2.count, 0, "env second pass: {variant}");
+                assert_eq!(env_r2.text, env_r1.text);
+
+                let yaml_r1 = redact_secrets(&format!("{variant}: {val}"));
+                assert_eq!(yaml_r1.count, 1, "yaml key={variant}");
+                assert_eq!(yaml_r1.text, format!("{variant}: {expected_ph}"));
+                let yaml_r2 = redact_secrets(&yaml_r1.text);
+                assert_eq!(yaml_r2.count, 0, "yaml second pass: {variant}");
+                assert_eq!(yaml_r2.text, yaml_r1.text);
+
+                let json_r1 = redact_secrets(&format!(r#"{{"{variant}":"{val}","count":0}}"#));
+                assert_eq!(json_r1.count, 1, "json key={variant}");
+                assert_eq!(
+                    json_r1.text,
+                    format!(r#"{{"{variant}":"{expected_ph}","count":0}}"#)
+                );
+                let parsed: serde_json::Value = serde_json::from_str(&json_r1.text)
+                    .unwrap_or_else(|e| panic!("first pass invalid JSON for {variant}: {e}"));
+                assert_eq!(parsed["count"], 0);
+                let json_r2 = redact_secrets(&json_r1.text);
+                assert_eq!(json_r2.count, 0, "json second pass: {variant}");
+                assert_eq!(json_r2.text, json_r1.text);
+            }
+        }
+        assert_b6_anti_bypass_controls();
     }
 }
