@@ -122,27 +122,6 @@ pub(crate) struct Evidence {
     pub(crate) pacing_decisions: usize,
 }
 
-impl Evidence {
-    /// Resolve per-claim evidence refs to the action-effect pairs whose
-    /// recorded evidence id matches. Returns `Some` only when `refs` is
-    /// non-empty AND every ref maps to an effect pair of this run segment;
-    /// otherwise the caller falls back to the whole run's evidence.
-    pub(crate) fn resolve_refs<'a>(&'a self, refs: &[String]) -> Option<Vec<&'a ActionEffect>> {
-        if refs.is_empty() {
-            return None;
-        }
-        let mut out = Vec::with_capacity(refs.len());
-        for r in refs {
-            let p = self
-                .pairs
-                .iter()
-                .find(|p| p.id.as_deref() == Some(r.as_str()))?;
-            out.push(p);
-        }
-        Some(out)
-    }
-}
-
 /// Validated canonical base-10 string representation of `pacing.circadian_mult`
 /// (ADR-026).
 ///

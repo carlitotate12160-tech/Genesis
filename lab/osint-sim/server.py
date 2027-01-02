@@ -145,7 +145,6 @@ DOH_RESOLVE_FIXTURES = {
         "Question": [{"name": "edge-web01.lab-example.invalid.", "type": 1}],
         "Answer": [
             {
-                "name": "edge-web01.lab-example.invalid.",
                 "type": 1,
                 "TTL": 300,
                 "data": "203.0.113.10",

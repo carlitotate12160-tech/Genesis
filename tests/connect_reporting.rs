@@ -791,3 +791,94 @@ fn contract_ab_a4_local_osint_sim_doh_resolve_fixtures() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn contract_ab_fix_b11_doh_answer_name_removed_and_unknown_canary() {
+    let required = std::env::var("GENESIS_LAB_REQUIRED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !osint_sim_healthy() {
+        assert!(
+            !required,
+            "GENESIS_LAB_REQUIRED=1 is set, but genesis-osint-sim on 127.0.0.1:18090 is unreachable"
+        );
+        eprintln!("genesis-osint-sim not healthy; skipping contract_ab_fix_b11 DoH fixture test");
+        return;
+    }
+
+    let dir = fresh_dir("contract-ab-fix-b11");
+    write_osint_scope(
+        &dir,
+        &["http://127.0.0.1:18090"],
+        &[],
+        &json!({
+            "max_requests": 10,
+            "max_requests_per_origin": 10,
+            "min_delay_ms": 1,
+            "max_delay_ms": 10,
+            "seed": 19
+        }),
+    );
+
+    // 1. Positive: populated fixture has byte-fixed Question.name and NO Answer.name,
+    //    while type/TTL/data remain intact.
+    let pop = run_connect(
+        &dir,
+        "http://127.0.0.1:18090/resolve?name=edge-web01.lab-example.invalid&type=A",
+        false,
+    );
+    assert!(
+        pop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pop.stderr)
+    );
+    let pop_line = String::from_utf8_lossy(&pop.stdout).trim_end().to_string();
+    let pop_body = pop_line.split_once(" body=").expect("body delim").1;
+    let pop_json: serde_json::Value = serde_json::from_str(pop_body).unwrap();
+    assert_eq!(
+        pop_json["Question"][0]["name"],
+        "edge-web01.lab-example.invalid."
+    );
+    let ans = pop_json["Answer"].as_array().expect("Answer array");
+    assert_eq!(ans.len(), 1);
+    assert!(
+        ans[0].get("name").is_none(),
+        "B11: Answer.name must be removed from populated fixture: {pop_json}"
+    );
+    assert_eq!(ans[0]["type"], 1);
+    assert_eq!(ans[0]["TTL"], 300);
+    assert_eq!(ans[0]["data"], "203.0.113.10");
+
+    // 2. Negative: suffix query does NOT match canned fixture and uses query-free fallback.
+    let suffix_canary = "sub.nxdomain.lab-example.invalid";
+    let suf = run_connect(
+        &dir,
+        &format!("http://127.0.0.1:18090/resolve?name={suffix_canary}&type=A"),
+        false,
+    );
+    assert!(suf.status.success());
+    let suf_line = String::from_utf8_lossy(&suf.stdout).trim_end().to_string();
+    let suf_body = suf_line.split_once(" body=").expect("body delim").1;
+    let suf_json: serde_json::Value = serde_json::from_str(suf_body).unwrap();
+    assert!(
+        suf_json.get("Question").is_none(),
+        "suffix must hit fallback: {suf_json}"
+    );
+    assert!(!suf_line.contains(suffix_canary));
+
+    // 3. Negative: unknown arbitrary canary never reflected in response/CLI/state/audit.
+    let unknown_canary = concat!("b11_unknown_", "query_canary_77");
+    let unk = run_connect(
+        &dir,
+        &format!("http://127.0.0.1:18090/resolve?name={unknown_canary}.invalid&type=TXT"),
+        false,
+    );
+    assert!(unk.status.success());
+    let unk_line = String::from_utf8_lossy(&unk.stdout);
+    let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let state_raw = std::fs::read_to_string(dir.join("state.jsonl")).unwrap();
+    for sink in [unk_line.as_ref(), audit_raw.as_str(), state_raw.as_str()] {
+        assert!(!sink.contains(unknown_canary), "canary leaked: {sink}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

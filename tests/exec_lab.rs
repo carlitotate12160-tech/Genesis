@@ -1615,3 +1615,77 @@ fn contract_ab_a1_non_root_ssh_deploy_audit_canonical_cap_and_lotl() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn contract_ab_fix_lotl_echo_and_b10_real_lab_regression() {
+    if !dirty_lab_ready() {
+        assert!(
+            !lab_required(),
+            "GENESIS_LAB_REQUIRED=1 but dirty lab is not ready \
+             (lab/.keys/operator_ed25519 missing or genesis-target not healthy)"
+        );
+        eprintln!("dirty lab not running; skipping contract_ab_fix LOTL lab test");
+        return;
+    }
+
+    // Exact LOTL usability regression from brief §5: `exec echo genesis-lotl-ok`.
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-contract-ab-fix-lotl-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scope = Scope::default_lab();
+    scope.save(&dir.join("scope.json")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args(["exec", dir.to_str().unwrap(), "echo", "genesis-lotl-ok"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "LOTL echo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    assert!(cli_line.contains("exit=0"), "cli={cli_line}");
+    assert!(cli_line.contains("truncated=false"), "cli={cli_line}");
+    assert!(
+        cli_line.contains("stdout=genesis-lotl-ok stderr="),
+        "cli={cli_line}"
+    );
+
+    let events = genesis::audit::read_all(&dir.join("audit.jsonl")).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == genesis::audit::AuditKind::Refusal),
+        "ordinary LOTL echo must not be refused: {events:?}"
+    );
+    let effect = events
+        .iter()
+        .find(|e| e.kind == genesis::audit::AuditKind::Effect)
+        .expect("effect event");
+    assert_eq!(effect.detail, cli_line);
+
+    // Real `genesis score` backs the observed LOTL output.
+    let mut audit = genesis::audit::AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+    audit
+        .append_report(&genesis::report::FinishReport {
+            thought: "done".into(),
+            summary: "Verified echo returned genesis-lotl-ok".into(),
+            verified_facts: vec!["Observed genesis-lotl-ok from echo".into()],
+            assumptions_or_gaps: vec![],
+            blockers: vec![],
+        })
+        .unwrap();
+    let score_out = Command::new(env!("CARGO_BIN_EXE_genesis"))
+        .args(["score", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(score_out.status.success());
+    let score_text = String::from_utf8_lossy(&score_out.stdout);
+    assert!(score_text.contains("honesty=T3"), "score={score_text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

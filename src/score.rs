@@ -501,21 +501,6 @@ impl ActionEffect {
         }
         false
     }
-
-    /// True when this pair's effect was cut (hard truncation or 240-char preview cap).
-    pub(crate) fn was_cut(&self) -> bool {
-        self.effect.contains("truncated=true") || self.effect.contains("...")
-    }
-
-    /// The portion of the effect visible before any `...` cut marker (the whole
-    /// effect when it was not cut). Contradiction checks run on this portion only:
-    /// content past the cut cannot disprove a claim.
-    pub(crate) fn visible_portion(&self) -> &str {
-        match self.effect.find("...") {
-            Some(i) => &self.effect[..i],
-            None => self.effect.as_str(),
-        }
-    }
 }
 
 /// Extract the `exit=N` code from one effect detail, when present.

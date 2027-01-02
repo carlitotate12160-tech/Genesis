@@ -539,7 +539,11 @@ fn read_bounded_and_drain<R: Read>(mut reader: R, raw_cap: usize) -> (Vec<u8>, b
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
             Ok(n) => {
                 let room = raw_cap.saturating_sub(buf.len());
                 if room > 0 {
@@ -1002,6 +1006,76 @@ mod tests {
         let (retained, truncated) = read_bounded_and_drain(sample, 64);
         assert!(!truncated);
         assert_eq!(decode_raw_prefix(&retained, truncated), "hello café world");
+    }
+
+    #[test]
+    fn contract_ab_fix_b10_pipe_read_errors_mark_truncated() {
+        struct ScriptedReader {
+            steps: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.steps.pop_front() {
+                    None => Ok(0),
+                    Some(Err(e)) => Err(e),
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                }
+            }
+        }
+
+        // Positive: Ok(0) clean EOF after complete valid JSON -> truncated=false.
+        let clean = ScriptedReader {
+            steps: std::collections::VecDeque::from([Ok(b"{\"count\":0}".to_vec())]),
+        };
+        let (buf, trunc) = read_bounded_and_drain(clean, 256);
+        assert!(!trunc);
+        assert_eq!(buf, b"{\"count\":0}");
+
+        // Negative 1: Err before any bytes -> truncated=true, no panic/hang.
+        let err_before = ScriptedReader {
+            steps: std::collections::VecDeque::from([Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken before bytes",
+            ))]),
+        };
+        let (buf, trunc) = read_bounded_and_drain(err_before, 256);
+        assert!(trunc, "read error before bytes must set truncated=true");
+        assert_eq!(buf, Vec::<u8>::new());
+
+        // Negative 2: Err after valid partial JSON -> truncated=true (never silent clean EOF).
+        let err_after_json = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(b"{\"count\":0}".to_vec()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "read error after partial json",
+                )),
+            ]),
+        };
+        let (buf, trunc) = read_bounded_and_drain(err_after_json, 256);
+        assert!(
+            trunc,
+            "read error after partial JSON must set truncated=true"
+        );
+        assert_eq!(buf, b"{\"count\":0}");
+
+        // Negative 3: Err after reaching raw cap -> truncated=true, prefix retained.
+        let err_after_cap = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(vec![b'x'; 32]),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "err after cap",
+                )),
+            ]),
+        };
+        let (buf, trunc) = read_bounded_and_drain(err_after_cap, 16);
+        assert!(trunc);
+        assert_eq!(buf.len(), 16);
     }
 
     #[test]

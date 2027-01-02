@@ -1039,3 +1039,133 @@ fn contract_ab_a3_redaction_preserves_byte_identical_canonical_payloads() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct SecretJsonAndEnvExecRunner {
+    password: String,
+    calls: RefCell<usize>,
+}
+
+impl CommandRunner for SecretJsonAndEnvExecRunner {
+    fn run(
+        &self,
+        program: &str,
+        _args: &[String],
+        dry_run: bool,
+    ) -> Result<ExecOutcome, ExecError> {
+        let mut c = self.calls.borrow_mut();
+        *c += 1;
+        let stdout = if *c == 1 {
+            format!(r#"{{"PASSWORD":"{}","count":0}}"#, self.password)
+        } else {
+            format!("PASSWORD={}\n", self.password)
+        };
+        Ok(ExecOutcome {
+            command: program.to_string(),
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+            dry_run,
+            timed_out: false,
+            truncated: false,
+        })
+    }
+}
+
+fn assert_b6_cap_cut_control(password: &str) {
+    let tight_outcome = ExecOutcome {
+        command: "cat /etc/cfg.json".into(),
+        exit_code: 0,
+        stdout: format!(
+            r#"{{"PASSWORD":"{}","count":0,"pad":"{}"}}"#,
+            password,
+            "X".repeat(200)
+        ),
+        stderr: String::new(),
+        dry_run: false,
+        timed_out: false,
+        truncated: false,
+    };
+    let capped = genesis::effect::CanonicalEffect::from_exec(&tight_outcome, 128);
+    assert!(capped.is_truncated());
+    assert!(capped.as_str().len() <= 128);
+    assert!(capped.as_str().contains("truncated=true"));
+    assert!(!capped.as_str().contains(password));
+}
+
+#[test]
+fn contract_ab_fix_b6_four_consumer_json_and_env_byte_identity_and_cap() {
+    let dir = std::env::temp_dir().join(format!(
+        "genesis-contract-ab-fix-b6-eq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let password = fake_password();
+    let scope = Scope::default_lab();
+    let registry = Registry::lab();
+    let runner = SecretJsonAndEnvExecRunner {
+        password: password.clone(),
+        calls: RefCell::new(0),
+    };
+    let connector = FakeConnector;
+    let llm = RedactingLlm::new(CapturingLlm {
+        replies: RefCell::new(vec![
+            r#"{"action":"exec","thought":"read json","program":"cat","args":["/etc/cfg.json"]}"#
+                .into(),
+            r#"{"action":"exec","thought":"read env","program":"cat","args":["/etc/cfg.env"]}"#
+                .into(),
+            r#"{"action":"finish","thought":"done","summary":"Query returned 0 results [e1]","verified_facts":[{"claim":"Query returned 0 results","evidence_refs":["e1"]}],"assumptions_or_gaps":[],"blockers":[]}"#
+                .into(),
+        ]),
+        seen: RefCell::new(Vec::new()),
+    });
+
+    let mut state = State::open(&dir.join("state.jsonl")).unwrap();
+    let mut audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+    {
+        let mut ctx = RunContext {
+            scope: &scope,
+            registry: &registry,
+            runner: &runner,
+            connector: &connector,
+            llm: &llm,
+            run_meta: RunMeta {
+                provider: "fake".into(),
+                model: "test".into(),
+            },
+            state: &mut state,
+            audit: &mut audit,
+            origin_bindings: OriginBindingTable::new(),
+            verbose: false,
+        };
+        assert!(
+            run_loop("verify B6 JSON and env byte identity", &mut ctx)
+                .unwrap()
+                .finished
+        );
+    }
+
+    let events = read_audit_all(&dir.join("audit.jsonl")).unwrap();
+    let effects: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == AuditKind::Effect)
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(effects.len(), 2, "effects={effects:?}");
+    let entries = state.entries();
+    let joined_llm = llm.inner().seen.borrow().join("\n");
+
+    assert!(effects[0].contains(r#"stdout={"PASSWORD":"[REDACTED:password]","count":0} stderr="#));
+    assert!(effects[1].contains("stdout=PASSWORD=[REDACTED:password] stderr="));
+    for (idx, fx) in effects.iter().enumerate() {
+        assert!(!fx.contains(&password));
+        assert!(!fx.contains("[redacted x"), "unexpected suffix drift: {fx}");
+        assert!(fx.len() <= scope.max_output_bytes);
+        assert!(entries[idx].content.ends_with(fx));
+        assert!(joined_llm.contains(fx));
+    }
+
+    assert_b6_cap_cut_control(&password);
+    let _ = std::fs::remove_dir_all(&dir);
+}
